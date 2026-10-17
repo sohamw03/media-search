@@ -436,31 +436,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           },
         )
       },
-      bottomBar = {
-        AnimatedVisibility(
-          visible = isSelectionMode,
-          enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-          exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
-        ) {
-          SelectionBottomBar(
-            selectedCount = selectedIds.size,
-            onCancel = viewModel::exitSelectionMode,
-            onFindSimilar =
-              if (selectedIds.size == 1) {
-                {
-                  val asset = allAssets.find { it.id == selectedIds.first() }
-                  if (asset != null) {
-                    viewModel.searchSimilarImages(asset)
-                  }
-                }
-              } else null,
-            onShare = {
-              ShareUtils.shareAssets(context, allAssets.filter { it.id in selectedIds })
-            },
-            onRemove = viewModel::removeSelectedPhotos,
-          )
-        }
-      },
     ) { padding ->
       Box(modifier = Modifier.padding(padding).fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -657,6 +632,34 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
           )
         }
+      }
+
+      // The selection bar swaps in where the search stack lives. Both are overlays inside this
+      // box, so toggling selection mode never resizes the content underneath - no layout shift
+      // of the grid or the search bar, just one sliding out while the other slides in.
+      AnimatedVisibility(
+        visible = isSelectionMode,
+        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+        modifier = Modifier.align(Alignment.BottomCenter),
+      ) {
+        SelectionBottomBar(
+          selectedCount = selectedIds.size,
+          onCancel = viewModel::exitSelectionMode,
+          onFindSimilar =
+            if (selectedIds.size == 1) {
+              {
+                val asset = allAssets.find { it.id == selectedIds.first() }
+                if (asset != null) {
+                  viewModel.searchSimilarImages(asset)
+                }
+              }
+            } else null,
+          onShare = {
+            ShareUtils.shareAssets(context, allAssets.filter { it.id in selectedIds })
+          },
+          onRemove = viewModel::removeSelectedPhotos,
+        )
       }
     }
   }
