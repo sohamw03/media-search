@@ -272,9 +272,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /**
-   * Pauses indexing and replaces the current vector store with the file the user picked (an index
-   * database moved over from another install), then reopens the retrieval service so it reads the
-   * imported records. Anything the imported index does not cover is indexed in the background.
+   * Replaces the current vector store with the file the user picked (an index database moved over
+   * from another install). Every database handle is closed before the files are touched, so no
+   * stale SQLite sidecar state can leak from the old index into the new one; the retrieval
+   * service is reopened afterwards and its own view of the imported records is what the user is
+   * told about. Anything the imported index does not cover is indexed in the background.
    */
   fun importIndexFromUri(uri: Uri) {
     if (_isIndexMaintenanceRunning.value) return
@@ -284,22 +286,45 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         val app = getApplication<Application>()
         exitSelectionMode()
         MediaIndexingWorker.cancel(app)
-        when (val result = IndexImporter.importFromUri(app, uri)) {
+
+        // Close every open database handle before the files are touched.
+        ModelProvider.closeServices()
+        serviceCreationJob?.cancel()
+        serviceCreationJob = null
+        retrievalService = null
+
+        val result = IndexImporter.importFromUri(app, uri)
+
+        // Reopen the retrieval service either way: on success it must read the imported database,
+        // on failure the previous one must stay usable.
+        ensureRetrievalService()
+        val service = awaitRetrievalService()
+        val identifiers = service?.fetchRecordIdentifiers() ?: emptySet()
+        _indexedIds.value = identifiers
+
+        when (result) {
           is IndexImporter.ImportResult.Success -> {
-            // Reopen the retrieval service so it reads the imported database.
-            ModelProvider.closeServices()
-            serviceCreationJob?.cancel()
-            serviceCreationJob = null
-            retrievalService = null
-            ensureRetrievalService()
-            val service = awaitRetrievalService()
-            _indexedIds.value = service?.fetchRecordIdentifiers() ?: emptySet()
             clearSearch()
             refreshAssets()
             refreshIndexHistory()
             refreshUnavailableIds()
-            startIndexing()
-            _indexImportStatus.value = IndexImportStatus.Success(result.recordCount)
+            if (service == null) {
+              _indexImportStatus.value =
+                IndexImportStatus.Failure(
+                  "The index file was installed, but the embedding model isn't downloaded yet. " +
+                    "Download the model, then import again if search stays empty."
+                )
+            } else if (identifiers.isNotEmpty()) {
+              startIndexing()
+              _indexImportStatus.value = IndexImportStatus.Success(identifiers.size)
+            } else {
+              _indexImportStatus.value =
+                IndexImportStatus.Failure(
+                  "The index file was installed, but the app could not read any records from " +
+                    "it. It may have been copied incompletely - send the file again and import " +
+                    "it once more."
+                )
+            }
           }
           is IndexImporter.ImportResult.Failure -> {
             _indexImportStatus.value = IndexImportStatus.Failure(result.message)
@@ -704,7 +729,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
 /** Outcome of an index file import, surfaced to the UI. */
 sealed interface IndexImportStatus {
-  /** The imported database replaced the current index. */
+  /** The imported database replaced the current index; [recordCount] records are searchable. */
   data class Success(val recordCount: Int) : IndexImportStatus
 
   /** Nothing was changed; [message] explains why. */

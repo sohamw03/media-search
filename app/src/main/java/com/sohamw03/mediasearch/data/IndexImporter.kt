@@ -97,21 +97,42 @@ object IndexImporter {
           return@withContext ImportResult.Failure("That index contains no usable vectors.")
         }
 
-        // Swap the files, keeping the current database as a rollback until the new one is in place.
+        // Swap the files, keeping the current database - and its SQLite sidecar files - as a
+        // rollback until the new one is in place. The sidecars matter: SQLite locates "-wal",
+        // "-shm" and "-journal" files by name next to the database, so a stale sidecar left over
+        // from the old database makes the freshly imported one read as empty (or refuse to open).
+        val sidecarSuffixes = listOf("-wal", "-shm", "-journal")
         if (target.exists() && !target.renameTo(backup)) {
           tmp.delete()
           return@withContext ImportResult.Failure("Couldn't replace the current index.")
         }
+        val parkedSidecars = mutableListOf<Pair<File, File>>()
+        for (suffix in sidecarSuffixes) {
+          val from = File(dir, target.name + suffix)
+          val to = File(dir, backup.name + suffix)
+          to.delete()
+          if (from.exists() && from.renameTo(to)) parkedSidecars.add(Pair(from, to))
+        }
+
         var installed = tmp.renameTo(target)
         if (!installed) {
           installed = runCatching { tmp.copyTo(target, overwrite = true) }.isSuccess
           tmp.delete()
         }
         if (!installed) {
+          // Put the previous database back, sidecars and all.
+          target.delete()
           if (backup.exists()) backup.renameTo(target)
+          for ((from, to) in parkedSidecars) if (to.exists()) to.renameTo(from)
           return@withContext ImportResult.Failure("Couldn't write the index into app storage.")
         }
         backup.delete()
+        // Remove the parked sidecars once the new database is in place, and sweep any strays a
+        // still-winding-down indexing worker may have recreated for the old file.
+        for (suffix in sidecarSuffixes) {
+          File(dir, backup.name + suffix).delete()
+          File(dir, target.name + suffix).delete()
+        }
 
         val stats = IndexHistoryStore.readDbStats(context)
         IndexHistoryStore.append(
