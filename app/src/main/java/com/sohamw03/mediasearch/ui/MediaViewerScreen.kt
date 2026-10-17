@@ -17,7 +17,6 @@
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -127,8 +126,6 @@ fun MediaViewerScreen(
       player.clearMediaItems()
     }
   }
-
-  BackHandler(onBack = onDismiss)
 
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
     HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->

@@ -18,7 +18,6 @@ package com.sohamw03.mediasearch.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -94,13 +93,14 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
   val carouselListState = rememberLazyListState()
   var viewerAssetId by remember { mutableStateOf<String?>(null) }
 
+  // Latched so the viewer keeps its photo while it animates out.
+  var viewerContentId by remember { mutableStateOf<String?>(null) }
+
   LaunchedEffect(results) {
     if (results.isNotEmpty()) {
       carouselListState.scrollToItem(0)
     }
   }
-
-  BackHandler(onBack = viewModel::closeLiveCameraSearch)
 
   Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
@@ -290,7 +290,10 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             CameraSearchResultTile(
               match = match,
               photoLibraryService = viewModel.photoLibraryService,
-              onClick = { viewerAssetId = match.asset.id },
+              onClick = {
+                viewerContentId = match.asset.id
+                viewerAssetId = match.asset.id
+              },
             )
           }
         }
@@ -300,18 +303,25 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
 
     val viewerId = viewerAssetId
     val resultAssets = results.map { it.asset }.distinctBy { it.id }
-    if (viewerId != null && resultAssets.any { it.id == viewerId }) {
-      MediaViewerScreen(
-        assets = resultAssets,
-        startAssetId = viewerId,
-        photoLibraryService = viewModel.photoLibraryService,
-        onDismiss = { viewerAssetId = null },
-        onFindSimilar = { asset ->
-          viewerAssetId = null
-          viewModel.closeLiveCameraSearch()
-          viewModel.searchSimilarImages(asset)
-        },
-      )
+    PredictiveBackOverlay(
+      visible = viewerId != null && resultAssets.any { it.id == viewerId },
+      motion = OverlayMotion.FadeThrough,
+      onDismiss = { viewerAssetId = null },
+    ) {
+      val contentId = viewerContentId
+      if (contentId != null && resultAssets.any { it.id == contentId }) {
+        MediaViewerScreen(
+          assets = resultAssets,
+          startAssetId = contentId,
+          photoLibraryService = viewModel.photoLibraryService,
+          onDismiss = { viewerAssetId = null },
+          onFindSimilar = { asset ->
+            viewerAssetId = null
+            viewModel.closeLiveCameraSearch()
+            viewModel.searchSimilarImages(asset)
+          },
+        )
+      }
     }
   }
 }

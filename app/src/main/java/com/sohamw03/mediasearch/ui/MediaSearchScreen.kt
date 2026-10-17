@@ -20,9 +20,17 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,11 +38,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -84,6 +96,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -138,14 +151,27 @@ private fun mediaPermissionRequest(): Array<String> =
 @Composable
 fun MediaSearchApp(viewModel: MediaSearchViewModel = viewModel()) {
   val modelStatus by viewModel.modelStatus.collectAsState()
-  when (val status = modelStatus) {
-    is ModelStore.Status.Ready -> MediaSearchMainScreen(viewModel)
-    else ->
+  val isReady = modelStatus is ModelStore.Status.Ready
+
+  // Hold on to the last setup status so the download screen keeps its content while it fades out.
+  var setupStatus by remember { mutableStateOf(modelStatus) }
+  LaunchedEffect(modelStatus) {
+    if (modelStatus !is ModelStore.Status.Ready) {
+      setupStatus = modelStatus
+    }
+  }
+
+  Crossfade(targetState = isReady, animationSpec = tween(durationMillis = 420), label = "root") {
+    ready ->
+    if (ready) {
+      MediaSearchMainScreen(viewModel)
+    } else {
       ModelDownloadScreen(
-        status = status,
+        status = setupStatus,
         accelerator = viewModel.defaultAccelerator,
         onDownload = viewModel::downloadModel,
       )
+    }
   }
 }
 
@@ -200,6 +226,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val isIndexingRunning = workInfos.any { !it.state.isFinished }
 
   var viewerAssetId by remember { mutableStateOf<String?>(null) }
+
+  // Latched separately from viewerAssetId so the viewer keeps rendering its photo while it
+  // animates out, and predictive-back peeks stay stable.
+  var viewerContentId by remember { mutableStateOf<String?>(null) }
   var showReindexConfirm by remember { mutableStateOf(false) }
   var showIndexes by remember { mutableStateOf(false) }
   var showFolderManager by remember { mutableStateOf(false) }
@@ -212,6 +242,17 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) viewModel.importIndexFromUri(uri)
     }
+
+  // Back steps back through the gallery before it closes the app: first leave selection mode,
+  // then clear the active search. Fullscreen overlays are composed later, so they take back
+  // first (each with a predictive-back peek).
+  BackHandler(enabled = isSelectionMode || searchText.isNotEmpty()) {
+    if (isSelectionMode) {
+      viewModel.exitSelectionMode()
+    } else {
+      viewModel.clearSearch()
+    }
+  }
 
   // -------------------------------------------------------------------------------------------
   // Bootstrap: load assets, create the retrieval service, keep the index in sync
@@ -255,11 +296,14 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  // Pause embedding inference while the grid is scrolling.
+  // Pause embedding inference while the grid is scrolling, and put the keyboard away while the
+  // user browses photos.
+  val focusManager = LocalFocusManager.current
   val gridState = rememberLazyGridState()
   LaunchedEffect(gridState) {
     snapshotFlow { gridState.isScrollInProgress }.collect {
       MediaIndexingCoordinator.isScrollInProgress = it
+      if (it) focusManager.clearFocus()
     }
   }
 
@@ -282,6 +326,9 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
   Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
+      // Keep the floating search bar above the keyboard: the bottom content inset is whichever
+      // is taller, the navigation bar or the IME.
+      contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.ime),
       topBar = {
         TopAppBar(
           title = {
@@ -357,7 +404,11 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         )
       },
       bottomBar = {
-        if (isSelectionMode) {
+        AnimatedVisibility(
+          visible = isSelectionMode,
+          enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+          exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+        ) {
           SelectionBottomBar(
             selectedCount = selectedIds.size,
             onCancel = viewModel::exitSelectionMode,
@@ -443,6 +494,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       if (isSelectionMode) {
                         viewModel.togglePhotoSelection(match.asset.id)
                       } else {
+                        viewerContentId = match.asset.id
                         viewerAssetId = match.asset.id
                       }
                     },
@@ -491,6 +543,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     if (isSelectionMode) {
                       viewModel.togglePhotoSelection(asset.id)
                     } else {
+                      viewerContentId = asset.id
                       viewerAssetId = asset.id
                     }
                   },
@@ -503,16 +556,25 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       }
 
       // Bottom-hovered controls: the indexing pill floats right above the search bar, both
-      // overlaying the grid (Edge Gallery style). They stay out of the way while selecting.
-      if (!isSelectionMode) {
+      // overlaying the grid (Edge Gallery style). They slide away while selecting, and the whole
+      // stack rides above the keyboard.
+      AnimatedVisibility(
+        visible = !isSelectionMode,
+        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+        modifier = Modifier.align(Alignment.BottomCenter),
+      ) {
         Column(
           modifier =
-            Modifier.align(Alignment.BottomCenter)
-              .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth()
+              .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 20.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          if (showIndexingCard) {
+          AnimatedVisibility(
+            visible = showIndexingCard,
+            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+          ) {
             IndexingProgressCard(
               indexedCount = indexedCount,
               totalCount = totalCount,
@@ -546,11 +608,16 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
   val viewerAssets = currentResults?.map { it.asset } ?: allAssets
   val openViewerId = viewerAssetId
-  if (openViewerId != null) {
-    if (viewerAssets.any { it.id == openViewerId }) {
+  PredictiveBackOverlay(
+    visible = openViewerId != null && viewerAssets.any { it.id == openViewerId },
+    motion = OverlayMotion.FadeThrough,
+    onDismiss = { viewerAssetId = null },
+  ) {
+    val contentId = viewerContentId
+    if (contentId != null && viewerAssets.any { it.id == contentId }) {
       MediaViewerScreen(
         assets = viewerAssets,
-        startAssetId = openViewerId,
+        startAssetId = contentId,
         photoLibraryService = viewModel.photoLibraryService,
         onDismiss = { viewerAssetId = null },
         onFindSimilar = { asset ->
@@ -559,20 +626,35 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         },
         loadEmbedding = viewModel::fetchRecordEmbedding,
       )
-    } else {
-      LaunchedEffect(openViewerId) { viewerAssetId = null }
     }
   }
 
-  if (isCameraActive) {
+  // If the open viewer's photo disappears from the list, let go of it (the overlay animated out).
+  if (openViewerId != null && viewerAssets.none { it.id == openViewerId }) {
+    LaunchedEffect(openViewerId) { viewerAssetId = null }
+  }
+
+  PredictiveBackOverlay(
+    visible = isCameraActive,
+    motion = OverlayMotion.FromBottom,
+    onDismiss = viewModel::closeLiveCameraSearch,
+  ) {
     CameraSearchScreen(viewModel)
   }
 
-  if (showIndexes) {
+  PredictiveBackOverlay(
+    visible = showIndexes,
+    motion = OverlayMotion.FromEnd,
+    onDismiss = { showIndexes = false },
+  ) {
     IndexesScreen(viewModel = viewModel, onDismiss = { showIndexes = false })
   }
 
-  if (showFolderManager) {
+  PredictiveBackOverlay(
+    visible = showFolderManager,
+    motion = OverlayMotion.FromEnd,
+    onDismiss = { showFolderManager = false },
+  ) {
     FolderManagerScreen(viewModel = viewModel, onDismiss = { showFolderManager = false })
   }
 

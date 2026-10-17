@@ -16,7 +16,6 @@
 
 package com.sohamw03.mediasearch.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -98,7 +97,6 @@ fun IndexesScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
     }
 
   LaunchedEffect(Unit) { viewModel.refreshIndexVersions() }
-  BackHandler(onBack = onDismiss)
 
   Scaffold(
     topBar = {

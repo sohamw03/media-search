@@ -696,9 +696,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun closeLiveCameraSearch() {
     cameraSearchJob?.cancel()
     _isLiveCameraSearchActive.value = false
-    _isCameraSearchPaused.value = false
-    _cameraSearchResults.value = emptyList()
     _isCameraSearching.value = false
+    // Results are left in place so the screen keeps its content while it animates out; the next
+    // open clears them.
   }
 
   fun toggleCameraSearchPause() {

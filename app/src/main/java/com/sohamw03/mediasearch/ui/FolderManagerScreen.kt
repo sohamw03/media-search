@@ -16,7 +16,6 @@
 
 package com.sohamw03.mediasearch.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -84,8 +83,6 @@ fun FolderManagerScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) 
       sawLoading = false
     }
   }
-
-  BackHandler(onBack = onDismiss)
 
   val dirty = initialExcluded != null && initialExcluded != excludedIds
   val includedCount = buckets.count { it.id !in excludedIds }
