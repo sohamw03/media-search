@@ -765,6 +765,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
+  /**
+   * Sets one photo's selection state outright. Used by drag-to-select, which is idempotent on the
+   * tiles it slides over (unlike [togglePhotoSelection], it never flips the state back).
+   */
+  fun setPhotoSelection(assetId: String, selected: Boolean) {
+    _selectedIds.update { if (selected) it + assetId else it - assetId }
+  }
+
   fun exitSelectionMode() {
     _isSelectionModeActive.value = false
     _selectedIds.value = emptySet()

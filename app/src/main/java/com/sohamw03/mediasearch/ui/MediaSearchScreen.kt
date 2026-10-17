@@ -78,10 +78,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -355,20 +357,21 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 Icon(Icons.Default.MoreVert, contentDescription = "More options")
               }
               DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                DropdownMenuItem(
-                  text = { Text("Import index file") },
-                  leadingIcon = { Icon(Icons.Default.FileOpen, contentDescription = null) },
-                  onClick = {
-                    menuExpanded = false
-                    importIndexLauncher.launch(arrayOf("*/*"))
-                  },
-                )
+                // The index and the folders that feed it.
                 DropdownMenuItem(
                   text = { Text("Indexes") },
                   leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     showIndexes = true
+                  },
+                )
+                DropdownMenuItem(
+                  text = { Text("Import index file") },
+                  leadingIcon = { Icon(Icons.Default.FileOpen, contentDescription = null) },
+                  onClick = {
+                    menuExpanded = false
+                    importIndexLauncher.launch(arrayOf("*/*"))
                   },
                 )
                 DropdownMenuItem(
@@ -379,9 +382,18 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     showFolderManager = true
                   },
                 )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                // Costly maintenance actions; both ask for confirmation before they run.
                 DropdownMenuItem(
                   text = { Text("Rebuild search index") },
                   leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
+                  colors =
+                    MenuDefaults.itemColors(
+                      textColor = MaterialTheme.colorScheme.error,
+                      leadingIconColor = MaterialTheme.colorScheme.error,
+                    ),
                   onClick = {
                     menuExpanded = false
                     showReindexConfirm = true
@@ -395,6 +407,9 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     viewModel.showAllPhotosAgain()
                   },
                 )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
                 DropdownMenuItem(
                   text = { Text("Model info") },
                   leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
@@ -406,6 +421,11 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 DropdownMenuItem(
                   text = { Text("Delete model") },
                   leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
+                  colors =
+                    MenuDefaults.itemColors(
+                      textColor = MaterialTheme.colorScheme.error,
+                      leadingIconColor = MaterialTheme.colorScheme.error,
+                    ),
                   onClick = {
                     menuExpanded = false
                     showDeleteModelConfirm = true
@@ -494,7 +514,14 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 contentPadding = PaddingValues(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 100.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxSize(),
+                modifier =
+                  Modifier.fillMaxSize()
+                    .gridSlideSelect(
+                      gridState = gridState,
+                      selectionMode = isSelectionMode,
+                      selectedIds = selectedIds,
+                      onSetSelected = viewModel::setPhotoSelection,
+                    ),
               ) {
                 items(currentResults, key = { it.asset.id }) { match ->
                   MediaGridTile(
@@ -543,7 +570,14 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               contentPadding = PaddingValues(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 100.dp),
               horizontalArrangement = Arrangement.spacedBy(4.dp),
               verticalArrangement = Arrangement.spacedBy(4.dp),
-              modifier = Modifier.fillMaxSize(),
+              modifier =
+                Modifier.fillMaxSize()
+                  .gridSlideSelect(
+                    gridState = gridState,
+                    selectionMode = isSelectionMode,
+                    selectedIds = selectedIds,
+                    onSetSelected = viewModel::setPhotoSelection,
+                  ),
             ) {
               items(allAssets, key = { it.id }) { asset ->
                 MediaGridTile(
