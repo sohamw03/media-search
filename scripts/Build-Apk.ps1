@@ -5,7 +5,7 @@
 .DESCRIPTION
   The Codespace is a build server only: JDK 21 + Android SDK, no emulator,
   no usable git credentials. So this script never uses git remotely. The
-  local tree is wipe-synced up as one gzip tarball over `gh codespace ssh`
+  local tree is wipe-synced up as one gzip tarball over `gh codespace cp`
   (remote sources deleted first, except Gradle build caches), Gradle runs
   there, and the APK comes back the same way.
 
@@ -38,29 +38,30 @@ function Invoke-Cs([string]$cs, [string]$cmd) {
 }
 
 function Send-CsFile([string]$cs, [string]$remote, [string]$local, [string]$postCmd = "") {
-  $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($local))
-  $tmp = "$remote.b64tmp"
-  $dir = $remote.Substring(0, $remote.LastIndexOf("/"))
-  [void](Invoke-Cs $cs ("mkdir -p " + (Shq $dir) + " && : > " + (Shq $tmp)))
-  $CHUNK = 12 * 1024
-  for ($i = 0; $i -lt $b64.Length; $i += $CHUNK) {
-    $part = $b64.Substring($i, [Math]::Min($CHUNK, $b64.Length - $i))
-    [void](Invoke-Cs $cs ("printf '%s' '" + $part + "' >> " + (Shq $tmp)))
+  $out = & gh codespace cp -c $cs -e $local ("remote:" + $remote) 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    throw ("upload failed for $remote`n" + (($out | ForEach-Object { "$_" }) -join "`n"))
   }
-  $final = "base64 -d " + (Shq $tmp) + " > " + (Shq $remote) + " && rm -f " + (Shq $tmp)
-  if ($postCmd -ne "") { $final += " && " + $postCmd }
-  $r = Invoke-Cs $cs $final
-  if ($r.Code -ne 0) { throw "upload failed for $remote`n$($r.Text)" }
+  if ($postCmd -ne "") {
+    $r = Invoke-Cs $cs $postCmd
+    if ($r.Code -ne 0) { throw "remote post-command failed for $remote`n$($r.Text)" }
+  }
 }
 
 function Receive-CsFile([string]$cs, [string]$remote) {
-  $r = Invoke-Cs $cs ("base64 -w0 " + (Shq $remote))
-  if ($r.Code -ne 0) { throw "download failed for $remote`n$($r.Text)" }
-  $payload = @($r.Text -split "`n" | ForEach-Object { $_.Trim() } |
-    Where-Object { $_.Length -gt 64 -and $_ -match "^[A-Za-z0-9+/=]+$" } |
-    Sort-Object Length -Descending | Select-Object -First 1)
-  if (-not $payload) { throw "no payload returned for $remote" }
-  return [Convert]::FromBase64String($payload[0])
+  $dir = Join-Path ([IO.Path]::GetTempPath()) ("media-search-get-" + [Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  try {
+    $out = & gh codespace cp -c $cs -e ("remote:" + $remote) $dir 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw ("download failed for $remote`n" + (($out | ForEach-Object { "$_" }) -join "`n"))
+    }
+    $file = Join-Path $dir (Split-Path -Leaf $remote)
+    if (-not (Test-Path $file)) { throw "download produced no file for $remote" }
+    return [IO.File]::ReadAllBytes($file)
+  } finally {
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+  }
 }
 
 # 0. find the codespace
