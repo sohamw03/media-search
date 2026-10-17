@@ -16,6 +16,9 @@
 
 package com.sohamw03.mediasearch.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -66,10 +69,14 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -114,6 +121,19 @@ fun MediaViewerScreen(
   // A single player is reused for every video in the carousel.
   val player = remember { ExoPlayer.Builder(context).build() }
   DisposableEffect(Unit) { onDispose { player.release() } }
+
+  // The system bars step aside while the viewer is open so photos — especially screen-ratio
+  // screenshots — use the whole display with nothing drawn over them. They come back on exit
+  // (a swipe from the edge brings them back temporarily in the meantime).
+  val view = LocalView.current
+  DisposableEffect(view) {
+    val activity = view.context.findActivity()
+    val controller = activity?.let { WindowCompat.getInsetsController(it.window, view) }
+    controller?.systemBarsBehavior =
+      WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller?.hide(WindowInsetsCompat.Type.systemBars())
+    onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+  }
 
   LaunchedEffect(pagerState.currentPage) {
     val asset = assets.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
@@ -408,3 +428,10 @@ private fun ZoomableImage(bitmap: Bitmap, onTap: () -> Unit) {
     )
   }
 }
+
+private tailrec fun Context.findActivity(): Activity? =
+  when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+  }

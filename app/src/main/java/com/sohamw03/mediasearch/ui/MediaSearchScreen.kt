@@ -58,11 +58,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.PhotoLibrary
@@ -351,6 +357,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                 DropdownMenuItem(
                   text = { Text("Import index file") },
+                  leadingIcon = { Icon(Icons.Default.FileOpen, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     importIndexLauncher.launch(arrayOf("*/*"))
@@ -358,6 +365,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 )
                 DropdownMenuItem(
                   text = { Text("Indexes") },
+                  leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     showIndexes = true
@@ -365,6 +373,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 )
                 DropdownMenuItem(
                   text = { Text("Manage folders") },
+                  leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     showFolderManager = true
@@ -372,6 +381,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 )
                 DropdownMenuItem(
                   text = { Text("Rebuild search index") },
+                  leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     showReindexConfirm = true
@@ -379,6 +389,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 )
                 DropdownMenuItem(
                   text = { Text("Show removed photos again") },
+                  leadingIcon = { Icon(Icons.Default.Restore, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     viewModel.showAllPhotosAgain()
@@ -386,6 +397,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 )
                 DropdownMenuItem(
                   text = { Text("Model info") },
+                  leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     showModelInfo = true
@@ -393,6 +405,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 )
                 DropdownMenuItem(
                   text = { Text("Delete model") },
+                  leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
                   onClick = {
                     menuExpanded = false
                     showDeleteModelConfirm = true
@@ -494,6 +507,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       if (isSelectionMode) {
                         viewModel.togglePhotoSelection(match.asset.id)
                       } else {
+                        focusManager.clearFocus()
                         viewerContentId = match.asset.id
                         viewerAssetId = match.asset.id
                       }
@@ -543,6 +557,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     if (isSelectionMode) {
                       viewModel.togglePhotoSelection(asset.id)
                     } else {
+                      focusManager.clearFocus()
                       viewerContentId = asset.id
                       viewerAssetId = asset.id
                     }
@@ -567,7 +582,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         Column(
           modifier =
             Modifier.fillMaxWidth()
-              .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 20.dp),
+              .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 32.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           AnimatedVisibility(
@@ -589,8 +604,12 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             canReadMedia = canReadMedia,
             onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
             onClearSearch = viewModel::clearSearch,
-            onCameraSearch = viewModel::openLiveCameraSearch,
+            onCameraSearch = {
+              focusManager.clearFocus()
+              viewModel.openLiveCameraSearch()
+            },
             onPickImage = {
+              focusManager.clearFocus()
               pickImageLauncher.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
               )

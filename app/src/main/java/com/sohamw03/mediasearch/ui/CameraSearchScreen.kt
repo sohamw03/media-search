@@ -63,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -75,6 +76,7 @@ import androidx.core.content.ContextCompat
 @Composable
 fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
   val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
   var cameraSelector by remember { mutableStateOf(CameraSelector.DEFAULT_BACK_CAMERA) }
   var hasCameraPermission by remember {
     mutableStateOf(
@@ -291,6 +293,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
               match = match,
               photoLibraryService = viewModel.photoLibraryService,
               onClick = {
+                focusManager.clearFocus()
                 viewerContentId = match.asset.id
                 viewerAssetId = match.asset.id
               },
