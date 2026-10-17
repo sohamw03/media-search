@@ -20,6 +20,7 @@ import android.content.Context
 import android.util.Log
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,11 +33,11 @@ private const val TAG = "IndexSeeder"
  *
  * The asset is a MediaPipe `SqliteVectorStore` database containing embeddings for a photo library
  * that was indexed by Edge Gallery's Smart Album on this device, so the app can search without
- * re-embedding anything. Users can still rebuild the index from scratch via the "Rebuild search
- * index" menu action.
+ * re-embedding anything. Users can still rebuild the index from scratch ("Rebuild search index")
+ * or restore the shipped snapshot ("Restore pre-built index") from the Index history screen.
  *
- * Seeding is skipped whenever a database already exists (so progress survives app restarts and the
- * pre-built index never overwrites a newer one).
+ * Seeding is skipped whenever a database already exists, so the pre-built index never overwrites a
+ * newer one unless a restore is explicitly requested via [force].
  */
 object IndexSeeder {
   /** Asset path of the pre-built index database. */
@@ -52,23 +53,32 @@ object IndexSeeder {
   /**
    * Ensures the vector database exists on disk, copying it out of the APK assets on first run.
    *
+   * @param force when `true`, replaces any existing database with the shipped one (used by the
+   *   "Restore pre-built index" action).
+   * @param trigger label recorded in the index history ("pre-built" or "restored").
    * @return `true` when the database is present after this call. Failures are logged and reported
    *   as `false`; the app then behaves as if no pre-built index was available and simply indexes
    *   the library itself.
    */
-  suspend fun ensureSeeded(context: Context): Boolean =
+  suspend fun ensureSeeded(
+    context: Context,
+    force: Boolean = false,
+    trigger: String = "pre-built",
+  ): Boolean =
     withContext(Dispatchers.IO) {
-      if (seeded) return@withContext true
+      if (seeded && !force) return@withContext true
       mutex.withLock {
-        if (seeded) return@withLock true
-
         val target = File(ModelProvider.databasePath(context))
-        if (target.exists() && target.length() >= MIN_VALID_DB_BYTES) {
-          seeded = true
-          return@withLock true
+        if (!force) {
+          if (seeded) return@withLock true
+          if (target.exists() && target.length() >= MIN_VALID_DB_BYTES) {
+            seeded = true
+            return@withLock true
+          }
         }
 
         try {
+          val startedAt = System.currentTimeMillis()
           val tmp = File(target.absolutePath + ".seedtmp")
           tmp.delete()
           context.assets.open(INDEX_ASSET_PATH).use { input ->
@@ -84,6 +94,25 @@ object IndexSeeder {
           }
           seeded = true
           Log.d(TAG, "Seeded pre-built index (${target.length()} bytes) at ${target.absolutePath}")
+
+          val stats = IndexHistoryStore.readDbStats(context)
+          IndexHistoryStore.append(
+            context,
+            IndexHistoryEntry(
+              id = UUID.randomUUID().toString(),
+              kind = IndexHistoryKind.SEEDED,
+              trigger = trigger,
+              startedAtMillis = startedAt,
+              finishedAtMillis = System.currentTimeMillis(),
+              addedCount = stats.recordCount,
+              skippedCount = 0,
+              failedCount = 0,
+              libraryCount = 0,
+              completed = true,
+              dbRecords = stats.recordCount,
+              dbBytes = stats.fileBytes,
+            ),
+          )
           true
         } catch (t: Throwable) {
           Log.e(TAG, "Failed to seed the pre-built index; the app will index on its own", t)

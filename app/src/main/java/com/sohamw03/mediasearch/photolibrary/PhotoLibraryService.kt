@@ -40,6 +40,9 @@ import kotlinx.coroutines.withContext
 private const val TAG = "PhotoLibraryService"
 private const val PREFS_NAME = "media_search_library_prefs"
 private const val KEY_REMOVED_ASSET_IDS = "removed_asset_ids"
+private const val KEY_EXCLUDED_BUCKET_IDS = "excluded_bucket_ids"
+private const val COLUMN_BUCKET_ID = "bucket_id"
+private const val COLUMN_BUCKET_DISPLAY_NAME = "bucket_display_name"
 
 data class PhotoAsset(
   val id: String,
@@ -50,6 +53,17 @@ data class PhotoAsset(
   val isVideo: Boolean = false,
   val durationMs: Long? = null,
 )
+
+/** A device media folder (MediaStore "bucket") with its asset counts. */
+data class MediaBucket(
+  val id: String,
+  val displayName: String,
+  val imageCount: Int,
+  val videoCount: Int,
+) {
+  val totalCount: Int
+    get() = imageCount + videoCount
+}
 
 /** Service interface for accessing photos, videos, and metadata from the device photo library. */
 interface PhotoLibraryService {
@@ -94,6 +108,18 @@ interface PhotoLibraryService {
 
   /** Creates a [PhotoAsset] from an arbitrary media [Uri], detecting whether it is a video. */
   suspend fun createAssetFromUri(uri: Uri): PhotoAsset
+
+  /** Lists the device's media folders (MediaStore buckets) with per-folder image/video counts. */
+  suspend fun fetchBuckets(): List<MediaBucket> = emptyList()
+
+  /** Folder IDs currently excluded from listing, indexing, and search. */
+  suspend fun getExcludedBucketIds(): Set<String> = emptySet()
+
+  /** Persists the folder exclusion set. */
+  suspend fun setExcludedBucketIds(ids: Set<String>) {}
+
+  /** Returns the IDs of every asset that lives in one of the given folders. */
+  suspend fun fetchAssetIdsInBuckets(bucketIds: Set<String>): List<String> = emptyList()
 }
 
 class DefaultPhotoLibraryService(
@@ -155,13 +181,126 @@ class DefaultPhotoLibraryService(
       prefs.edit().remove(KEY_REMOVED_ASSET_IDS).apply()
     }
 
-  private fun queryMediaStoreAssetIds(removedIds: Set<String> = emptySet()): List<String> {
+  override suspend fun getExcludedBucketIds(): Set<String> =
+    withContext(ioDispatcher) {
+      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.getStringSet(KEY_EXCLUDED_BUCKET_IDS, emptySet())?.toSet() ?: emptySet()
+    }
+
+  override suspend fun setExcludedBucketIds(ids: Set<String>) =
+    withContext(ioDispatcher) {
+      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.edit().putStringSet(KEY_EXCLUDED_BUCKET_IDS, HashSet(ids)).apply()
+    }
+
+  override suspend fun fetchBuckets(): List<MediaBucket> =
+    withContext(ioDispatcher) {
+      val buckets = LinkedHashMap<String, Triple<String, Int, Int>>()
+      val projection =
+        arrayOf(
+          COLUMN_BUCKET_ID,
+          COLUMN_BUCKET_DISPLAY_NAME,
+          MediaStore.Files.FileColumns.MEDIA_TYPE,
+        )
+      val selection =
+        "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
+      val selectionArgs =
+        arrayOf(
+          MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+          MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+        )
+      try {
+        context.contentResolver
+          .query(
+            MediaStore.Files.getContentUri("external"),
+            projection,
+            selection,
+            selectionArgs,
+            null,
+          )
+          ?.use { cursor ->
+            val bucketIdCol = cursor.getColumnIndex(COLUMN_BUCKET_ID)
+            val bucketNameCol = cursor.getColumnIndex(COLUMN_BUCKET_DISPLAY_NAME)
+            val typeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            while (cursor.moveToNext()) {
+              if (bucketIdCol < 0 || cursor.isNull(bucketIdCol)) continue
+              val bucketId = cursor.getString(bucketIdCol) ?: continue
+              val name =
+                if (bucketNameCol >= 0 && !cursor.isNull(bucketNameCol)) {
+                  cursor.getString(bucketNameCol) ?: bucketId
+                } else bucketId
+              val isVideo =
+                typeCol >= 0 &&
+                  cursor.getInt(typeCol) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+              val current = buckets[bucketId] ?: Triple(name, 0, 0)
+              buckets[bucketId] =
+                if (isVideo) {
+                  Triple(current.first, current.second, current.third + 1)
+                } else {
+                  Triple(current.first, current.second + 1, current.third)
+                }
+            }
+          }
+      } catch (e: Exception) {
+        Log.e(TAG, "MediaStore bucket query failed: ${e.message}")
+      }
+      buckets
+        .map { (id, counts) ->
+          MediaBucket(
+            id = id,
+            displayName = counts.first,
+            imageCount = counts.second,
+            videoCount = counts.third,
+          )
+        }
+        .sortedBy { it.displayName.lowercase(Locale.getDefault()) }
+    }
+
+  override suspend fun fetchAssetIdsInBuckets(bucketIds: Set<String>): List<String> =
+    withContext(ioDispatcher) {
+      if (bucketIds.isEmpty()) return@withContext emptyList()
+      val ids = mutableListOf<String>()
+      val placeholders = bucketIds.joinToString(",") { "?" }
+      val selection =
+        "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?) " +
+          "AND $COLUMN_BUCKET_ID IN ($placeholders)"
+      val selectionArgs =
+        arrayOf(
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+          ) + bucketIds.toList()
+      try {
+        context.contentResolver
+          .query(
+            MediaStore.Files.getContentUri("external"),
+            arrayOf(MediaStore.Files.FileColumns._ID),
+            selection,
+            selectionArgs,
+            null,
+          )
+          ?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+            while (cursor.moveToNext()) {
+              ids.add(cursor.getLong(idCol).toString())
+            }
+          }
+      } catch (e: Exception) {
+        Log.e(TAG, "MediaStore bucket asset query failed: ${e.message}")
+      }
+      ids
+    }
+
+  private fun queryMediaStoreAssetIds(
+    removedIds: Set<String> = emptySet(),
+    excludedBucketIds: Set<String> = emptySet(),
+  ): List<String> {
     val ids = mutableListOf<String>()
     val projection =
       arrayOf(
         MediaStore.Files.FileColumns._ID,
         MediaStore.Files.FileColumns.DATE_TAKEN,
         MediaStore.Files.FileColumns.MEDIA_TYPE,
+        COLUMN_BUCKET_ID,
       )
     val selection =
       "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
@@ -184,8 +323,13 @@ class DefaultPhotoLibraryService(
         )
         ?.use { cursor ->
           val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+          val bucketColumn = cursor.getColumnIndex(COLUMN_BUCKET_ID)
           while (cursor.moveToNext()) {
             scannedCount++
+            if (bucketColumn >= 0 && !cursor.isNull(bucketColumn)) {
+              val bucketId = cursor.getString(bucketColumn)
+              if (bucketId != null && bucketId in excludedBucketIds) continue
+            }
             val id = cursor.getLong(idColumn).toString()
             if (id !in removedIds) {
               ids.add(id)
@@ -201,7 +345,11 @@ class DefaultPhotoLibraryService(
         resolver
           .query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_TAKEN),
+            arrayOf(
+              MediaStore.Images.Media._ID,
+              MediaStore.Images.Media.DATE_TAKEN,
+              MediaStore.Images.Media.BUCKET_ID,
+            ),
             null,
             null,
             sortOrder,
@@ -209,7 +357,12 @@ class DefaultPhotoLibraryService(
           ?.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val dateColumn = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+            val bucketColumn = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
             while (cursor.moveToNext()) {
+              if (bucketColumn >= 0 && !cursor.isNull(bucketColumn)) {
+                val bucketId = cursor.getString(bucketColumn)
+                if (bucketId != null && bucketId in excludedBucketIds) continue
+              }
               val id = cursor.getLong(idColumn)
               val dateTaken = if (dateColumn >= 0) cursor.getLong(dateColumn) else 0L
               imageVideoIds.add(id to dateTaken)
@@ -222,7 +375,11 @@ class DefaultPhotoLibraryService(
         resolver
           .query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DATE_TAKEN),
+            arrayOf(
+              MediaStore.Video.Media._ID,
+              MediaStore.Video.Media.DATE_TAKEN,
+              MediaStore.Video.Media.BUCKET_ID,
+            ),
             null,
             null,
             sortOrder,
@@ -230,7 +387,12 @@ class DefaultPhotoLibraryService(
           ?.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             val dateColumn = cursor.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
+            val bucketColumn = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
             while (cursor.moveToNext()) {
+              if (bucketColumn >= 0 && !cursor.isNull(bucketColumn)) {
+                val bucketId = cursor.getString(bucketColumn)
+                if (bucketId != null && bucketId in excludedBucketIds) continue
+              }
               val id = cursor.getLong(idColumn)
               val dateTaken = if (dateColumn >= 0) cursor.getLong(dateColumn) else 0L
               imageVideoIds.add(id to dateTaken)
@@ -246,7 +408,9 @@ class DefaultPhotoLibraryService(
   }
 
   override suspend fun fetchAllAssetIdentifiers(): List<String> =
-    withContext(ioDispatcher) { queryMediaStoreAssetIds(getRemovedAssetIdentifiers()) }
+    withContext(ioDispatcher) {
+      queryMediaStoreAssetIds(getRemovedAssetIdentifiers(), getExcludedBucketIds())
+    }
 
   override suspend fun fetchAsset(id: String): PhotoAsset? =
     withContext(ioDispatcher) {
@@ -426,6 +590,7 @@ class DefaultPhotoLibraryService(
   override suspend fun fetchAllAssets(): List<PhotoAsset> =
     withContext(ioDispatcher) {
       val removedIds = getRemovedAssetIdentifiers()
+      val excludedBucketIds = getExcludedBucketIds()
       val assets = mutableListOf<PhotoAsset>()
       val projection =
         arrayOf(
@@ -435,6 +600,7 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.SIZE,
           MediaStore.Files.FileColumns.DISPLAY_NAME,
           MediaStore.Files.FileColumns.DURATION,
+          COLUMN_BUCKET_ID,
         )
       val selection =
         "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
@@ -462,9 +628,14 @@ class DefaultPhotoLibraryService(
             val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
             val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val durCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DURATION)
+            val bucketCol = cursor.getColumnIndex(COLUMN_BUCKET_ID)
 
             while (cursor.moveToNext()) {
               scannedCount++
+              if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
+                val bucketId = cursor.getString(bucketCol)
+                if (bucketId != null && bucketId in excludedBucketIds) continue
+              }
               val numericId = cursor.getLong(idCol)
               val id = numericId.toString()
               if (id in removedIds) continue
@@ -518,6 +689,7 @@ class DefaultPhotoLibraryService(
                 MediaStore.Images.Media.DATE_TAKEN,
                 MediaStore.Images.Media.SIZE,
                 MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.BUCKET_ID,
               ),
               null,
               null,
@@ -528,7 +700,12 @@ class DefaultPhotoLibraryService(
               val dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
               val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
               val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+              val bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
               while (cursor.moveToNext()) {
+                if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
+                  val bucketId = cursor.getString(bucketCol)
+                  if (bucketId != null && bucketId in excludedBucketIds) continue
+                }
                 val numericId = cursor.getLong(idCol)
                 val id = numericId.toString()
                 val asset =
@@ -564,6 +741,7 @@ class DefaultPhotoLibraryService(
                 MediaStore.Video.Media.SIZE,
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.DURATION,
+                MediaStore.Video.Media.BUCKET_ID,
               ),
               null,
               null,
@@ -575,7 +753,12 @@ class DefaultPhotoLibraryService(
               val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
               val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
               val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+              val bucketCol = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
               while (cursor.moveToNext()) {
+                if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
+                  val bucketId = cursor.getString(bucketCol)
+                  if (bucketId != null && bucketId in excludedBucketIds) continue
+                }
                 val numericId = cursor.getLong(idCol)
                 val id = numericId.toString()
                 val asset =

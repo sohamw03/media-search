@@ -45,12 +45,14 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,6 +65,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -79,6 +82,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -187,16 +191,18 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val selectedIds by viewModel.selectedIds.collectAsState()
   val isSelectionMode by viewModel.isSelectionModeActive.collectAsState()
   val isCameraActive by viewModel.isLiveCameraSearchActive.collectAsState()
+  val unavailableIds by viewModel.unavailableIds.collectAsState()
+  val searchRevision by viewModel.searchRevision.collectAsState()
 
   val workManager = remember { WorkManager.getInstance(context) }
   val workInfos by
     workManager.getWorkInfosForUniqueWorkFlow(MediaIndexingWorker.UNIQUE_WORK_NAME).collectAsState(initial = emptyList())
   val isIndexingRunning = workInfos.any { !it.state.isFinished }
 
-  var detailMatch by remember { mutableStateOf<MatchedAssetResult?>(null) }
-  var fullscreenAsset by remember { mutableStateOf<PhotoAsset?>(null) }
-  var vectorInfoMatch by remember { mutableStateOf<MatchedAssetResult?>(null) }
+  var viewerAssetId by remember { mutableStateOf<String?>(null) }
   var showReindexConfirm by remember { mutableStateOf(false) }
+  var showIndexHistory by remember { mutableStateOf(false) }
+  var showFolderManager by remember { mutableStateOf(false) }
   var showDeleteModelConfirm by remember { mutableStateOf(false) }
   var showModelInfo by remember { mutableStateOf(false) }
   var menuExpanded by remember { mutableStateOf(false) }
@@ -208,6 +214,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     if (canReadMedia) {
       viewModel.ensureRetrievalService()
       viewModel.refreshAssets()
+      viewModel.refreshUnavailableIds()
     }
   }
 
@@ -219,7 +226,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   }
 
   // Pick up rows written by the indexing worker.
-  LaunchedEffect(workInfos) { viewModel.syncIndex() }
+  LaunchedEffect(workInfos) {
+    viewModel.syncIndex()
+    viewModel.refreshUnavailableIds()
+  }
 
   // Let the worker know when the screen is visible so it can throttle politely.
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -247,11 +257,20 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
+  // Jump back to the top whenever the result set changes (new search, cleared search).
+  LaunchedEffect(searchRevision) {
+    runCatching { gridState.scrollToItem(0) }
+  }
+
   val totalCount = allAssets.size
   val indexedCount = remember(allAssets, indexedIds) { allAssets.count { it.id in indexedIds } }
   val unindexedCount = (totalCount - indexedCount).coerceAtLeast(0)
-  val showIndexingCard =
-    canReadMedia && totalCount > 0 && (isIndexingRunning || unindexedCount > 0)
+  val unavailableCount =
+    remember(allAssets, indexedIds, unavailableIds) {
+      allAssets.count { it.id !in indexedIds && it.id in unavailableIds }
+    }
+  val pendingCount = (unindexedCount - unavailableCount).coerceAtLeast(0)
+  val showIndexingCard = canReadMedia && totalCount > 0 && (isIndexingRunning || pendingCount > 0)
 
   val currentResults = (searchState as? SearchUiState.Results)?.matches
 
@@ -272,14 +291,25 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             }
           },
           actions = {
-            IconButton(onClick = viewModel::openLiveCameraSearch) {
-              Icon(Icons.Default.PhotoCamera, contentDescription = "Search with camera")
-            }
             Box {
               IconButton(onClick = { menuExpanded = true }) {
                 Icon(Icons.Default.MoreVert, contentDescription = "More options")
               }
               DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                DropdownMenuItem(
+                  text = { Text("Index history") },
+                  onClick = {
+                    menuExpanded = false
+                    showIndexHistory = true
+                  },
+                )
+                DropdownMenuItem(
+                  text = { Text("Manage folders") },
+                  onClick = {
+                    menuExpanded = false
+                    showFolderManager = true
+                  },
+                )
                 DropdownMenuItem(
                   text = { Text("Rebuild search index") },
                   onClick = {
@@ -327,63 +357,28 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                   }
                 }
               } else null,
+            onShare = {
+              ShareUtils.shareAssets(context, allAssets.filter { it.id in selectedIds })
+            },
             onRemove = viewModel::removeSelectedPhotos,
           )
         }
       },
     ) { padding ->
-      Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-        // Search bar
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          OutlinedTextField(
-            value = searchText,
-            onValueChange = { viewModel.onSearchTextChanged(it) },
-            modifier = Modifier.weight(1f),
-            placeholder = { Text(if (canReadMedia) "Search photos and videos" else "No media access") },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            trailingIcon = {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                if (searchText.isNotEmpty()) {
-                  IconButton(onClick = viewModel::clearSearch) {
-                    Icon(Icons.Default.Close, contentDescription = "Clear search")
-                  }
-                }
-                IconButton(onClick = viewModel::openLiveCameraSearch) {
-                  Icon(Icons.Default.PhotoCamera, contentDescription = "Search with camera")
-                }
-                IconButton(
-                  onClick = {
-                    pickImageLauncher.launch(
-                      PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                  }
-                ) {
-                  Icon(Icons.Default.ImageSearch, contentDescription = "Search with a photo")
-                }
-              }
-            },
-            singleLine = true,
-            enabled = canReadMedia,
-            shape = RoundedCornerShape(28.dp),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions =
-              KeyboardActions(
-                onSearch = { viewModel.onSearchTextChanged(searchText, immediate = true) }
-              ),
-          )
-        }
+      Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+          // Room for the floating search bar that overlays the content.
+          Spacer(modifier = Modifier.height(FloatingSearchBarReservedHeight))
 
-        if (hasPartialAccess && !hasFullAccess) {
-          LimitedAccessBanner(onManage = requestAccess)
-        }
+          if (hasPartialAccess && !hasFullAccess) {
+            LimitedAccessBanner(onManage = requestAccess)
+          }
 
         if (showIndexingCard) {
           IndexingProgressCard(
             indexedCount = indexedCount,
             totalCount = totalCount,
+            unavailableCount = unavailableCount,
             isRunning = isIndexingRunning,
             onPause = viewModel::pauseIndexing,
             onResume = viewModel::resumeIndexing,
@@ -449,7 +444,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       if (isSelectionMode) {
                         viewModel.togglePhotoSelection(match.asset.id)
                       } else {
-                        detailMatch = match
+                        viewerAssetId = match.asset.id
                       }
                     },
                     onLongClick = { viewModel.enterSelectionMode(match.asset.id) },
@@ -491,12 +486,13 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                   photoLibraryService = viewModel.photoLibraryService,
                   isSelected = asset.id in selectedIds,
                   isSelectionMode = isSelectionMode,
-                  isDimmed = unindexedCount > 0 && asset.id !in indexedIds,
+                  isDimmed =
+                    pendingCount > 0 && asset.id !in indexedIds && asset.id !in unavailableIds,
                   onClick = {
                     if (isSelectionMode) {
                       viewModel.togglePhotoSelection(asset.id)
                     } else {
-                      detailMatch = MatchedAssetResult(asset = asset)
+                      viewerAssetId = asset.id
                     }
                   },
                   onLongClick = { viewModel.enterSelectionMode(asset.id) },
@@ -506,52 +502,59 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           }
         }
       }
+
+      FloatingSearchBar(
+        searchText = searchText,
+        canReadMedia = canReadMedia,
+        onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
+        onClearSearch = viewModel::clearSearch,
+        onCameraSearch = viewModel::openLiveCameraSearch,
+        onPickImage = {
+          pickImageLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+          )
+        },
+        onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
+        modifier = Modifier.align(Alignment.TopCenter),
+      )
     }
+  }
 
-    // -----------------------------------------------------------------------------------------
-    // Overlays
-    // -----------------------------------------------------------------------------------------
+  // -----------------------------------------------------------------------------------------
+  // Overlays
+  // -----------------------------------------------------------------------------------------
 
-    fullscreenAsset?.let { asset ->
-      ZoomableImageViewer(
-        asset = asset,
+  val viewerAssets = currentResults?.map { it.asset } ?: allAssets
+  val openViewerId = viewerAssetId
+  if (openViewerId != null) {
+    if (viewerAssets.any { it.id == openViewerId }) {
+      MediaViewerScreen(
+        assets = viewerAssets,
+        startAssetId = openViewerId,
         photoLibraryService = viewModel.photoLibraryService,
-        onDismiss = { fullscreenAsset = null },
-      )
-    }
-
-    if (isCameraActive) {
-      CameraSearchScreen(viewModel)
-    }
-
-    detailMatch?.let { match ->
-      PhotoDetailDialog(
-        match = match,
-        photoLibraryService = viewModel.photoLibraryService,
-        onDismiss = { detailMatch = null },
-        onFindSimilar = {
-          detailMatch = null
-          viewModel.searchSimilarImages(match.asset)
+        onDismiss = { viewerAssetId = null },
+        onFindSimilar = { asset ->
+          viewerAssetId = null
+          viewModel.searchSimilarImages(asset)
         },
-        onShowVectorDetails = {
-          detailMatch = null
-          vectorInfoMatch = match
-        },
-        onOpenFullscreen = {
-          detailMatch = null
-          fullscreenAsset = match.asset
-        },
+        loadEmbedding = viewModel::fetchRecordEmbedding,
       )
+    } else {
+      LaunchedEffect(openViewerId) { viewerAssetId = null }
     }
+  }
 
-    vectorInfoMatch?.let { match ->
-      EmbeddingInfoDialog(
-        recordId = match.asset.id,
-        similarity = match.similarity,
-        loadRecord = viewModel::fetchRecordEmbedding,
-        onDismiss = { vectorInfoMatch = null },
-      )
-    }
+  if (isCameraActive) {
+    CameraSearchScreen(viewModel)
+  }
+
+  if (showIndexHistory) {
+    IndexHistoryScreen(viewModel = viewModel, onDismiss = { showIndexHistory = false })
+  }
+
+  if (showFolderManager) {
+    FolderManagerScreen(viewModel = viewModel, onDismiss = { showFolderManager = false })
+  }
 
     if (showReindexConfirm) {
       AlertDialog(
@@ -689,6 +692,7 @@ private fun LimitedAccessBanner(onManage: () -> Unit) {
 private fun IndexingProgressCard(
   indexedCount: Int,
   totalCount: Int,
+  unavailableCount: Int,
   isRunning: Boolean,
   onPause: () -> Unit,
   onResume: () -> Unit,
@@ -707,7 +711,12 @@ private fun IndexingProgressCard(
             fontWeight = FontWeight.SemiBold,
           )
           Text(
-            text = "$indexedCount of $totalCount indexed · search works while indexing",
+            text =
+              buildString {
+                append("$indexedCount of $totalCount indexed")
+                if (unavailableCount > 0) append(" · $unavailableCount couldn't be read")
+                if (isRunning) append(" · search works while indexing")
+              },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -735,6 +744,7 @@ private fun SelectionBottomBar(
   selectedCount: Int,
   onCancel: () -> Unit,
   onFindSimilar: (() -> Unit)?,
+  onShare: () -> Unit,
   onRemove: () -> Unit,
 ) {
   Surface(tonalElevation = 3.dp) {
@@ -751,9 +761,79 @@ private fun SelectionBottomBar(
         modifier = Modifier.weight(1f),
       )
       if (onFindSimilar != null) {
-        TextButton(onClick = onFindSimilar) { Text("Find similar") }
+        IconButton(onClick = onFindSimilar) {
+          Icon(Icons.Default.ImageSearch, contentDescription = "Find similar")
+        }
       }
-      TextButton(onClick = onRemove, enabled = selectedCount > 0) { Text("Remove") }
+      IconButton(onClick = onShare, enabled = selectedCount > 0) {
+        Icon(Icons.Default.Share, contentDescription = "Share selection")
+      }
+      IconButton(onClick = onRemove, enabled = selectedCount > 0) {
+        Icon(Icons.Default.Delete, contentDescription = "Remove selection")
+      }
     }
+  }
+}
+
+/** Vertical room reserved for the floating search bar (field height + margins). */
+private val FloatingSearchBarReservedHeight = 72.dp
+
+/**
+ * Floating search pill that hovers over the library grid: rounded, elevated, and inset from the
+ * screen edges, with the text field blended into the surface so it reads as one floating element.
+ */
+@Composable
+private fun FloatingSearchBar(
+  searchText: String,
+  canReadMedia: Boolean,
+  onSearchTextChanged: (String) -> Unit,
+  onClearSearch: () -> Unit,
+  onCameraSearch: () -> Unit,
+  onPickImage: () -> Unit,
+  onSearchNow: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = RoundedCornerShape(28.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    shadowElevation = 8.dp,
+    modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+  ) {
+    OutlinedTextField(
+      value = searchText,
+      onValueChange = onSearchTextChanged,
+      modifier = Modifier.fillMaxWidth(),
+      placeholder = { Text(if (canReadMedia) "Search photos and videos" else "No media access") },
+      leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+      trailingIcon = {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          if (searchText.isNotEmpty()) {
+            IconButton(onClick = onClearSearch) {
+              Icon(Icons.Default.Close, contentDescription = "Clear search")
+            }
+          }
+          IconButton(onClick = onCameraSearch) {
+            Icon(Icons.Default.PhotoCamera, contentDescription = "Search with camera")
+          }
+          IconButton(onClick = onPickImage) {
+            Icon(Icons.Default.ImageSearch, contentDescription = "Search with a photo")
+          }
+        }
+      },
+      singleLine = true,
+      enabled = canReadMedia,
+      shape = RoundedCornerShape(28.dp),
+      colors =
+        OutlinedTextFieldDefaults.colors(
+          focusedContainerColor = Color.Transparent,
+          unfocusedContainerColor = Color.Transparent,
+          disabledContainerColor = Color.Transparent,
+          focusedBorderColor = Color.Transparent,
+          unfocusedBorderColor = Color.Transparent,
+          disabledBorderColor = Color.Transparent,
+        ),
+      keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+      keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
+    )
   }
 }

@@ -24,10 +24,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.data.IndexDbStats
+import com.sohamw03.mediasearch.data.IndexHistoryEntry
+import com.sohamw03.mediasearch.data.IndexHistoryStore
 import com.sohamw03.mediasearch.data.IndexSeeder
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
+import com.sohamw03.mediasearch.photolibrary.MediaBucket
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
@@ -173,13 +177,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   // Indexing
   // ---------------------------------------------------------------------------------------------
 
-  fun startIndexing(forceRestart: Boolean = false) {
+  fun startIndexing(
+    forceRestart: Boolean = false,
+    trigger: String = MediaIndexingWorker.TRIGGER_AUTO,
+  ) {
     val modelPath = ModelStore.modelPathOrNull() ?: return
     MediaIndexingWorker.enqueue(
       context = getApplication<Application>(),
       modelPath = modelPath,
       accelerator = defaultAccelerator,
       forceRestart = forceRestart,
+      trigger = trigger,
     )
   }
 
@@ -188,7 +196,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun resumeIndexing() {
-    startIndexing()
+    startIndexing(trigger = MediaIndexingWorker.TRIGGER_RESUME)
   }
 
   /** Deletes every vector record and restarts indexing from scratch. */
@@ -198,7 +206,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       retrievalService?.deleteAllRecords()
       _indexedIds.value = emptySet()
       clearSearch()
-      startIndexing(forceRestart = true)
+      startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_REBUILD)
     }
   }
 
@@ -212,11 +220,199 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Unavailable media
+  // ---------------------------------------------------------------------------------------------
+
+  private val _unavailableIds = MutableStateFlow<Set<String>>(emptySet())
+
+  /**
+   * Asset IDs the indexer tried but could not read (missing files, decode failures). They stay out
+   * of the "still to index" count so a single bad file can no longer pin the indexing card on
+   * screen forever; a later run retries them.
+   */
+  val unavailableIds: StateFlow<Set<String>> = _unavailableIds.asStateFlow()
+
+  /** Re-reads the "could not index" list written by the background worker. */
+  fun refreshUnavailableIds() {
+    _unavailableIds.value = MediaIndexingWorker.unavailableAssetIds(getApplication())
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Index history & maintenance
+  // ---------------------------------------------------------------------------------------------
+
+  private val _indexHistory = MutableStateFlow<List<IndexHistoryEntry>>(emptyList())
+  val indexHistory: StateFlow<List<IndexHistoryEntry>> = _indexHistory.asStateFlow()
+
+  private val _indexDbStats = MutableStateFlow<IndexDbStats?>(null)
+  val indexDbStats: StateFlow<IndexDbStats?> = _indexDbStats.asStateFlow()
+
+  /** True while a maintenance action (restore / delete data) is running. */
+  private val _isIndexMaintenanceRunning = MutableStateFlow(false)
+  val isIndexMaintenanceRunning: StateFlow<Boolean> = _isIndexMaintenanceRunning.asStateFlow()
+
+  /** Re-reads the persisted index history log and the on-disk database stats. */
+  fun refreshIndexHistory() {
+    viewModelScope.launch {
+      val app = getApplication<Application>()
+      _indexHistory.value = IndexHistoryStore.read(app)
+      _indexDbStats.value = IndexHistoryStore.readDbStats(app)
+    }
+  }
+
+  /**
+   * Pauses indexing and replaces the current vector store with the pre-built index that ships in
+   * the APK, then reloads records from disk.
+   */
+  fun restorePrebuiltIndex() {
+    if (_isIndexMaintenanceRunning.value) return
+    viewModelScope.launch {
+      _isIndexMaintenanceRunning.value = true
+      try {
+        val app = getApplication<Application>()
+        exitSelectionMode()
+        MediaIndexingWorker.cancel(app)
+        IndexSeeder.ensureSeeded(app, force = true, trigger = "restored")
+        retrievalService?.loadFromDatabase()
+        _indexedIds.value = retrievalService?.fetchRecordIdentifiers() ?: emptySet()
+        clearSearch()
+        refreshAssets()
+        refreshIndexHistory()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not restore the pre-built index", e)
+      } finally {
+        _isIndexMaintenanceRunning.value = false
+      }
+    }
+  }
+
+  /** Deletes every embedded record; search returns nothing until the index is rebuilt. */
+  fun deleteIndexData() {
+    if (_isIndexMaintenanceRunning.value) return
+    viewModelScope.launch {
+      _isIndexMaintenanceRunning.value = true
+      try {
+        exitSelectionMode()
+        MediaIndexingWorker.cancel(getApplication<Application>())
+        retrievalService?.deleteAllRecords()
+        _indexedIds.value = emptySet()
+        clearSearch()
+        refreshIndexHistory()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not delete index data", e)
+      } finally {
+        _isIndexMaintenanceRunning.value = false
+      }
+    }
+  }
+
+  /** Forgets every recorded indexing event. */
+  fun clearIndexHistory() {
+    viewModelScope.launch {
+      IndexHistoryStore.clear(getApplication<Application>())
+      refreshIndexHistory()
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Folders (MediaStore buckets)
+  // ---------------------------------------------------------------------------------------------
+
+  private val _buckets = MutableStateFlow<List<MediaBucket>>(emptyList())
+  val buckets: StateFlow<List<MediaBucket>> = _buckets.asStateFlow()
+
+  private val _excludedBucketIds = MutableStateFlow<Set<String>>(emptySet())
+  val excludedBucketIds: StateFlow<Set<String>> = _excludedBucketIds.asStateFlow()
+
+  private val _isLoadingBuckets = MutableStateFlow(false)
+  val isLoadingBuckets: StateFlow<Boolean> = _isLoadingBuckets.asStateFlow()
+
+  private val _isApplyingFolderChanges = MutableStateFlow(false)
+  val isApplyingFolderChanges: StateFlow<Boolean> = _isApplyingFolderChanges.asStateFlow()
+
+  /** Loads the device's media folders and the current exclusion set. */
+  fun loadFolders() {
+    viewModelScope.launch {
+      _isLoadingBuckets.value = true
+      try {
+        _buckets.value = photoLibraryService.fetchBuckets()
+        _excludedBucketIds.value = photoLibraryService.getExcludedBucketIds()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not load media folders", e)
+      } finally {
+        _isLoadingBuckets.value = false
+      }
+    }
+  }
+
+  /** Stages a folder exclusion toggle; call [applyFolderChanges] to persist it. */
+  fun toggleBucketExcluded(bucketId: String) {
+    _excludedBucketIds.update { if (bucketId in it) it - bucketId else it + bucketId }
+  }
+
+  /**
+   * Applies staged folder changes: newly excluded folders have their vector records deleted (so
+   * they disappear from search immediately), newly included folders are queued for indexing.
+   *
+   * @param onApplied invoked on the main thread once the changes are persisted.
+   */
+  fun applyFolderChanges(onApplied: () -> Unit = {}) {
+    if (_isApplyingFolderChanges.value) return
+    viewModelScope.launch {
+      _isApplyingFolderChanges.value = true
+      try {
+        val previous = photoLibraryService.getExcludedBucketIds()
+        val current = _excludedBucketIds.value
+        val newlyExcluded = current - previous
+        val newlyIncluded = previous - current
+
+        photoLibraryService.setExcludedBucketIds(current)
+
+        val service = retrievalService
+        if (service != null && newlyExcluded.isNotEmpty()) {
+          for (id in photoLibraryService.fetchAssetIdsInBuckets(newlyExcluded)) {
+            service.deleteRecord(id)
+            service.deleteRecordsWithIdPrefix("${id}_part_")
+          }
+          service.loadFromDatabase()
+        }
+
+        if (newlyIncluded.isNotEmpty()) {
+          startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
+        }
+
+        clearSearch()
+        refreshAssets()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not apply folder changes", e)
+      } finally {
+        _isApplyingFolderChanges.value = false
+        onApplied()
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Search (text / similar image)
   // ---------------------------------------------------------------------------------------------
 
   private val _searchText = MutableStateFlow("")
   val searchText: StateFlow<String> = _searchText.asStateFlow()
+
+  /**
+   * Bumped whenever the grid's contents change (new results or a cleared search) so the screen can
+   * scroll back to the top for the new result set.
+   */
+  private val _searchRevision = MutableStateFlow(0)
+  val searchRevision: StateFlow<Int> = _searchRevision.asStateFlow()
 
   private val _searchState = MutableStateFlow<SearchUiState>(SearchUiState.Empty)
   val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
@@ -330,6 +526,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         .distinctBy { it.asset.id }
         .sortedByDescending { it.similarity ?: 0f }
     _searchState.value = SearchUiState.Results(matched)
+    _searchRevision.update { it + 1 }
   }
 
   fun clearSearch() {
@@ -338,6 +535,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     _searchText.value = ""
     _searchedAsset.value = null
     _searchState.value = SearchUiState.Empty
+    _searchRevision.update { it + 1 }
   }
 
   // ---------------------------------------------------------------------------------------------

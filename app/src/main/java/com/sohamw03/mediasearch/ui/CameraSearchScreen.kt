@@ -18,6 +18,7 @@ package com.sohamw03.mediasearch.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -90,7 +92,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
   val results by viewModel.cameraSearchResults.collectAsState()
   val isSearching by viewModel.isCameraSearching.collectAsState()
   val carouselListState = rememberLazyListState()
-  var detailMatch by remember { mutableStateOf<MatchedAssetResult?>(null) }
+  var viewerAssetId by remember { mutableStateOf<String?>(null) }
 
   LaunchedEffect(results) {
     if (results.isNotEmpty()) {
@@ -98,10 +100,14 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+  BackHandler(onBack = viewModel::closeLiveCameraSearch)
+
+  Box(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
     // Header
     Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+      modifier =
+        Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       IconButton(onClick = viewModel::closeLiveCameraSearch) {
@@ -284,7 +290,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             CameraSearchResultTile(
               match = match,
               photoLibraryService = viewModel.photoLibraryService,
-              onClick = { detailMatch = match },
+              onClick = { viewerAssetId = match.asset.id },
             )
           }
         }
@@ -292,19 +298,20 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  val match = detailMatch
-  if (match != null) {
-    PhotoDetailDialog(
-      match = match,
-      photoLibraryService = viewModel.photoLibraryService,
-      onDismiss = { detailMatch = null },
-      onFindSimilar = {
-        detailMatch = null
-        viewModel.closeLiveCameraSearch()
-        viewModel.searchSimilarImages(match.asset)
-      },
-      onShowVectorDetails = { detailMatch = null },
-      onOpenFullscreen = { detailMatch = null },
-    )
+    val viewerId = viewerAssetId
+    val resultAssets = results.map { it.asset }.distinctBy { it.id }
+    if (viewerId != null && resultAssets.any { it.id == viewerId }) {
+      MediaViewerScreen(
+        assets = resultAssets,
+        startAssetId = viewerId,
+        photoLibraryService = viewModel.photoLibraryService,
+        onDismiss = { viewerAssetId = null },
+        onFindSimilar = { asset ->
+          viewerAssetId = null
+          viewModel.closeLiveCameraSearch()
+          viewModel.searchSimilarImages(asset)
+        },
+      )
+    }
   }
 }
