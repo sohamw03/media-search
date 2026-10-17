@@ -48,7 +48,7 @@ function Send-CsFile([string]$cs, [string]$remote, [string]$local, [string]$post
   }
 }
 
-function Receive-CsFile([string]$cs, [string]$remote) {
+function Receive-CsFile([string]$cs, [string]$remote, [string]$destPath) {
   $dir = Join-Path ([IO.Path]::GetTempPath()) ("media-search-get-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   try {
@@ -58,7 +58,8 @@ function Receive-CsFile([string]$cs, [string]$remote) {
     }
     $file = Join-Path $dir (Split-Path -Leaf $remote)
     if (-not (Test-Path $file)) { throw "download produced no file for $remote" }
-    return [IO.File]::ReadAllBytes($file)
+    # Stream the copy; ReadAllBytes on a ~240 MB APK blows up the PowerShell heap.
+    Copy-Item -Force $file $destPath
   } finally {
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
   }
@@ -132,10 +133,9 @@ if ($ApkFlavor -eq "release") {
 $ls = Invoke-Cs $csName ("ls -1 " + $lsPattern + " 2>/dev/null | head -1")
 $remoteApk = @($ls.Text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | Select-Object -Last 1)
 if (-not $remoteApk) { throw "BUILD OK but no APK found in $RemoteApkDir" }
-$bytes = Receive-CsFile $csName $remoteApk[0]
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 $localApk = Join-Path $DistDir "$Label.apk"
-[IO.File]::WriteAllBytes($localApk, $bytes)
+Receive-CsFile $csName $remoteApk[0] $localApk
 Write-Output "--- result ---"
 Write-Output "APK: $localApk"
-Write-Output ("size: {0:N2} MB" -f ($bytes.Length / 1MB))
+Write-Output ("size: {0:N2} MB" -f ((Get-Item $localApk).Length / 1MB))

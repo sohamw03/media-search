@@ -22,7 +22,6 @@ import android.net.Uri
 import android.util.Log
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import java.io.File
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -32,21 +31,18 @@ private const val TAG = "IndexImporter"
  * Installs an existing vector index database into the app.
  *
  * The app does not ship a pre-built index; instead the user can pick a database file (for example
- * one exported from another install of this app) through the Index history screen. The file must
- * be a MediaPipe `SqliteVectorStore` database (`rag_vector_store` table with embeddings), and it
- * replaces whatever index is currently stored.
+ * one exported from another install of this app) through the Indexes screen. The file must be a
+ * MediaPipe `SqliteVectorStore` database (`rag_vector_store` table with embeddings), and it
+ * becomes the app's active index.
  */
 object IndexImporter {
-  /** Trigger label recorded for imports, rendered by the Index history screen. */
-  const val TRIGGER_IMPORTED = "imported"
-
   /** Anything smaller than this is treated as a truncated or invalid database. */
   private const val MIN_VALID_DB_BYTES = 64L * 1024
 
   private const val VECTOR_TABLE = "rag_vector_store"
 
   sealed interface ImportResult {
-    data class Success(val recordCount: Int) : ImportResult
+    data class Success(val recordCount: Int, val sizeBytes: Long) : ImportResult
 
     data class Failure(val message: String) : ImportResult
   }
@@ -55,11 +51,10 @@ object IndexImporter {
    * Copies the database at [uri] over the app's vector store, after validating it.
    *
    * The current database is kept aside as a rollback until the new file is in place, so a failed
-   * import cannot destroy the existing index. On success a history entry is recorded.
+   * import cannot destroy the existing index.
    */
   suspend fun importFromUri(context: Context, uri: Uri): ImportResult =
     withContext(Dispatchers.IO) {
-      val startedAt = System.currentTimeMillis()
       val target = File(ModelProvider.databasePath(context))
       val dir = target.parentFile
       if (dir == null) {
@@ -69,8 +64,9 @@ object IndexImporter {
 
       val tmp = File(dir, "${target.name}.import")
       val backup = File(dir, "${target.name}.previous")
-      tmp.delete()
-      backup.delete()
+      // Sweep scratch files (and their SQLite sidecars) from previous attempts.
+      deleteWithSidecars(tmp)
+      deleteWithSidecars(backup)
 
       try {
         val input = context.contentResolver.openInputStream(uri)
@@ -82,18 +78,18 @@ object IndexImporter {
         }
 
         if (tmp.length() < MIN_VALID_DB_BYTES) {
-          tmp.delete()
+          deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure("That file is too small to be an index database.")
         }
         val recordCount = countVectorRecords(tmp)
         if (recordCount == null) {
-          tmp.delete()
+          deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure(
             "That file isn't a Media Search index (no vector data found)."
           )
         }
         if (recordCount == 0) {
-          tmp.delete()
+          deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure("That index contains no usable vectors.")
         }
 
@@ -103,7 +99,7 @@ object IndexImporter {
         // from the old database makes the freshly imported one read as empty (or refuse to open).
         val sidecarSuffixes = listOf("-wal", "-shm", "-journal")
         if (target.exists() && !target.renameTo(backup)) {
-          tmp.delete()
+          deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure("Couldn't replace the current index.")
         }
         val parkedSidecars = mutableListOf<Pair<File, File>>()
@@ -114,10 +110,11 @@ object IndexImporter {
           if (from.exists() && from.renameTo(to)) parkedSidecars.add(Pair(from, to))
         }
 
+        deleteSidecars(tmp)
         var installed = tmp.renameTo(target)
         if (!installed) {
           installed = runCatching { tmp.copyTo(target, overwrite = true) }.isSuccess
-          tmp.delete()
+          deleteWithSidecars(tmp)
         }
         if (!installed) {
           // Put the previous database back, sidecars and all.
@@ -134,32 +131,27 @@ object IndexImporter {
           File(dir, target.name + suffix).delete()
         }
 
-        val stats = IndexHistoryStore.readDbStats(context)
-        IndexHistoryStore.append(
-          context,
-          IndexHistoryEntry(
-            id = UUID.randomUUID().toString(),
-            kind = IndexHistoryKind.SEEDED,
-            trigger = TRIGGER_IMPORTED,
-            startedAtMillis = startedAt,
-            finishedAtMillis = System.currentTimeMillis(),
-            addedCount = stats.recordCount,
-            skippedCount = 0,
-            failedCount = 0,
-            libraryCount = 0,
-            completed = true,
-            dbRecords = stats.recordCount,
-            dbBytes = stats.fileBytes,
-          ),
-        )
+        val stats = IndexCatalog.readDbStats(target)
         Log.d(TAG, "Imported index: ${stats.recordCount} records, ${stats.fileBytes} bytes")
-        ImportResult.Success(recordCount = stats.recordCount)
+        ImportResult.Success(recordCount = stats.recordCount, sizeBytes = stats.fileBytes)
       } catch (t: Throwable) {
         Log.e(TAG, "Index import failed", t)
-        tmp.delete()
+        deleteWithSidecars(tmp)
         ImportResult.Failure("Import failed: ${t.message ?: "unknown error"}")
       }
     }
+
+  /** Deletes a scratch database and any SQLite sidecar files it may have created. */
+  private fun deleteWithSidecars(db: File) {
+    deleteSidecars(db)
+    db.delete()
+  }
+
+  private fun deleteSidecars(db: File) {
+    for (suffix in listOf("-wal", "-shm", "-journal")) {
+      File(db.absolutePath + suffix).delete()
+    }
+  }
 
   /** Returns the number of embedded records in [file], or `null` when it is not a vector database. */
   private fun countVectorRecords(file: File): Int? =

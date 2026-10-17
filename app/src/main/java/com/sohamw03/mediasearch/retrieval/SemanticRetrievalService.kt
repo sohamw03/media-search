@@ -389,11 +389,12 @@ open class SemanticRetrievalService(
   /** Body of [loadFromDatabase]. Performs blocking disk I/O; call only from [ioDispatcher]. */
   private fun loadIndexedIdsBlocking(replaceExisting: Boolean = false) {
     if (isClosed) return
-    // Marked up front so a failed or empty load does not make every later call retry the query.
-    indexLoaded = true
-
     try {
       val ids = vectorStore.getAllRecordIds().toSet()
+      // Only latch after a successful read. A failed read (say, while the database file is being
+      // swapped underneath) must be retried by the next caller instead of pinning this instance to
+      // a permanently empty record set.
+      indexLoaded = true
       if (replaceExisting) {
         _indexedIds.value = ids
       } else {

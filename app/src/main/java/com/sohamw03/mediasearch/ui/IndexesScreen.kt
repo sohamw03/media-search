@@ -20,7 +20,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -36,8 +35,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,8 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.sohamw03.mediasearch.data.IndexHistoryEntry
-import com.sohamw03.mediasearch.data.IndexHistoryKind
+import com.sohamw03.mediasearch.data.IndexVersion
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -75,27 +75,29 @@ private enum class IndexMaintenanceAction {
   REBUILD,
   IMPORT,
   DELETE_DATA,
-  CLEAR_HISTORY,
 }
 
 /**
- * Lists every recorded indexing event (index installations and background runs) and offers index
- * maintenance actions: rebuild, import a database file, delete data, clear the log.
+ * Lists every index on the device - the active one and the older ones kept aside - so the user can
+ * switch between them and carry on indexing from whichever they pick. Also hosts the index
+ * maintenance actions: importing a database file, rebuilding, and wiping the active index.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
-  val history by viewModel.indexHistory.collectAsState()
-  val dbStats by viewModel.indexDbStats.collectAsState()
+fun IndexesScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
+  val versions by viewModel.indexVersions.collectAsState()
+  val activeId by viewModel.activeIndexVersionId.collectAsState()
   val isBusy by viewModel.isIndexMaintenanceRunning.collectAsState()
   var pendingAction by remember { mutableStateOf<IndexMaintenanceAction?>(null) }
+  var pendingActivate by remember { mutableStateOf<IndexVersion?>(null) }
+  var pendingDelete by remember { mutableStateOf<IndexVersion?>(null) }
 
   val importLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) viewModel.importIndexFromUri(uri)
     }
 
-  LaunchedEffect(Unit) { viewModel.refreshIndexHistory() }
+  LaunchedEffect(Unit) { viewModel.refreshIndexVersions() }
   BackHandler(onBack = onDismiss)
 
   Scaffold(
@@ -103,9 +105,9 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
       TopAppBar(
         title = {
           Column {
-            Text("Index history", fontWeight = FontWeight.Bold)
+            Text("Indexes", fontWeight = FontWeight.Bold)
             Text(
-              text = "How the search index was built",
+              text = "Pick an index to search and continue from",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -125,14 +127,6 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       item {
-        CurrentIndexCard(
-          recordCount = dbStats?.recordCount ?: 0,
-          sizeBytes = dbStats?.fileBytes ?: 0L,
-          lastModifiedMillis = dbStats?.lastModifiedMillis ?: 0L,
-        )
-      }
-
-      item {
         MaintenanceActions(
           isBusy = isBusy,
           onAction = { pendingAction = it },
@@ -142,23 +136,31 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
       item {
         Spacer(modifier = Modifier.height(2.dp))
         Text(
-          text = "EVENTS",
+          text = "YOUR INDEXES",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
 
-      if (history.isEmpty()) {
+      items(versions, key = { it.id }) { version ->
+        IndexVersionCard(
+          version = version,
+          isActive = version.id == activeId,
+          isBusy = isBusy,
+          onActivate = { pendingActivate = version },
+          onDelete = { pendingDelete = version },
+        )
+      }
+
+      if (versions.isEmpty()) {
         item {
           Text(
-            text = "No events recorded yet. Import an index file or run indexing to see " +
-              "entries here.",
+            text = "No indexes yet. Import an index file, or build one on this device by " +
+              "letting indexing run.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-      } else {
-        items(history, key = { it.id }) { entry -> HistoryEntryCard(entry) }
       }
     }
   }
@@ -170,29 +172,23 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
         IndexMaintenanceAction.REBUILD ->
           Triple(
             "Rebuild the search index?",
-            "Every photo and video will be embedded again. This can take a while on large " +
-              "libraries.",
+            "Every photo and video will be embedded again in the active index. This can take a " +
+              "while on large libraries.",
             "Rebuild",
           )
         IndexMaintenanceAction.IMPORT ->
           Triple(
             "Import an index file?",
-            "Pick a Media Search index database (.db) you moved to this phone. It replaces the " +
-              "current index; anything it doesn't cover is indexed in the background afterwards.",
+            "Pick a Media Search index database (.db). It becomes a new index on this list; the " +
+              "one you're using now is kept, so you can always switch back.",
             "Choose file",
           )
         IndexMaintenanceAction.DELETE_DATA ->
           Triple(
             "Delete index data?",
-            "All embeddings are deleted and search returns nothing until you rebuild the index " +
-              "or import an index file.",
+            "All embeddings in the active index are deleted and search returns nothing until you " +
+              "rebuild it or switch to another index. Other indexes are untouched.",
             "Delete",
-          )
-        IndexMaintenanceAction.CLEAR_HISTORY ->
-          Triple(
-            "Clear index history?",
-            "Only this event log is cleared; the index itself is untouched.",
-            "Clear",
           )
       }
     AlertDialog(
@@ -207,7 +203,6 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
               IndexMaintenanceAction.REBUILD -> viewModel.clearAndRestartIndexing()
               IndexMaintenanceAction.IMPORT -> importLauncher.launch(arrayOf("*/*"))
               IndexMaintenanceAction.DELETE_DATA -> viewModel.deleteIndexData()
-              IndexMaintenanceAction.CLEAR_HISTORY -> viewModel.clearIndexHistory()
             }
           }
         ) {
@@ -219,45 +214,56 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
       },
     )
   }
-}
 
-@Composable
-private fun CurrentIndexCard(recordCount: Int, sizeBytes: Long, lastModifiedMillis: Long) {
-  Surface(shape = RoundedCornerShape(14.dp), tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
-    Column(modifier = Modifier.padding(14.dp)) {
-      Text(
-        text = "Current index",
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
-      )
-      Spacer(modifier = Modifier.height(6.dp))
-      if (recordCount == 0 && sizeBytes == 0L) {
+  val activate = pendingActivate
+  if (activate != null) {
+    AlertDialog(
+      onDismissRequest = { pendingActivate = null },
+      title = { Text("Continue with this index?") },
+      text = {
         Text(
-          text = "No index on this device yet.",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          "Search will use this index, and indexing picks up from whatever it already covers. " +
+            "The index you're using now is kept in the list."
         )
-      } else {
-        IndexInfoLine("Searchable records", formatCount(recordCount))
-        IndexInfoLine("Database size", formatBytes(sizeBytes))
-        if (lastModifiedMillis > 0) {
-          IndexInfoLine("Last written", formatDateTime(lastModifiedMillis))
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            pendingActivate = null
+            viewModel.activateIndexVersion(activate.id)
+          }
+        ) {
+          Text("Continue")
         }
-      }
-    }
-  }
-}
-
-@Composable
-private fun IndexInfoLine(label: String, value: String) {
-  Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-    Text(
-      text = label,
-      style = MaterialTheme.typography.bodySmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.width(150.dp),
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingActivate = null }) { Text("Cancel") }
+      },
     )
-    Text(text = value, style = MaterialTheme.typography.bodySmall)
+  }
+
+  val delete = pendingDelete
+  if (delete != null) {
+    AlertDialog(
+      onDismissRequest = { pendingDelete = null },
+      title = { Text("Delete this index?") },
+      text = {
+        Text("${delete.label} (${formatCount(delete.recordCount)} records) is removed from this device.")
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            pendingDelete = null
+            viewModel.deleteIndexVersion(delete.id)
+          }
+        ) {
+          Text("Delete")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+      },
+    )
   }
 }
 
@@ -277,6 +283,15 @@ private fun MaintenanceActions(
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       Button(
+        onClick = { onAction(IndexMaintenanceAction.IMPORT) },
+        enabled = !isBusy,
+        modifier = Modifier.weight(1f),
+      ) {
+        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Import file")
+      }
+      OutlinedButton(
         onClick = { onAction(IndexMaintenanceAction.REBUILD) },
         enabled = !isBusy,
         modifier = Modifier.weight(1f),
@@ -285,127 +300,123 @@ private fun MaintenanceActions(
         Spacer(modifier = Modifier.width(6.dp))
         Text("Rebuild")
       }
-      OutlinedButton(
-        onClick = { onAction(IndexMaintenanceAction.IMPORT) },
-        enabled = !isBusy,
-        modifier = Modifier.weight(1f),
-      ) {
-        Text("Import file")
-      }
     }
     Spacer(modifier = Modifier.height(8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      OutlinedButton(
-        onClick = { onAction(IndexMaintenanceAction.DELETE_DATA) },
-        enabled = !isBusy,
-        modifier = Modifier.weight(1f),
-      ) {
-        Text("Delete data")
-      }
-      OutlinedButton(
-        onClick = { onAction(IndexMaintenanceAction.CLEAR_HISTORY) },
-        enabled = !isBusy,
-        modifier = Modifier.weight(1f),
-      ) {
-        Text("Clear log")
-      }
+    OutlinedButton(
+      onClick = { onAction(IndexMaintenanceAction.DELETE_DATA) },
+      enabled = !isBusy,
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Text("Delete active index data")
     }
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HistoryEntryCard(entry: IndexHistoryEntry) {
-  Surface(shape = RoundedCornerShape(12.dp), tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
-    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+private fun IndexVersionCard(
+  version: IndexVersion,
+  isActive: Boolean,
+  isBusy: Boolean,
+  onActivate: () -> Unit,
+  onDelete: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(16.dp),
+    tonalElevation = if (isActive) 2.dp else 1.dp,
+    color =
+      if (isActive) MaterialTheme.colorScheme.primaryContainer
+      else MaterialTheme.colorScheme.surfaceContainerLow,
+    onClick = { if (!isActive && !isBusy) onActivate() },
+    enabled = !isActive,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(
-          imageVector = if (entry.kind == IndexHistoryKind.SEEDED) Icons.Default.Info else Icons.Default.Refresh,
+          imageVector = if (version.isImported) Icons.Default.Download else Icons.Outlined.PhotoLibrary,
           contentDescription = null,
-          tint = MaterialTheme.colorScheme.primary,
-          modifier = Modifier.size(18.dp),
+          tint =
+            if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
+            else MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(20.dp),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text =
-            if (entry.kind == IndexHistoryKind.SEEDED) "Index installed" else "Indexing run",
-          style = MaterialTheme.typography.titleSmall,
-          fontWeight = FontWeight.SemiBold,
-          modifier = Modifier.weight(1f),
-        )
-        Text(
-          text = formatDateTime(entry.finishedAtMillis),
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = version.label,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color =
+              if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
+              else MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text =
+              if (version.isImported) "Imported · ${formatTimestamp(version.createdAtMillis)}"
+              else "Built on this device · updated ${formatTimestamp(version.updatedAtMillis)}",
+            style = MaterialTheme.typography.labelSmall,
+            color =
+              if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        if (isActive) {
+          Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.primary,
+          ) {
+            Text(
+              text = "Active",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onPrimary,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            )
+          }
+        }
       }
-      Spacer(modifier = Modifier.height(4.dp))
+
+      Spacer(modifier = Modifier.height(8.dp))
       Text(
-        text = triggerLabel(entry.trigger),
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      Spacer(modifier = Modifier.height(6.dp))
-      Text(
-        text = entrySummary(entry),
+        text = "${formatCount(version.recordCount)} records · ${formatBytes(version.sizeBytes)}",
         style = MaterialTheme.typography.bodySmall,
+        color =
+          if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
+          else MaterialTheme.colorScheme.onSurfaceVariant,
       )
-      if (!entry.completed) {
-        Text(
-          text = "Interrupted before finishing",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.error,
-        )
+
+      if (!isActive) {
+        Spacer(modifier = Modifier.height(2.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(
+            text = "Continue with this index",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.weight(1f),
+          )
+          IconButton(onClick = onDelete, enabled = !isBusy) {
+            Icon(
+              Icons.Default.Delete,
+              contentDescription = "Delete index",
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
       }
-      Text(
-        text = "Index after event: ${formatCount(entry.dbRecords)} records · ${formatBytes(entry.dbBytes)}",
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
     }
   }
 }
-
-private fun entrySummary(entry: IndexHistoryEntry): String {
-  val duration = entry.finishedAtMillis - entry.startedAtMillis
-  return when (entry.kind) {
-    IndexHistoryKind.SEEDED ->
-      buildString {
-        append("${formatCount(entry.addedCount)} records ready to search")
-        if (duration > 0) append(" · unpacked in ${formatDuration(duration)}")
-      }
-    IndexHistoryKind.RUN ->
-      buildString {
-        append("Added ${formatCount(entry.addedCount)}")
-        if (entry.skippedCount > 0) append(" · skipped ${formatCount(entry.skippedCount)}")
-        if (entry.failedCount > 0) append(" · failed ${formatCount(entry.failedCount)}")
-        if (entry.libraryCount > 0) append(" · library ${formatCount(entry.libraryCount)}")
-        if (duration > 0) append(" · took ${formatDuration(duration)}")
-      }
-  }
-}
-
-private fun triggerLabel(trigger: String): String =
-  when (trigger.lowercase(Locale.US)) {
-    "imported" -> "Imported from a file"
-    "pre-built" -> "Shipped inside the app"
-    "restored" -> "Restored from the app snapshot"
-    "auto" -> "Automatic background indexing"
-    "resume" -> "Resumed by you"
-    "rebuild" -> "Rebuilt by you"
-    "folders" -> "After folder changes"
-    else -> trigger
-  }
 
 private fun formatCount(value: Int): String = NumberFormat.getInstance(Locale.US).format(value)
 
 private fun formatBytes(bytes: Long): String =
   when {
-    bytes >= 1_000_000_000L ->
-      String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
+    bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
     bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
     bytes >= 1_000L -> String.format(Locale.US, "%.0f KB", bytes / 1_000.0)
     else -> "$bytes B"
   }
 
-private fun formatDateTime(millis: Long): String =
+private fun formatTimestamp(millis: Long): String =
   SimpleDateFormat("MMM d · h:mm a", Locale.getDefault()).format(Date(millis))

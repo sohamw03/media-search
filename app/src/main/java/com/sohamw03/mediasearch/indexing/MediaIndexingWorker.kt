@@ -33,15 +33,11 @@ import androidx.work.workDataOf
 import com.sohamw03.mediasearch.R
 import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
-import com.sohamw03.mediasearch.data.IndexHistoryEntry
-import com.sohamw03.mediasearch.data.IndexHistoryKind
-import com.sohamw03.mediasearch.data.IndexHistoryStore
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -73,13 +69,9 @@ constructor(
 
   private val notificationId: Int = params.id.hashCode()
 
-  // Per-run bookkeeping, used to write the index history entry and the "could not index" list even
-  // when the run is interrupted (paused) or throws.
+  // Per-run bookkeeping, used to persist the "could not index" list even when the run is
+  // interrupted (paused) or throws.
   private var runReachedLibrary = false
-  private var runTotal = 0
-  private var runSkipped = 0
-  private var runAdded = 0
-  private var runFailed = 0
   private val runFailedIds = linkedSetOf<String>()
 
   init {
@@ -146,21 +138,20 @@ constructor(
           ioDispatcher = ioDispatcher,
         )
 
-      val startedAt = System.currentTimeMillis()
       try {
         val indexedCount = indexUserPhotos(photoService, retrievalService, embedder)
         if (indexedCount > 0) {
           retrievalService.saveToDisk()
         }
-        withContext(NonCancellable) { flushRunBookkeeping(startedAt, completed = true) }
+        withContext(NonCancellable) { flushRunBookkeeping() }
         Result.success()
       } catch (e: CancellationException) {
-        withContext(NonCancellable) { flushRunBookkeeping(startedAt, completed = false) }
+        withContext(NonCancellable) { flushRunBookkeeping() }
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Indexing worker encountered an error: ${e.message}", e)
         retrievalService.saveToDisk()
-        withContext(NonCancellable) { flushRunBookkeeping(startedAt, completed = false) }
+        withContext(NonCancellable) { flushRunBookkeeping() }
         if (isStopped) {
           Result.success()
         } else {
@@ -181,9 +172,8 @@ constructor(
     val unindexedIds = allIds.filter { !indexedSet.contains(it) }
     val totalCount = allIds.size
     var processedCount = allIds.size - unindexedIds.size
+    var addedCount = 0
     runReachedLibrary = true
-    runTotal = totalCount
-    runSkipped = processedCount
 
     if (unindexedIds.isEmpty()) {
       Log.d(TAG, "All ${allIds.size} photos already indexed; skipping background worker")
@@ -256,7 +246,6 @@ constructor(
       try {
         val asset = photoLibraryService.fetchAsset(id)
         if (asset == null) {
-          runFailed++
           runFailedIds.add(id)
           processedCount++
           setProgress(
@@ -271,7 +260,6 @@ constructor(
         }
         val keyframes = photoLibraryService.loadKeyframes(asset, targetDimension = 1024)
         if (keyframes.isEmpty()) {
-          runFailed++
           runFailedIds.add(id)
           processedCount++
           setProgress(
@@ -298,7 +286,7 @@ constructor(
         )
 
         processedCount++
-        runAdded++
+        addedCount++
         recentIds.add(id)
         if (recentIds.size > MAX_RECENT_INDEXED_IDS) {
           recentIds.removeAt(0)
@@ -317,7 +305,6 @@ constructor(
       } catch (e: Exception) {
         if (e is CancellationException) throw e
         Log.w(TAG, "*** Failed to index photo $id: ${e.message}", e)
-        runFailed++
         runFailedIds.add(id)
         processedCount++
         setProgress(
@@ -332,35 +319,13 @@ constructor(
       val pauseDuration = if (MediaIndexingCoordinator.isScreenVisible) 100L else 20L
       delay(pauseDuration)
     }
-    return runAdded
+    return addedCount
   }
 
-  /** Persists the outcome of a run: the history entry and the ids that could not be indexed. */
-  private suspend fun flushRunBookkeeping(startedAtMillis: Long, completed: Boolean) {
+  /** Persists the ids that could not be indexed during this run. */
+  private suspend fun flushRunBookkeeping() {
     if (!runReachedLibrary) return
-    val app = applicationContext
-    persistUnavailableIds(app, runFailedIds)
-    // Runs that embedded nothing new (e.g. retrying an unreadable file) are not logged; the
-    // "couldn't be read" count on the indexing card covers them.
-    if (runAdded == 0) return
-    val stats = IndexHistoryStore.readDbStats(app)
-    IndexHistoryStore.append(
-      app,
-      IndexHistoryEntry(
-        id = UUID.randomUUID().toString(),
-        kind = IndexHistoryKind.RUN,
-        trigger = inputData.getString(KEY_TRIGGER) ?: TRIGGER_AUTO,
-        startedAtMillis = startedAtMillis,
-        finishedAtMillis = System.currentTimeMillis(),
-        addedCount = runAdded,
-        skippedCount = runSkipped,
-        failedCount = runFailed,
-        libraryCount = runTotal,
-        completed = completed,
-        dbRecords = stats.recordCount,
-        dbBytes = stats.fileBytes,
-      ),
-    )
+    persistUnavailableIds(applicationContext, runFailedIds)
   }
 
   private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo) {
@@ -423,7 +388,7 @@ constructor(
     const val KEY_VISION_TOKEN_BUDGET = "key_media_indexing_vision_token_budget"
     const val KEY_TRIGGER = "key_media_indexing_trigger"
 
-    /** Trigger labels recorded in the index history. */
+    /** Trigger labels attached to enqueued runs. */
     const val TRIGGER_AUTO = "auto"
     const val TRIGGER_REBUILD = "rebuild"
     const val TRIGGER_RESUME = "resume"

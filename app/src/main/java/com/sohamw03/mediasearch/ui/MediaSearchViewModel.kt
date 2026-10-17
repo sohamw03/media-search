@@ -24,10 +24,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
-import com.sohamw03.mediasearch.data.IndexDbStats
-import com.sohamw03.mediasearch.data.IndexHistoryEntry
-import com.sohamw03.mediasearch.data.IndexHistoryStore
+import com.sohamw03.mediasearch.data.IndexCatalog
 import com.sohamw03.mediasearch.data.IndexImporter
+import com.sohamw03.mediasearch.data.IndexVersion
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
@@ -168,6 +167,36 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     return retrievalService
   }
 
+  /** Closes the shared retrieval service and clears its bookkeeping, so files can be replaced. */
+  private fun shutdownRetrievalService() {
+    ModelProvider.closeServices()
+    serviceCreationJob?.cancel()
+    serviceCreationJob = null
+    retrievalService = null
+    indexedIdsCollectJob?.cancel()
+    indexedIdsCollectJob = null
+  }
+
+  /**
+   * Opens a brand-new retrieval service and reads the record IDs it can see. A service whose store
+   * failed to open can quietly report nothing, so when the first read comes back empty the whole
+   * service is rebuilt once and read again before the empty result is taken at face value.
+   */
+  private suspend fun openServiceAndReadIdentifiers():
+    Pair<SemanticRetrievalService?, Set<String>> {
+    shutdownRetrievalService()
+    ensureRetrievalService()
+    var service = awaitRetrievalService()
+    var identifiers = service?.fetchRecordIdentifiers() ?: emptySet()
+    if (service != null && identifiers.isEmpty()) {
+      shutdownRetrievalService()
+      ensureRetrievalService()
+      service = awaitRetrievalService()
+      identifiers = service?.fetchRecordIdentifiers() ?: emptySet()
+    }
+    return service to identifiers
+  }
+
   /** Re-reads indexed record IDs from the database (used while the indexing worker runs). */
   fun syncIndex() {
     val service = retrievalService ?: return
@@ -239,25 +268,25 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Index history & maintenance
+  // Indexes & maintenance
   // ---------------------------------------------------------------------------------------------
 
-  private val _indexHistory = MutableStateFlow<List<IndexHistoryEntry>>(emptyList())
-  val indexHistory: StateFlow<List<IndexHistoryEntry>> = _indexHistory.asStateFlow()
+  private val _indexVersions = MutableStateFlow<List<IndexVersion>>(emptyList())
+  val indexVersions: StateFlow<List<IndexVersion>> = _indexVersions.asStateFlow()
 
-  private val _indexDbStats = MutableStateFlow<IndexDbStats?>(null)
-  val indexDbStats: StateFlow<IndexDbStats?> = _indexDbStats.asStateFlow()
+  private val _activeIndexVersionId = MutableStateFlow<String?>(null)
+  val activeIndexVersionId: StateFlow<String?> = _activeIndexVersionId.asStateFlow()
 
-  /** True while a maintenance action (import / rebuild / delete data) is running. */
+  /** True while a maintenance action (import / rebuild / delete data / switching) is running. */
   private val _isIndexMaintenanceRunning = MutableStateFlow(false)
   val isIndexMaintenanceRunning: StateFlow<Boolean> = _isIndexMaintenanceRunning.asStateFlow()
 
-  /** Re-reads the persisted index history log and the on-disk database stats. */
-  fun refreshIndexHistory() {
+  /** Re-reads the index catalog (the active index plus the parked ones) with live stats. */
+  fun refreshIndexVersions() {
     viewModelScope.launch {
-      val app = getApplication<Application>()
-      _indexHistory.value = IndexHistoryStore.read(app)
-      _indexDbStats.value = IndexHistoryStore.readDbStats(app)
+      val snapshot = IndexCatalog.read(getApplication<Application>())
+      _indexVersions.value = snapshot.versions
+      _activeIndexVersionId.value = snapshot.activeId
     }
   }
 
@@ -272,41 +301,46 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /**
-   * Replaces the current vector store with the file the user picked (an index database moved over
-   * from another install). Every database handle is closed before the files are touched, so no
-   * stale SQLite sidecar state can leak from the old index into the new one; the retrieval
-   * service is reopened afterwards and its own view of the imported records is what the user is
-   * told about. Anything the imported index does not cover is indexed in the background.
+   * Installs the file the user picked as a new index and makes it active.
+   *
+   * The index in use is snapshotted to the versions folder first, so it stays available on the
+   * Indexes screen. Every database handle is closed before the files are touched, so no stale
+   * SQLite sidecar state can leak from the old index into the new one; the retrieval service is
+   * reopened afterwards and its own view of the imported records is what the user is told about.
+   * Anything the imported index does not cover is indexed in the background.
    */
   fun importIndexFromUri(uri: Uri) {
     if (_isIndexMaintenanceRunning.value) return
     viewModelScope.launch {
       _isIndexMaintenanceRunning.value = true
+      // A result dialog from an earlier attempt must not read as this one's outcome.
+      _indexImportStatus.value = null
       try {
         val app = getApplication<Application>()
         exitSelectionMode()
         MediaIndexingWorker.cancel(app)
 
         // Close every open database handle before the files are touched.
-        ModelProvider.closeServices()
-        serviceCreationJob?.cancel()
-        serviceCreationJob = null
-        retrievalService = null
+        shutdownRetrievalService()
+        // Preserve the index currently in use before the import replaces it.
+        IndexCatalog.snapshotActive(app)
 
         val result = IndexImporter.importFromUri(app, uri)
 
+        if (result is IndexImporter.ImportResult.Success) {
+          IndexCatalog.registerImported(app, result.recordCount, result.sizeBytes)
+        }
+
         // Reopen the retrieval service either way: on success it must read the imported database,
         // on failure the previous one must stay usable.
-        ensureRetrievalService()
-        val service = awaitRetrievalService()
-        val identifiers = service?.fetchRecordIdentifiers() ?: emptySet()
+        val (service, identifiers) = openServiceAndReadIdentifiers()
         _indexedIds.value = identifiers
 
         when (result) {
           is IndexImporter.ImportResult.Success -> {
             clearSearch()
             refreshAssets()
-            refreshIndexHistory()
+            refreshIndexVersions()
             refreshUnavailableIds()
             if (service == null) {
               _indexImportStatus.value =
@@ -342,6 +376,55 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
+  /**
+   * Switches to a parked index and continues indexing from wherever that index left off. The index
+   * in use right now is snapshotted first, so nothing is lost by switching.
+   */
+  fun activateIndexVersion(id: String) {
+    if (_isIndexMaintenanceRunning.value) return
+    viewModelScope.launch {
+      _isIndexMaintenanceRunning.value = true
+      _indexImportStatus.value = null
+      try {
+        val app = getApplication<Application>()
+        exitSelectionMode()
+        MediaIndexingWorker.cancel(app)
+        shutdownRetrievalService()
+
+        val switched = IndexCatalog.activate(app, id)
+        val (_, identifiers) = openServiceAndReadIdentifiers()
+        _indexedIds.value = identifiers
+
+        if (switched) {
+          clearSearch()
+          refreshAssets()
+          refreshIndexVersions()
+          refreshUnavailableIds()
+          startIndexing(trigger = MediaIndexingWorker.TRIGGER_RESUME)
+        } else {
+          _indexImportStatus.value =
+            IndexImportStatus.Failure("Couldn't switch to that index. It may have been deleted.")
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not switch index", e)
+        _indexImportStatus.value =
+          IndexImportStatus.Failure("Could not switch index: ${e.message ?: "unknown error"}")
+      } finally {
+        _isIndexMaintenanceRunning.value = false
+      }
+    }
+  }
+
+  /** Deletes a parked index. The active index keeps its data. */
+  fun deleteIndexVersion(id: String) {
+    viewModelScope.launch {
+      IndexCatalog.delete(getApplication<Application>(), id)
+      refreshIndexVersions()
+    }
+  }
+
   /** Deletes every embedded record; search returns nothing until the index is rebuilt. */
   fun deleteIndexData() {
     if (_isIndexMaintenanceRunning.value) return
@@ -353,7 +436,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         retrievalService?.deleteAllRecords()
         _indexedIds.value = emptySet()
         clearSearch()
-        refreshIndexHistory()
+        refreshIndexVersions()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -361,14 +444,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       } finally {
         _isIndexMaintenanceRunning.value = false
       }
-    }
-  }
-
-  /** Forgets every recorded indexing event. */
-  fun clearIndexHistory() {
-    viewModelScope.launch {
-      IndexHistoryStore.clear(getApplication<Application>())
-      refreshIndexHistory()
     }
   }
 

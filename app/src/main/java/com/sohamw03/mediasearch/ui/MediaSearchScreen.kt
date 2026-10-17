@@ -201,7 +201,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
   var viewerAssetId by remember { mutableStateOf<String?>(null) }
   var showReindexConfirm by remember { mutableStateOf(false) }
-  var showIndexHistory by remember { mutableStateOf(false) }
+  var showIndexes by remember { mutableStateOf(false) }
   var showFolderManager by remember { mutableStateOf(false) }
   var showDeleteModelConfirm by remember { mutableStateOf(false) }
   var showModelInfo by remember { mutableStateOf(false) }
@@ -310,10 +310,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                   },
                 )
                 DropdownMenuItem(
-                  text = { Text("Index history") },
+                  text = { Text("Indexes") },
                   onClick = {
                     menuExpanded = false
-                    showIndexHistory = true
+                    showIndexes = true
                   },
                 )
                 DropdownMenuItem(
@@ -380,23 +380,9 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     ) { padding ->
       Box(modifier = Modifier.padding(padding).fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-          // Room for the floating search bar that overlays the content.
-          Spacer(modifier = Modifier.height(FloatingSearchBarReservedHeight))
-
           if (hasPartialAccess && !hasFullAccess) {
             LimitedAccessBanner(onManage = requestAccess)
           }
-
-        if (showIndexingCard) {
-          IndexingProgressCard(
-            indexedCount = indexedCount,
-            totalCount = totalCount,
-            unavailableCount = unavailableCount,
-            isRunning = isIndexingRunning,
-            onPause = viewModel::pauseIndexing,
-            onResume = viewModel::resumeIndexing,
-          )
-        }
 
         when {
           !canReadMedia -> PermissionRequestContent(onGrant = requestAccess)
@@ -441,7 +427,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = 108.dp),
-                contentPadding = PaddingValues(6.dp),
+                contentPadding = PaddingValues(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 100.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -488,7 +474,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             LazyVerticalGrid(
               state = gridState,
               columns = GridCells.Adaptive(minSize = 108.dp),
-              contentPadding = PaddingValues(6.dp),
+              contentPadding = PaddingValues(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 100.dp),
               horizontalArrangement = Arrangement.spacedBy(4.dp),
               verticalArrangement = Arrangement.spacedBy(4.dp),
               modifier = Modifier.fillMaxSize(),
@@ -516,20 +502,41 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         }
       }
 
-      FloatingSearchBar(
-        searchText = searchText,
-        canReadMedia = canReadMedia,
-        onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
-        onClearSearch = viewModel::clearSearch,
-        onCameraSearch = viewModel::openLiveCameraSearch,
-        onPickImage = {
-          pickImageLauncher.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+      // Bottom-hovered controls: the indexing pill floats right above the search bar, both
+      // overlaying the grid (Edge Gallery style). They stay out of the way while selecting.
+      if (!isSelectionMode) {
+        Column(
+          modifier =
+            Modifier.align(Alignment.BottomCenter)
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (showIndexingCard) {
+            IndexingProgressCard(
+              indexedCount = indexedCount,
+              totalCount = totalCount,
+              unavailableCount = unavailableCount,
+              isRunning = isIndexingRunning,
+              onPause = viewModel::pauseIndexing,
+              onResume = viewModel::resumeIndexing,
+            )
+          }
+          FloatingSearchBar(
+            searchText = searchText,
+            canReadMedia = canReadMedia,
+            onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
+            onClearSearch = viewModel::clearSearch,
+            onCameraSearch = viewModel::openLiveCameraSearch,
+            onPickImage = {
+              pickImageLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+              )
+            },
+            onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
           )
-        },
-        onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
-        modifier = Modifier.align(Alignment.TopCenter),
-      )
+        }
+      }
     }
   }
 
@@ -561,8 +568,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     CameraSearchScreen(viewModel)
   }
 
-  if (showIndexHistory) {
-    IndexHistoryScreen(viewModel = viewModel, onDismiss = { showIndexHistory = false })
+  if (showIndexes) {
+    IndexesScreen(viewModel = viewModel, onDismiss = { showIndexes = false })
   }
 
   if (showFolderManager) {
@@ -646,8 +653,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           Text(
             when (status) {
               is IndexImportStatus.Success ->
-                "${status.recordCount} searchable records are ready. Indexing continues in the " +
-                  "background for anything the file didn't cover."
+                "${status.recordCount} searchable records are ready and this index is now " +
+                  "active. Indexing continues in the background for anything it doesn't cover."
               is IndexImportStatus.Failure -> status.message
             }
           )
@@ -734,11 +741,12 @@ private fun IndexingProgressCard(
   onResume: () -> Unit,
 ) {
   Surface(
-    shape = RoundedCornerShape(12.dp),
-    tonalElevation = 2.dp,
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+    shape = RoundedCornerShape(20.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    shadowElevation = 6.dp,
+    modifier = Modifier.fillMaxWidth(),
   ) {
-    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+    Column(modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
           Text(
@@ -751,7 +759,6 @@ private fun IndexingProgressCard(
               buildString {
                 append("$indexedCount of $totalCount indexed")
                 if (unavailableCount > 0) append(" · $unavailableCount couldn't be read")
-                if (isRunning) append(" · search works while indexing")
               },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -764,12 +771,12 @@ private fun IndexingProgressCard(
           )
         }
       }
-      Spacer(modifier = Modifier.height(6.dp))
+      Spacer(modifier = Modifier.height(4.dp))
       LinearProgressIndicator(
         progress = {
           if (totalCount > 0) (indexedCount.toFloat() / totalCount).coerceIn(0f, 1f) else 0f
         },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
       )
     }
   }
@@ -811,9 +818,6 @@ private fun SelectionBottomBar(
   }
 }
 
-/** Vertical room reserved for the floating search bar (field height + margins). */
-private val FloatingSearchBarReservedHeight = 72.dp
-
 /**
  * Floating search pill that hovers over the library grid: rounded, elevated, and inset from the
  * screen edges, with the text field blended into the surface so it reads as one floating element.
@@ -833,7 +837,7 @@ private fun FloatingSearchBar(
     shape = RoundedCornerShape(28.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
     shadowElevation = 8.dp,
-    modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+    modifier = modifier.fillMaxWidth(),
   ) {
     OutlinedTextField(
       value = searchText,
