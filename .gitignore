@@ -19,6 +19,9 @@ dist/
 # devices out-of-band, never committed)
 prebuilt/
 
+# Vector index databases anywhere (personal data)
+*.db
+
 # Research artifacts (not part of the app)
 edge_gallery_data.zip
 extracted/
