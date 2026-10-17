@@ -400,14 +400,5 @@ private fun formatBytes(bytes: Long): String =
     else -> "$bytes B"
   }
 
-private fun formatDuration(millis: Long): String {
-  val seconds = millis / 1000
-  return when {
-    seconds < 1 -> "under a second"
-    seconds < 60 -> "${seconds}s"
-    else -> "${seconds / 60}m ${seconds % 60}s"
-  }
-}
-
 private fun formatDateTime(millis: Long): String =
   SimpleDateFormat("MMM d · h:mm a", Locale.getDefault()).format(Date(millis))
