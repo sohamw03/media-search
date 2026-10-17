@@ -1,0 +1,412 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.sohamw03.mediasearch.indexing
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Process
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.sohamw03.mediasearch.R
+import com.sohamw03.mediasearch.common.ImageUtils
+import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
+import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
+import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
+import com.sohamw03.mediasearch.retrieval.ModelProvider
+import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+data class IndexingProgressUpdate(
+  val processedCount: Int = 0,
+  val totalCount: Int = 0,
+  val recentIndexedIds: List<String> = emptyList(),
+  val isInitializing: Boolean = false,
+)
+
+/**
+ * Background [CoroutineWorker] that embeds and indexes the device photo library into the vector
+ * store, running as a foreground service via [WorkManager].
+ */
+class MediaIndexingWorker
+@JvmOverloads
+constructor(
+  context: Context,
+  params: WorkerParameters,
+  private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : CoroutineWorker(context, params) {
+
+  private val notificationManager =
+    context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+  private val notificationId: Int = params.id.hashCode()
+
+  init {
+    ensureNotificationChannels()
+  }
+
+  private fun ensureNotificationChannels() {
+    val channelName = applicationContext.getString(R.string.notification_channel_name)
+    val channelDesc = applicationContext.getString(R.string.notification_channel_desc)
+    val foregroundChannel =
+      NotificationChannel(
+          FOREGROUND_NOTIFICATION_CHANNEL_ID,
+          channelName,
+          NotificationManager.IMPORTANCE_LOW,
+        )
+        .apply { description = channelDesc }
+    notificationManager.createNotificationChannel(foregroundChannel)
+  }
+
+  override suspend fun doWork(): Result =
+    withContext(ioDispatcher) {
+      try {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to set background thread priority", e)
+      }
+      val modelPath = inputData.getString(KEY_MODEL_PATH)
+      if (modelPath == null) {
+        Log.e(TAG, "Missing model path for MediaIndexingWorker")
+        return@withContext Result.failure()
+      }
+
+      val dbPath = ModelProvider.databasePath(applicationContext)
+
+      val accelerator =
+        Accelerator.fromLabel(inputData.getString(KEY_ACCELERATOR))
+          ?: ModelProvider.getDefaultAccelerator()
+
+      val maxInputSequenceLength =
+        inputData.getInt(KEY_MAX_INPUT_SEQUENCE_LENGTH, ModelProvider.DEFAULT_MAX_INPUT_SEQUENCE_LENGTH)
+      val visionTokenBudget =
+        inputData.getInt(KEY_VISION_TOKEN_BUDGET, ModelProvider.DEFAULT_VISION_TOKEN_BUDGET)
+
+      val embedder =
+        ModelProvider.getOrCreateEmbedder(
+          modelPath = modelPath,
+          accelerator = accelerator,
+          context = applicationContext,
+          maxInputSequenceLength = maxInputSequenceLength,
+          visionTokenBudget = visionTokenBudget,
+        )
+      if (!embedder.isAvailable()) {
+        Log.e(TAG, "Embedding model not available at path: $modelPath")
+        return@withContext Result.failure()
+      }
+
+      val photoService: PhotoLibraryService =
+        DefaultPhotoLibraryService(applicationContext, ioDispatcher = ioDispatcher)
+      val retrievalService =
+        SemanticRetrievalService(
+          context = applicationContext,
+          customEmbedder = embedder,
+          databaseName = dbPath,
+          ioDispatcher = ioDispatcher,
+        )
+
+      try {
+        val indexedCount = indexUserPhotos(photoService, retrievalService, embedder)
+        if (indexedCount > 0) {
+          retrievalService.saveToDisk()
+        }
+        Result.success()
+      } catch (e: Exception) {
+        Log.e(TAG, "Indexing worker encountered an error: ${e.message}", e)
+        retrievalService.saveToDisk()
+        if (isStopped) {
+          Result.success()
+        } else {
+          Result.failure()
+        }
+      } finally {
+        retrievalService.close()
+      }
+    }
+
+  private suspend fun indexUserPhotos(
+    photoLibraryService: PhotoLibraryService,
+    semanticRetrievalService: SemanticRetrievalService,
+    embedder: OnDeviceEmbedder,
+  ): Int {
+    val allIds = photoLibraryService.fetchAllAssetIdentifiers()
+    val indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
+    val unindexedIds = allIds.filter { !indexedSet.contains(it) }
+    val totalCount = allIds.size
+    var processedCount = allIds.size - unindexedIds.size
+
+    if (unindexedIds.isEmpty()) {
+      Log.d(TAG, "All ${allIds.size} photos already indexed; skipping background worker")
+      setProgress(
+        workDataOf(
+          PROGRESS_KEY_PROCESSED to processedCount,
+          PROGRESS_KEY_TOTAL to totalCount,
+          PROGRESS_KEY_IS_INITIALIZING to false,
+          PROGRESS_KEY_RECENT_IDS to emptyArray<String>(),
+        )
+      )
+      return 0
+    }
+
+    val recentIds = mutableListOf<String>()
+    setProgress(
+      workDataOf(
+        PROGRESS_KEY_PROCESSED to processedCount,
+        PROGRESS_KEY_TOTAL to totalCount,
+        PROGRESS_KEY_IS_INITIALIZING to true,
+        PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+      )
+    )
+    safeSetForeground(
+      createForegroundInfo(
+        processedCount = processedCount,
+        totalCount = totalCount,
+        isInitializing = true,
+      )
+    )
+
+    embedder.initialize()
+
+    if (isStopped) {
+      return 0
+    }
+
+    Log.d(
+      TAG,
+      "Background indexing photos: $processedCount already indexed, ${unindexedIds.size} remaining",
+    )
+
+    setProgress(
+      workDataOf(
+        PROGRESS_KEY_PROCESSED to processedCount,
+        PROGRESS_KEY_TOTAL to totalCount,
+        PROGRESS_KEY_IS_INITIALIZING to false,
+        PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+      )
+    )
+    safeSetForeground(
+      createForegroundInfo(
+        processedCount = processedCount,
+        totalCount = totalCount,
+        isInitializing = false,
+      )
+    )
+
+    var newlyIndexed = 0
+    for (id in unindexedIds) {
+      if (isStopped) {
+        Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
+        break
+      }
+      while (MediaIndexingCoordinator.isScrollInProgress) {
+        if (isStopped) break
+        delay(100)
+      }
+      if (isStopped) break
+
+      try {
+        val asset = photoLibraryService.fetchAsset(id)
+        if (asset == null) {
+          processedCount++
+          setProgress(
+            workDataOf(
+              PROGRESS_KEY_PROCESSED to processedCount,
+              PROGRESS_KEY_TOTAL to totalCount,
+              PROGRESS_KEY_IS_INITIALIZING to false,
+              PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+            )
+          )
+          continue
+        }
+        val keyframes = photoLibraryService.loadKeyframes(asset, targetDimension = 1024)
+        if (keyframes.isEmpty()) {
+          processedCount++
+          setProgress(
+            workDataOf(
+              PROGRESS_KEY_PROCESSED to processedCount,
+              PROGRESS_KEY_TOTAL to totalCount,
+              PROGRESS_KEY_IS_INITIALIZING to false,
+              PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+            )
+          )
+          continue
+        }
+        val imageDataList = keyframes.map { ImageUtils.encodeTga(it) }
+
+        semanticRetrievalService.addRecord(
+          id = id,
+          imageDataList = imageDataList,
+          metadata =
+            mapOf(
+              "displayName" to asset.displayName,
+              "locationName" to "",
+              "isVideo" to asset.isVideo.toString(),
+            ),
+        )
+
+        processedCount++
+        newlyIndexed++
+        recentIds.add(id)
+        if (recentIds.size > MAX_RECENT_INDEXED_IDS) {
+          recentIds.removeAt(0)
+        }
+        setProgress(
+          workDataOf(
+            PROGRESS_KEY_PROCESSED to processedCount,
+            PROGRESS_KEY_TOTAL to totalCount,
+            PROGRESS_KEY_IS_INITIALIZING to false,
+            PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+          )
+        )
+        safeSetForeground(
+          createForegroundInfo(processedCount = processedCount, totalCount = totalCount)
+        )
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        Log.w(TAG, "*** Failed to index photo $id: ${e.message}", e)
+        processedCount++
+        setProgress(
+          workDataOf(
+            PROGRESS_KEY_PROCESSED to processedCount,
+            PROGRESS_KEY_TOTAL to totalCount,
+            PROGRESS_KEY_IS_INITIALIZING to false,
+            PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+          )
+        )
+      }
+      val pauseDuration = if (MediaIndexingCoordinator.isScreenVisible) 100L else 20L
+      delay(pauseDuration)
+    }
+    return newlyIndexed
+  }
+
+  private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo) {
+    try {
+      setForeground(foregroundInfo)
+    } catch (e: Exception) {
+      if (e is CancellationException) throw e
+      Log.w(TAG, "Unable to run as foreground service: ${e.message}")
+    }
+  }
+
+  private fun createForegroundInfo(
+    processedCount: Int,
+    totalCount: Int,
+    isIndeterminate: Boolean = false,
+    isInitializing: Boolean = false,
+  ): ForegroundInfo {
+    val title = applicationContext.getString(R.string.app_name)
+    val contentText =
+      if (isInitializing) {
+        applicationContext.getString(R.string.indexing_initializing_model)
+      } else if (isIndeterminate || totalCount == 0) {
+        applicationContext.getString(R.string.indexing_preparing)
+      } else {
+        val pct = (processedCount * 100) / totalCount
+        applicationContext.getString(
+          R.string.indexing_progress,
+          processedCount,
+          totalCount,
+          pct,
+        )
+      }
+
+    val notification =
+      NotificationCompat.Builder(applicationContext, FOREGROUND_NOTIFICATION_CHANNEL_ID)
+        .setContentTitle(title)
+        .setContentText(contentText)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setOngoing(true)
+        .setProgress(totalCount, processedCount, isIndeterminate || isInitializing)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .build()
+
+    return ForegroundInfo(
+      notificationId,
+      notification,
+      ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+    )
+  }
+
+  companion object {
+    private const val TAG = "MediaIndexingWork"
+
+    /** Maximum number of recently indexed photo IDs kept in progress updates for UI preview. */
+    private const val MAX_RECENT_INDEXED_IDS = 12
+
+    const val KEY_MODEL_PATH = "key_media_indexing_model_path"
+    const val KEY_ACCELERATOR = "key_media_indexing_accelerator"
+    const val KEY_MAX_INPUT_SEQUENCE_LENGTH = "key_media_indexing_max_input_sequence_length"
+    const val KEY_VISION_TOKEN_BUDGET = "key_media_indexing_vision_token_budget"
+    const val PROGRESS_KEY_PROCESSED = "progress_processed"
+    const val PROGRESS_KEY_TOTAL = "progress_total"
+    const val PROGRESS_KEY_RECENT_IDS = "progress_recent_ids"
+    const val PROGRESS_KEY_IS_INITIALIZING = "progress_is_initializing"
+
+    private const val FOREGROUND_NOTIFICATION_CHANNEL_ID = "media_indexing_foreground"
+    const val UNIQUE_WORK_NAME = "media_indexing_work"
+
+    fun enqueue(
+      context: Context,
+      modelPath: String,
+      accelerator: Accelerator = ModelProvider.getDefaultAccelerator(),
+      forceRestart: Boolean = false,
+      maxInputSequenceLength: Int = ModelProvider.DEFAULT_MAX_INPUT_SEQUENCE_LENGTH,
+      visionTokenBudget: Int = ModelProvider.DEFAULT_VISION_TOKEN_BUDGET,
+    ) {
+      val dataPairs = buildList {
+        add(KEY_MODEL_PATH to modelPath)
+        add(KEY_ACCELERATOR to accelerator.label)
+        add(KEY_MAX_INPUT_SEQUENCE_LENGTH to maxInputSequenceLength)
+        add(KEY_VISION_TOKEN_BUDGET to visionTokenBudget)
+      }
+      val workRequest =
+        OneTimeWorkRequestBuilder<MediaIndexingWorker>()
+          .setInputData(workDataOf(*dataPairs.toTypedArray()))
+          .addTag(UNIQUE_WORK_NAME)
+          .build()
+
+      WorkManager.getInstance(context)
+        .enqueueUniqueWork(
+          UNIQUE_WORK_NAME,
+          if (forceRestart) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+          workRequest,
+        )
+    }
+
+    fun cancel(context: Context) {
+      try {
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
+      } catch (e: IllegalStateException) {
+        // WorkManager may not be initialized in certain test environments.
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">Media Search</string>
+
+  <!-- Live camera -->
+  <string name="camera_init_failed">Failed to start camera</string>
+
+  <!-- Indexing notifications -->
+  <string name="notification_channel_name">Indexing media</string>
+  <string name="notification_channel_desc">Shows progress while photos and videos are indexed for search</string>
+  <string name="indexing_initializing_model">Preparing the embedding model…</string>
+  <string name="indexing_preparing">Preparing to index…</string>
+  <string name="indexing_progress">%1$d of %2$d indexed (%3$d%%)</string>
+</resources>

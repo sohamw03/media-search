@@ -1,0 +1,26 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+.kotlin/
+captures/
+*.hprof
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Build outputs pulled back by scripts/Build-Apk.ps1
+dist/
+
+# Research artifacts (not part of the app)
+edge_gallery_data.zip
+extracted/
+gallery_upstream/
+research/
+
+# OS
+.DS_Store
+Thumbs.db
