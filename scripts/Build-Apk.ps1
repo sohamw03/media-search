@@ -115,17 +115,22 @@ $tail = @($text -split "`n" | Select-Object -Last 50) -join "`n"
 if ($tail) { Write-Output "--- output (tail) ---`n$tail" } else { Write-Output "(no output)" }
 if ($exit -ne 0) { throw "BUILD FAILED - no APK downloaded." }
 
-# 3. sign release builds (Gradle leaves them unsigned) and pull the APK back
+# 3. make sure a signed release APK exists (this repo signs release with the debug keystore,
+#    so Gradle usually signs it during packaging; only sign manually when it left one
+#    unsigned), then pull the APK back
 if ($ApkFlavor -eq "release") {
+  $rel = "app/build/outputs/apk/release"
   $signCmd = 'cd ' + (Shq $RemoteRepo) +
-    ' && BT=$(ls -d /home/vscode/android-sdk/build-tools/* 2>/dev/null | sort -V | tail -1)' +
-    ' && UNSIGNED=$(ls -1 app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -1)' +
-    ' && [ -n "$UNSIGNED" ] && [ -n "$BT" ]' +
-    ' && "$BT/zipalign" -p -f 4 "$UNSIGNED" app/build/outputs/apk/release/app-aligned.apk' +
-    ' && "$BT/apksigner" sign --ks ~/.android/debug.keystore --ks-pass pass:android --key-pass pass:android --out app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/app-aligned.apk' +
-    ' && rm -f app/build/outputs/apk/release/app-aligned.apk && echo SIGNED'
+    ' && UNSIGNED=$(ls -1 ' + $rel + '/*-unsigned.apk 2>/dev/null | head -1)' +
+    ' && if [ -n "$UNSIGNED" ]; then BT=$(ls -d /home/vscode/android-sdk/build-tools/* 2>/dev/null | sort -V | tail -1)' +
+    ' && [ -n "$BT" ]' +
+    ' && "$BT/zipalign" -p -f 4 "$UNSIGNED" ' + $rel + '/app-aligned.apk' +
+    ' && "$BT/apksigner" sign --ks ~/.android/debug.keystore --ks-pass pass:android --key-pass pass:android --out ' + $rel + '/app-release.apk ' + $rel + '/app-aligned.apk' +
+    ' && rm -f ' + $rel + '/app-aligned.apk;' +
+    ' else [ -f ' + $rel + '/app-release.apk ]; fi' +
+    ' && echo SIGNED'
   $sign = Invoke-Cs $csName $signCmd
-  if ($sign.Text -notmatch "SIGNED") { throw "Release signing failed.`n$($sign.Text)" }
+  if ($sign.Text -notmatch "SIGNED") { throw "No signed release APK after build.`n$($sign.Text)" }
   $lsPattern = Shq "$RemoteApkDir/app-release.apk"
 } else {
   $lsPattern = (Shq $RemoteApkDir) + "/*.apk"
