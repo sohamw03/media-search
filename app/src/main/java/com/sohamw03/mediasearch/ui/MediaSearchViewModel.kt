@@ -93,6 +93,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun deleteModel() {
+    // The app switches to the download screen; don't come back to a stale selection.
+    exitSelectionMode()
     viewModelScope.launch { ModelStore.delete() }
   }
 
@@ -752,8 +754,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   val selectedIds: StateFlow<Set<String>> = _selectedIds.asStateFlow()
 
   fun enterSelectionMode(assetId: String? = null) {
+    val alreadyActive = _isSelectionModeActive.value
     _isSelectionModeActive.value = true
-    if (assetId != null) {
+    // Only seed the selection on the first entry; long-pressing again inside selection mode must
+    // not throw away what is already picked (it just starts a new drag anchored on that photo).
+    if (assetId != null && (!alreadyActive || _selectedIds.value.isEmpty())) {
       _selectedIds.value = setOf(assetId)
     }
   }
@@ -766,11 +771,20 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /**
-   * Sets one photo's selection state outright. Used by drag-to-select, which is idempotent on the
-   * tiles it slides over (unlike [togglePhotoSelection], it never flips the state back).
+   * Sets the selected state of [assetIds] in one go. Used by drag-to-select, which recomputes its
+   * whole run every frame, so these calls are idempotent by design (unlike
+   * [togglePhotoSelection]). Only honoured while selection mode is on, so a drag that is still
+   * unwinding when the user backs out cannot resurrect a selection. Deselecting the last photo
+   * leaves selection mode, exactly like tapping the last selected tile does.
    */
-  fun setPhotoSelection(assetId: String, selected: Boolean) {
-    _selectedIds.update { if (selected) it + assetId else it - assetId }
+  fun setPhotosSelected(assetIds: Collection<String>, selected: Boolean) {
+    if (assetIds.isEmpty() || !_isSelectionModeActive.value) return
+    _selectedIds.update { current ->
+      if (selected) current + assetIds else current - assetIds
+    }
+    if (_selectedIds.value.isEmpty()) {
+      _isSelectionModeActive.value = false
+    }
   }
 
   fun exitSelectionMode() {

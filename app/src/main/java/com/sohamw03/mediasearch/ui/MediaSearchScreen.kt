@@ -520,7 +520,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       gridState = gridState,
                       selectionMode = isSelectionMode,
                       selectedIds = selectedIds,
-                      onSetSelected = viewModel::setPhotoSelection,
+                      onSetSelected = viewModel::setPhotosSelected,
                     ),
               ) {
                 items(currentResults, key = { it.asset.id }) { match ->
@@ -539,7 +539,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                         viewerAssetId = match.asset.id
                       }
                     },
-                    onLongClick = { viewModel.enterSelectionMode(match.asset.id) },
+                    onLongClick = {
+                      focusManager.clearFocus()
+                      viewModel.enterSelectionMode(match.asset.id)
+                    },
                   )
                 }
               }
@@ -576,7 +579,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     gridState = gridState,
                     selectionMode = isSelectionMode,
                     selectedIds = selectedIds,
-                    onSetSelected = viewModel::setPhotoSelection,
+                    onSetSelected = viewModel::setPhotosSelected,
                   ),
             ) {
               items(allAssets, key = { it.id }) { asset ->
@@ -596,7 +599,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       viewerAssetId = asset.id
                     }
                   },
-                  onLongClick = { viewModel.enterSelectionMode(asset.id) },
+                  onLongClick = {
+                    focusManager.clearFocus()
+                    viewModel.enterSelectionMode(asset.id)
+                  },
                 )
               }
             }
