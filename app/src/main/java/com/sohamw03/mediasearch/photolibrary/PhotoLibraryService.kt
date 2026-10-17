@@ -52,6 +52,8 @@ data class PhotoAsset(
   val displayName: String = "",
   val isVideo: Boolean = false,
   val durationMs: Long? = null,
+  /** Absolute file path reported by MediaStore, when available. */
+  val filePath: String = "",
 )
 
 /** A device media folder (MediaStore "bucket") with its asset counts. */
@@ -436,6 +438,7 @@ class DefaultPhotoLibraryService(
       var dateTaken = 0L
       var sizeBytes = 0L
       var displayName = "Media $id"
+      var filePath = ""
 
       val projection =
         arrayOf(
@@ -445,6 +448,7 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.SIZE,
           MediaStore.Files.FileColumns.DISPLAY_NAME,
           MediaStore.Files.FileColumns.DURATION,
+          MediaStore.Files.FileColumns.DATA,
         )
       val selection =
         "${MediaStore.Files.FileColumns._ID} = ? AND (${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?)"
@@ -473,6 +477,7 @@ class DefaultPhotoLibraryService(
               val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
               val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
               val durIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DURATION)
+              val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
 
               if (typeIdx >= 0) {
                 isVideo = cursor.getInt(typeIdx) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
@@ -484,6 +489,7 @@ class DefaultPhotoLibraryService(
                   cursor.getString(nameIdx) ?: (if (isVideo) "Video $id" else "Photo $id")
               }
               if (durIdx >= 0 && !cursor.isNull(durIdx)) durationMs = cursor.getLong(durIdx)
+              if (dataIdx >= 0 && !cursor.isNull(dataIdx)) filePath = cursor.getString(dataIdx) ?: ""
             }
           }
       } catch (e: Exception) {
@@ -502,6 +508,7 @@ class DefaultPhotoLibraryService(
                 MediaStore.Images.Media.DATE_TAKEN,
                 MediaStore.Images.Media.SIZE,
                 MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATA,
               ),
               null,
               null,
@@ -514,9 +521,12 @@ class DefaultPhotoLibraryService(
                 val dateIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
                 val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
                 val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val dataIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
                 if (dateIdx >= 0) dateTaken = cursor.getLong(dateIdx)
                 if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
                 if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: "Photo $id"
+                if (dataIdx >= 0 && !cursor.isNull(dataIdx))
+                  filePath = cursor.getString(dataIdx) ?: ""
               }
             }
         } catch (e: Exception) {
@@ -537,6 +547,7 @@ class DefaultPhotoLibraryService(
                 MediaStore.Video.Media.SIZE,
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.DURATION,
+                MediaStore.Video.Media.DATA,
               ),
               null,
               null,
@@ -550,10 +561,13 @@ class DefaultPhotoLibraryService(
                 val sizeIdx = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
                 val nameIdx = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
                 val durIdx = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+                val dataIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
                 if (dateIdx >= 0) dateTaken = cursor.getLong(dateIdx)
                 if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
                 if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: "Video $id"
                 if (durIdx >= 0 && !cursor.isNull(durIdx)) durationMs = cursor.getLong(durIdx)
+                if (dataIdx >= 0 && !cursor.isNull(dataIdx))
+                  filePath = cursor.getString(dataIdx) ?: ""
               }
             }
         } catch (e: Exception) {
@@ -579,6 +593,7 @@ class DefaultPhotoLibraryService(
           displayName = displayName,
           isVideo = isVideo,
           durationMs = durationMs,
+          filePath = filePath,
         )
       assetCache[id] = asset
       asset
@@ -600,6 +615,7 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.SIZE,
           MediaStore.Files.FileColumns.DISPLAY_NAME,
           MediaStore.Files.FileColumns.DURATION,
+          MediaStore.Files.FileColumns.DATA,
           COLUMN_BUCKET_ID,
         )
       val selection =
@@ -629,6 +645,7 @@ class DefaultPhotoLibraryService(
             val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val durCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DURATION)
             val bucketCol = cursor.getColumnIndex(COLUMN_BUCKET_ID)
+            val dataCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
 
             while (cursor.moveToNext()) {
               scannedCount++
@@ -660,6 +677,8 @@ class DefaultPhotoLibraryService(
                 } else (if (isVideo) "Video $id" else "Photo $id")
               val durationMs =
                 if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else null
+              val filePath =
+                if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: "" else ""
 
               val asset =
                 PhotoAsset(
@@ -670,6 +689,7 @@ class DefaultPhotoLibraryService(
                   displayName = displayName,
                   isVideo = isVideo,
                   durationMs = durationMs,
+                  filePath = filePath,
                 )
               assetCache[id] = asset
               assets.add(asset)
@@ -690,6 +710,7 @@ class DefaultPhotoLibraryService(
                 MediaStore.Images.Media.SIZE,
                 MediaStore.Images.Media.DISPLAY_NAME,
                 MediaStore.Images.Media.BUCKET_ID,
+                MediaStore.Images.Media.DATA,
               ),
               null,
               null,
@@ -701,6 +722,7 @@ class DefaultPhotoLibraryService(
               val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
               val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
               val bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
+              val dataCol = cursor.getColumnIndex(MediaStore.Images.Media.DATA)
               while (cursor.moveToNext()) {
                 if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
                   val bucketId = cursor.getString(bucketCol)
@@ -723,6 +745,9 @@ class DefaultPhotoLibraryService(
                     displayName =
                       if (nameCol >= 0) cursor.getString(nameCol) ?: "Photo $id" else "Photo $id",
                     isVideo = false,
+                    filePath =
+                      if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: ""
+                      else "",
                   )
                 assetCache[id] = asset
                 fallbackAssets.add(asset)
@@ -742,6 +767,7 @@ class DefaultPhotoLibraryService(
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.DURATION,
                 MediaStore.Video.Media.BUCKET_ID,
+                MediaStore.Video.Media.DATA,
               ),
               null,
               null,
@@ -754,6 +780,7 @@ class DefaultPhotoLibraryService(
               val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
               val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
               val bucketCol = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
+              val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
               while (cursor.moveToNext()) {
                 if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
                   val bucketId = cursor.getString(bucketCol)
@@ -778,6 +805,9 @@ class DefaultPhotoLibraryService(
                     isVideo = true,
                     durationMs =
                       if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else null,
+                    filePath =
+                      if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: ""
+                      else "",
                   )
                 assetCache[id] = asset
                 fallbackAssets.add(asset)

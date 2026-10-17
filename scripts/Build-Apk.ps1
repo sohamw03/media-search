@@ -77,7 +77,8 @@ Write-Output "task: $Task"
 #    one gzip tarball, extract.
 $tarLocal = Join-Path ([IO.Path]::GetTempPath()) ("media-search-ship-" + [Guid]::NewGuid().ToString("N") + ".tgz")
 $tarExcludes = @("node_modules", "dist", ".git", ".gradle", "build", ".idea", ".kotlin",
-  "captures", "local.properties", "edge_gallery_data.zip", "extracted", "gallery_upstream", "research")
+  "captures", "local.properties", "edge_gallery_data.zip", "extracted", "gallery_upstream", "research",
+  "prebuilt")
 $tarArgs = @("-czf", $tarLocal, "-C", $RepoRoot) +
   ($tarExcludes | ForEach-Object { "--exclude=$_" }) + @(".")
 & tar @tarArgs 2>&1 | Out-Null

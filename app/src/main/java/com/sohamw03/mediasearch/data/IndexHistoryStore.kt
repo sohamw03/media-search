@@ -32,7 +32,7 @@ private const val TAG = "IndexHistoryStore"
 
 /** How an index history entry came to be. */
 enum class IndexHistoryKind {
-  /** The pre-built index shipped inside the APK (or a re-restore of it). */
+  /** An index database installed from a file (previously: shipped inside the APK). */
   SEEDED,
 
   /** A background indexing run that embedded new media. */

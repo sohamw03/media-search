@@ -174,6 +174,7 @@ fun MediaViewerScreen(
     EmbeddingInfoDialog(
       recordId = recordId,
       similarity = null,
+      mediaPath = assets.firstOrNull { it.id == recordId }?.filePath,
       loadRecord = loadEmbedding,
       onDismiss = { infoRecordId = null },
     )
@@ -247,6 +248,15 @@ private fun ViewerBottomChrome(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
+      if (asset.filePath.isNotBlank()) {
+        Text(
+          text = asset.filePath,
+          color = Color.White.copy(alpha = 0.6f),
+          style = MaterialTheme.typography.labelSmall,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
     }
     Text(
       text = "$position of $count",

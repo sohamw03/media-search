@@ -36,7 +36,6 @@ import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexHistoryEntry
 import com.sohamw03.mediasearch.data.IndexHistoryKind
 import com.sohamw03.mediasearch.data.IndexHistoryStore
-import com.sohamw03.mediasearch.data.IndexSeeder
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
@@ -112,10 +111,6 @@ constructor(
         Log.e(TAG, "Missing model path for MediaIndexingWorker")
         return@withContext Result.failure()
       }
-
-      // Unpack the pre-built index (first run only) before any record lookups, so its entries are
-      // honored and not re-embedded.
-      IndexSeeder.ensureSeeded(applicationContext)
 
       val dbPath = ModelProvider.databasePath(applicationContext)
 

@@ -27,7 +27,7 @@ import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexDbStats
 import com.sohamw03.mediasearch.data.IndexHistoryEntry
 import com.sohamw03.mediasearch.data.IndexHistoryStore
-import com.sohamw03.mediasearch.data.IndexSeeder
+import com.sohamw03.mediasearch.data.IndexImporter
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
@@ -124,6 +124,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   private var retrievalService: SemanticRetrievalService? = null
   private var serviceCreationJob: Job? = null
+  private var indexedIdsCollectJob: Job? = null
 
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
@@ -131,9 +132,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /**
    * Starts (or joins) creation of the shared retrieval service.
    *
-   * Creation is asynchronous because the first call also unpacks the pre-built index that ships in
-   * the APK. Callers that need the service right away use [awaitRetrievalService], which suspends
-   * until it is ready.
+   * Creation is asynchronous (opening the vector store touches disk). Callers that need the
+   * service right away use [awaitRetrievalService], which suspends until it is ready.
    */
   @Synchronized
   private fun launchServiceCreation(): Job {
@@ -141,12 +141,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val job =
       viewModelScope.launch {
         val app = getApplication<Application>()
-        IndexSeeder.ensureSeeded(app)
         if (retrievalService != null) return@launch
         val modelPath = ModelStore.modelPathOrNull() ?: return@launch
         val service = ModelProvider.makeService(app, modelPath)
         retrievalService = service
-        launch { service.indexedIds.collect { _indexedIds.value = it } }
+        indexedIdsCollectJob?.cancel()
+        indexedIdsCollectJob =
+          viewModelScope.launch { service.indexedIds.collect { _indexedIds.value = it } }
         service.loadFromDatabase()
       }
     serviceCreationJob = job
@@ -247,7 +248,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _indexDbStats = MutableStateFlow<IndexDbStats?>(null)
   val indexDbStats: StateFlow<IndexDbStats?> = _indexDbStats.asStateFlow()
 
-  /** True while a maintenance action (restore / delete data) is running. */
+  /** True while a maintenance action (import / rebuild / delete data) is running. */
   private val _isIndexMaintenanceRunning = MutableStateFlow(false)
   val isIndexMaintenanceRunning: StateFlow<Boolean> = _isIndexMaintenanceRunning.asStateFlow()
 
@@ -260,11 +261,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
+  private val _indexImportStatus = MutableStateFlow<IndexImportStatus?>(null)
+
+  /** Result of the most recent index import, for the UI to report; `null` when there is none. */
+  val indexImportStatus: StateFlow<IndexImportStatus?> = _indexImportStatus.asStateFlow()
+
+  /** Dismisses the import result report. */
+  fun clearIndexImportStatus() {
+    _indexImportStatus.value = null
+  }
+
   /**
-   * Pauses indexing and replaces the current vector store with the pre-built index that ships in
-   * the APK, then reloads records from disk.
+   * Pauses indexing and replaces the current vector store with the file the user picked (an index
+   * database moved over from another install), then reopens the retrieval service so it reads the
+   * imported records. Anything the imported index does not cover is indexed in the background.
    */
-  fun restorePrebuiltIndex() {
+  fun importIndexFromUri(uri: Uri) {
     if (_isIndexMaintenanceRunning.value) return
     viewModelScope.launch {
       _isIndexMaintenanceRunning.value = true
@@ -272,16 +284,33 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         val app = getApplication<Application>()
         exitSelectionMode()
         MediaIndexingWorker.cancel(app)
-        IndexSeeder.ensureSeeded(app, force = true, trigger = "restored")
-        retrievalService?.loadFromDatabase()
-        _indexedIds.value = retrievalService?.fetchRecordIdentifiers() ?: emptySet()
-        clearSearch()
-        refreshAssets()
-        refreshIndexHistory()
+        when (val result = IndexImporter.importFromUri(app, uri)) {
+          is IndexImporter.ImportResult.Success -> {
+            // Reopen the retrieval service so it reads the imported database.
+            ModelProvider.closeServices()
+            serviceCreationJob?.cancel()
+            serviceCreationJob = null
+            retrievalService = null
+            ensureRetrievalService()
+            val service = awaitRetrievalService()
+            _indexedIds.value = service?.fetchRecordIdentifiers() ?: emptySet()
+            clearSearch()
+            refreshAssets()
+            refreshIndexHistory()
+            refreshUnavailableIds()
+            startIndexing()
+            _indexImportStatus.value = IndexImportStatus.Success(result.recordCount)
+          }
+          is IndexImporter.ImportResult.Failure -> {
+            _indexImportStatus.value = IndexImportStatus.Failure(result.message)
+          }
+        }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Could not restore the pre-built index", e)
+        Log.e(TAG, "Could not import the index", e)
+        _indexImportStatus.value =
+          IndexImportStatus.Failure("Import failed: ${e.message ?: "unknown error"}")
       } finally {
         _isIndexMaintenanceRunning.value = false
       }
@@ -671,4 +700,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Loads the stored embedding for a record (for the vector details dialog). */
   suspend fun fetchRecordEmbedding(id: String): SemanticRetrievalResult? =
     awaitRetrievalService()?.fetchRecord(id)
+}
+
+/** Outcome of an index file import, surfaced to the UI. */
+sealed interface IndexImportStatus {
+  /** The imported database replaced the current index. */
+  data class Success(val recordCount: Int) : IndexImportStatus
+
+  /** Nothing was changed; [message] explains why. */
+  data class Failure(val message: String) : IndexImportStatus
 }

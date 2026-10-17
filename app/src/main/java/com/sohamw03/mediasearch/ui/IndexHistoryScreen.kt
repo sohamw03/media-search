@@ -17,6 +17,8 @@
 package com.sohamw03.mediasearch.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,14 +73,14 @@ import java.util.Locale
 /** Maintenance actions that need a confirmation before running. */
 private enum class IndexMaintenanceAction {
   REBUILD,
-  RESTORE,
+  IMPORT,
   DELETE_DATA,
   CLEAR_HISTORY,
 }
 
 /**
- * Lists every recorded indexing event (pre-built index installations and background runs) and
- * offers index maintenance actions: rebuild, restore the shipped index, delete data, clear log.
+ * Lists every recorded indexing event (index installations and background runs) and offers index
+ * maintenance actions: rebuild, import a database file, delete data, clear the log.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,6 +89,11 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
   val dbStats by viewModel.indexDbStats.collectAsState()
   val isBusy by viewModel.isIndexMaintenanceRunning.collectAsState()
   var pendingAction by remember { mutableStateOf<IndexMaintenanceAction?>(null) }
+
+  val importLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) viewModel.importIndexFromUri(uri)
+    }
 
   LaunchedEffect(Unit) { viewModel.refreshIndexHistory() }
   BackHandler(onBack = onDismiss)
@@ -144,7 +151,7 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
       if (history.isEmpty()) {
         item {
           Text(
-            text = "No events recorded yet. Install the pre-built index or run indexing to see " +
+            text = "No events recorded yet. Import an index file or run indexing to see " +
               "entries here.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -167,18 +174,18 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
               "libraries.",
             "Rebuild",
           )
-        IndexMaintenanceAction.RESTORE ->
+        IndexMaintenanceAction.IMPORT ->
           Triple(
-            "Restore the pre-built index?",
-            "The current index is replaced with the snapshot that shipped inside the app " +
-              "(3,361 searchable items). Anything indexed since is discarded until re-indexed.",
-            "Restore",
+            "Import an index file?",
+            "Pick a Media Search index database (.db) you moved to this phone. It replaces the " +
+              "current index; anything it doesn't cover is indexed in the background afterwards.",
+            "Choose file",
           )
         IndexMaintenanceAction.DELETE_DATA ->
           Triple(
             "Delete index data?",
             "All embeddings are deleted and search returns nothing until you rebuild the index " +
-              "or restore the pre-built one.",
+              "or import an index file.",
             "Delete",
           )
         IndexMaintenanceAction.CLEAR_HISTORY ->
@@ -198,7 +205,7 @@ fun IndexHistoryScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
             pendingAction = null
             when (action) {
               IndexMaintenanceAction.REBUILD -> viewModel.clearAndRestartIndexing()
-              IndexMaintenanceAction.RESTORE -> viewModel.restorePrebuiltIndex()
+              IndexMaintenanceAction.IMPORT -> importLauncher.launch(arrayOf("*/*"))
               IndexMaintenanceAction.DELETE_DATA -> viewModel.deleteIndexData()
               IndexMaintenanceAction.CLEAR_HISTORY -> viewModel.clearIndexHistory()
             }
@@ -279,11 +286,11 @@ private fun MaintenanceActions(
         Text("Rebuild")
       }
       OutlinedButton(
-        onClick = { onAction(IndexMaintenanceAction.RESTORE) },
+        onClick = { onAction(IndexMaintenanceAction.IMPORT) },
         enabled = !isBusy,
         modifier = Modifier.weight(1f),
       ) {
-        Text("Restore")
+        Text("Import file")
       }
     }
     Spacer(modifier = Modifier.height(8.dp))
@@ -320,8 +327,7 @@ private fun HistoryEntryCard(entry: IndexHistoryEntry) {
         Spacer(modifier = Modifier.width(8.dp))
         Text(
           text =
-            if (entry.kind == IndexHistoryKind.SEEDED) "Pre-built index installed"
-            else "Indexing run",
+            if (entry.kind == IndexHistoryKind.SEEDED) "Index installed" else "Indexing run",
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.SemiBold,
           modifier = Modifier.weight(1f),
@@ -380,6 +386,7 @@ private fun entrySummary(entry: IndexHistoryEntry): String {
 
 private fun triggerLabel(trigger: String): String =
   when (trigger.lowercase(Locale.US)) {
+    "imported" -> "Imported from a file"
     "pre-built" -> "Shipped inside the app"
     "restored" -> "Restored from the app snapshot"
     "auto" -> "Automatic background indexing"

@@ -15,6 +15,10 @@ captures/
 # Build outputs pulled back by scripts/Build-Apk.ps1
 dist/
 
+# Local master copy of the vector index database (personal data; shared with
+# devices out-of-band, never committed)
+prebuilt/
+
 # Research artifacts (not part of the app)
 edge_gallery_data.zip
 extracted/

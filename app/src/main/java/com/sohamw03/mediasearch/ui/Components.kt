@@ -442,8 +442,8 @@ private fun InfoRow(label: String, value: String) {
 }
 
 /**
- * Dialog showing raw information about a stored embedding: dimensions, statistics, the first few
- * components, and the stored metadata.
+ * Dialog showing raw information about a stored embedding: the media file path it belongs to,
+ * dimensions, statistics, the first few components, and the stored metadata.
  */
 @Composable
 fun EmbeddingInfoDialog(
@@ -451,6 +451,7 @@ fun EmbeddingInfoDialog(
   similarity: Float?,
   loadRecord: suspend (String) -> SemanticRetrievalResult?,
   onDismiss: () -> Unit,
+  mediaPath: String? = null,
 ) {
   val recordState by
     produceState<SemanticRetrievalResult?>(initialValue = null, key1 = recordId) {
@@ -482,6 +483,9 @@ fun EmbeddingInfoDialog(
 
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
           InfoRow("Record ID", record.id)
+          if (!mediaPath.isNullOrBlank()) {
+            InfoRow("Path", mediaPath)
+          }
           if (similarity != null) {
             InfoRow("Similarity", String.format(Locale.US, "%.4f", similarity))
           }

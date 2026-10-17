@@ -207,6 +207,12 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   var showModelInfo by remember { mutableStateOf(false) }
   var menuExpanded by remember { mutableStateOf(false) }
 
+  val importStatus by viewModel.indexImportStatus.collectAsState()
+  val importIndexLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) viewModel.importIndexFromUri(uri)
+    }
+
   // -------------------------------------------------------------------------------------------
   // Bootstrap: load assets, create the retrieval service, keep the index in sync
   // -------------------------------------------------------------------------------------------
@@ -296,6 +302,13 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 Icon(Icons.Default.MoreVert, contentDescription = "More options")
               }
               DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                DropdownMenuItem(
+                  text = { Text("Import index file") },
+                  onClick = {
+                    menuExpanded = false
+                    importIndexLauncher.launch(arrayOf("*/*"))
+                  },
+                )
                 DropdownMenuItem(
                   text = { Text("Index history") },
                   onClick = {
@@ -619,6 +632,29 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           }
         },
         confirmButton = { TextButton(onClick = { showModelInfo = false }) { Text("Close") } },
+      )
+    }
+
+    val status = importStatus
+    if (status != null) {
+      AlertDialog(
+        onDismissRequest = viewModel::clearIndexImportStatus,
+        title = {
+          Text(if (status is IndexImportStatus.Success) "Index imported" else "Import failed")
+        },
+        text = {
+          Text(
+            when (status) {
+              is IndexImportStatus.Success ->
+                "${status.recordCount} searchable records are ready. Indexing continues in the " +
+                  "background for anything the file didn't cover."
+              is IndexImportStatus.Failure -> status.message
+            }
+          )
+        },
+        confirmButton = {
+          TextButton(onClick = viewModel::clearIndexImportStatus) { Text("OK") }
+        },
       )
     }
   }

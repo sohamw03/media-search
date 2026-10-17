@@ -16,10 +16,10 @@ repository; reused files in this project keep their original license headers.
 - **Search by photo** — pick any image and find visually similar items in your library.
 - **Live camera search** — point the camera around and watch matches appear in real time.
 - **Photos and videos** — videos are indexed from their first and last keyframes.
-- **Pre-built index (this build)** — the APK ships a vector index that was generated from the
-  author's own library with this exact model, so those items are searchable immediately with no
-  re-embedding. Anything not covered (and any other device) simply indexes incrementally in the
-  background.
+- **Importable index** — the app doesn't ship an index. If you already have a vector database
+  generated with this exact model (e.g. moved over from another install), import it from the
+  overflow menu or the Index history screen and those items are searchable immediately with no
+  re-embedding. Anything not covered simply indexes incrementally in the background.
 - **On-device indexing** — a resumable background job embeds the whole library with
   EmbeddingGemma 2 (740M) via LiteRT-LM + MediaPipe `tasks-retrieval`, and stores vectors in a
   local SQLite vector store.
@@ -45,7 +45,7 @@ repository; reused files in this project keep their original license headers.
 | Vector store + retrieval (SQLite via MediaPipe, cosine similarity) | `.../retrieval/SemanticRetrievalService.kt` |
 | Device photo library access (MediaStore, thumbnails, video keyframes) | `.../photolibrary/PhotoLibraryService.kt` |
 | Background indexing (WorkManager foreground worker) | `.../indexing/MediaIndexingWorker.kt` |
-| Compose UI (library grid, search results, camera search, detail + vector dialogs) | `.../ui/` |
+| Compose UI (library grid, search results, camera search, media viewer, index history, folder manager) | `.../ui/` |
 
 Embeddings are 768-dimensional float vectors, L2-normalized, stored as MediaPipe records
 (`VF32` blob format) in `files/index/media_search_vectors.db`.
