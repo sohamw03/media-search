@@ -24,6 +24,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.data.IndexSeeder
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
@@ -118,22 +119,48 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   // ---------------------------------------------------------------------------------------------
 
   private var retrievalService: SemanticRetrievalService? = null
+  private var serviceCreationJob: Job? = null
 
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
 
-  /** Creates the shared retrieval service on first use; returns null when the model is missing. */
+  /**
+   * Starts (or joins) creation of the shared retrieval service.
+   *
+   * Creation is asynchronous because the first call also unpacks the pre-built index that ships in
+   * the APK. Callers that need the service right away use [awaitRetrievalService], which suspends
+   * until it is ready.
+   */
   @Synchronized
-  fun ensureRetrievalService(): SemanticRetrievalService? {
-    val modelPath = ModelStore.modelPathOrNull() ?: return null
+  private fun launchServiceCreation(): Job {
+    serviceCreationJob?.let { if (it.isActive) return it }
+    val job =
+      viewModelScope.launch {
+        val app = getApplication<Application>()
+        IndexSeeder.ensureSeeded(app)
+        if (retrievalService != null) return@launch
+        val modelPath = ModelStore.modelPathOrNull() ?: return@launch
+        val service = ModelProvider.makeService(app, modelPath)
+        retrievalService = service
+        launch { service.indexedIds.collect { _indexedIds.value = it } }
+        service.loadFromDatabase()
+      }
+    serviceCreationJob = job
+    return job
+  }
+
+  /** Creates the shared retrieval service on first use; safe to call from UI callbacks. */
+  fun ensureRetrievalService() {
+    launchServiceCreation()
+  }
+
+  /** Suspends until the retrieval service is ready, or returns null when the model is missing. */
+  suspend fun awaitRetrievalService(): SemanticRetrievalService? {
     retrievalService?.let {
       return it
     }
-    val service = ModelProvider.makeService(getApplication<Application>(), modelPath)
-    retrievalService = service
-    viewModelScope.launch { service.indexedIds.collect { _indexedIds.value = it } }
-    viewModelScope.launch { service.loadFromDatabase() }
-    return service
+    launchServiceCreation().join()
+    return retrievalService
   }
 
   /** Re-reads indexed record IDs from the database (used while the indexing worker runs). */
@@ -227,7 +254,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             delay(SEARCH_DEBOUNCE_MS)
           }
           if (!isActive) return@launch
-          val service = ensureRetrievalService() ?: return@launch
+          val service = awaitRetrievalService() ?: return@launch
           val results = service.retrieveEntities(newText.trim(), limit = 1000)
           updateSearchResults(results)
         } catch (e: CancellationException) {
@@ -262,7 +289,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             return@launch
           }
           val imageData = ImageUtils.encodeTga(bitmap)
-          val service = ensureRetrievalService() ?: return@launch
+          val service = awaitRetrievalService() ?: return@launch
           val results = service.retrieveEntities(imageData, seedId = asset.id, limit = 1000)
           updateSearchResults(results)
         } catch (e: CancellationException) {
@@ -363,7 +390,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       viewModelScope.launch {
         try {
           val imageData = ImageUtils.encodeTga(bitmap)
-          val service = ensureRetrievalService() ?: return@launch
+          val service = awaitRetrievalService() ?: return@launch
           val results = service.retrieveEntities(imageData, limit = 100)
           val assetMap = _allAssets.value.associateBy { it.id }
           val matched =
@@ -445,5 +472,5 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   /** Loads the stored embedding for a record (for the vector details dialog). */
   suspend fun fetchRecordEmbedding(id: String): SemanticRetrievalResult? =
-    ensureRetrievalService()?.fetchRecord(id)
+    awaitRetrievalService()?.fetchRecord(id)
 }

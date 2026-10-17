@@ -16,6 +16,10 @@ repository; reused files in this project keep their original license headers.
 - **Search by photo** — pick any image and find visually similar items in your library.
 - **Live camera search** — point the camera around and watch matches appear in real time.
 - **Photos and videos** — videos are indexed from their first and last keyframes.
+- **Pre-built index (this build)** — the APK ships a vector index that was generated from the
+  author's own library with this exact model, so those items are searchable immediately with no
+  re-embedding. Anything not covered (and any other device) simply indexes incrementally in the
+  background.
 - **On-device indexing** — a resumable background job embeds the whole library with
   EmbeddingGemma 2 (740M) via LiteRT-LM + MediaPipe `tasks-retrieval`, and stores vectors in a
   local SQLite vector store.
