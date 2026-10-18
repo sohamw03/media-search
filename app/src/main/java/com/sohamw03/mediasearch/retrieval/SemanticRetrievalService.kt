@@ -221,6 +221,12 @@ open class SemanticRetrievalService(
 ) : AutoCloseable {
   companion object {
     const val DEFAULT_DATABASE_NAME = "media_search.db"
+
+    /**
+     * Deletion batch size: stays far below SQLite's bound-parameter limits even for very large
+     * removals (a whole excluded folder, or a full index wipe).
+     */
+    private const val STORE_DELETE_BATCH_SIZE = 500
     private val inMemoryVectorStores = ConcurrentHashMap<String, InMemoryVectorStore>()
 
     /**
@@ -513,17 +519,12 @@ open class SemanticRetrievalService(
     return embedder.supportsAudio()
   }
 
+  /**
+   * Deletes a single record and any child rows derived from it (such as video keyframe parts), so
+   * a removed asset cannot keep matching searches through a leftover row.
+   */
   suspend fun deleteRecord(id: String) {
-    ensureIndexLoaded()
-    withContext(ioDispatcher) {
-      try {
-        semanticRetriever?.delete(listOf(id))
-      } catch (e: Exception) {
-        // Fall back to vectorStore delete
-      }
-      vectorStore.delete(listOf(id))
-      _indexedIds.update { it - id }
-    }
+    deleteRecordsForAssets(setOf(id))
   }
 
   suspend fun deleteAllRecords() {
@@ -531,12 +532,7 @@ open class SemanticRetrievalService(
     withContext(ioDispatcher) {
       val ids = _indexedIds.value.toList()
       if (ids.isNotEmpty()) {
-        try {
-          semanticRetriever?.delete(ids)
-        } catch (e: Exception) {
-          // Fall back to vectorStore delete
-        }
-        vectorStore.delete(ids)
+        deleteIdsBlocking(ids)
       } else {
         inMemoryVectorStores[databaseName]?.close()
       }
@@ -545,30 +541,51 @@ open class SemanticRetrievalService(
   }
 
   /**
-   * Deletes every record whose ID starts with [idPrefix] and returns how many were removed.
+   * Deletes every record that belongs to any of [assetIds] and returns how many rows were removed.
    *
-   * Deleting by ID (rather than by metadata filter) keeps [indexedIds] exactly in sync, since the
-   * underlying store's metadata-delete API does not report which rows it removed.
+   * A record belongs to an asset when its ID is the asset ID itself or extends it - indexer-made
+   * child rows such as keyframe parts are named `<assetId>_part_<n>`, and future windowed records
+   * are namespaced as `<assetId>/<window>`. The matches are collected in one pass over
+   * [indexedIds] and deleted in batches, so clearing a whole excluded folder costs a handful of
+   * store operations instead of two per asset.
    */
-  suspend fun deleteRecordsWithIdPrefix(idPrefix: String): Int {
+  suspend fun deleteRecordsForAssets(assetIds: Set<String>): Int {
+    if (assetIds.isEmpty()) return 0
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
-      val ids = _indexedIds.value.filter { it.startsWith(idPrefix) }
-      if (ids.isEmpty()) return@withContext 0
+      val matches = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
+      if (matches.isEmpty()) return@withContext 0
+      deleteIdsBlocking(matches)
+      _indexedIds.update { it - matches.toSet() }
+      matches.size
+    }
+  }
+
+  /**
+   * Removes [ids] from the retriever and the store, batching the deletes to stay within SQLite's
+   * bound-parameter limits on huge removals. The store delete is authoritative; a retriever-side
+   * failure only means its own bookkeeping may be stale.
+   */
+  private fun deleteIdsBlocking(ids: List<String>) {
+    val retriever = semanticRetriever
+    for (batch in ids.chunked(STORE_DELETE_BATCH_SIZE)) {
       try {
-        semanticRetriever?.delete(ids)
+        retriever?.delete(batch)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        // Not fatal: the vectorStore.delete below runs unconditionally and is the authoritative
-        // removal, so a retriever-side failure only means its own bookkeeping may be stale.
         Log.w(TAG, "SemanticRetriever delete failed; relying on VectorStore delete", e)
       }
-      vectorStore.delete(ids)
-      _indexedIds.update { it - ids.toSet() }
-      ids.size
+      vectorStore.delete(batch)
     }
   }
+
+  /**
+   * The asset ID a record row belongs to: the record ID itself, or its base when the indexer (or
+   * the store) appended a suffix such as `<assetId>_part_<n>` for keyframe parts.
+   */
+  private fun baseAssetIdOf(recordId: String): String =
+    recordId.substringBefore("/").substringBefore("_part_")
 
   open suspend fun retrieveEntities(
     queryText: String,

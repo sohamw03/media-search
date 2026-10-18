@@ -32,6 +32,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,9 +53,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -226,6 +229,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val isSelectionMode by viewModel.isSelectionModeActive.collectAsState()
   val isCameraActive by viewModel.isLiveCameraSearchActive.collectAsState()
   val unavailableIds by viewModel.unavailableIds.collectAsState()
+  val unavailableReasons by viewModel.unavailableReasons.collectAsState()
   val searchRevision by viewModel.searchRevision.collectAsState()
 
   val workManager = remember { WorkManager.getInstance(context) }
@@ -243,6 +247,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   var showFolderManager by remember { mutableStateOf(false) }
   var showDeleteModelConfirm by remember { mutableStateOf(false) }
   var showModelInfo by remember { mutableStateOf(false) }
+  var showUnavailableDetails by remember { mutableStateOf(false) }
   var menuExpanded by remember { mutableStateOf(false) }
 
   val importStatus by viewModel.indexImportStatus.collectAsState()
@@ -612,6 +617,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               isRunning = isIndexingRunning,
               onPause = viewModel::pauseIndexing,
               onResume = viewModel::resumeIndexing,
+              onShowUnavailable = { showUnavailableDetails = true },
             )
           }
           FloatingSearchBar(
@@ -808,6 +814,51 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         },
       )
     }
+
+    if (showUnavailableDetails) {
+      // Only items that are still unindexed are listed, so the list shrinks again after a
+      // successful retry.
+      val failures =
+        remember(allAssets, indexedIds, unavailableIds, unavailableReasons) {
+          allAssets
+            .filter { it.id !in indexedIds && it.id in unavailableIds }
+            .map { it to unavailableReasons[it.id] }
+        }
+      AlertDialog(
+        onDismissRequest = { showUnavailableDetails = false },
+        title = { Text("Couldn't be read") },
+        text = {
+          Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+            Text(
+              "These items are left out of search for now. A later indexing run retries them " +
+                "automatically.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (failures.isEmpty()) {
+              Spacer(modifier = Modifier.height(12.dp))
+              Text("Everything readable is indexed.", style = MaterialTheme.typography.bodyMedium)
+            }
+            for ((asset, reason) in failures) {
+              Spacer(modifier = Modifier.height(12.dp))
+              Text(
+                asset.displayName.ifBlank { "Item ${asset.id}" },
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+              )
+              Text(
+                reason ?: "Couldn't be read",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        },
+        confirmButton = {
+          TextButton(onClick = { showUnavailableDetails = false }) { Text("Close") }
+        },
+      )
+    }
   }
 }
 
@@ -883,6 +934,7 @@ private fun IndexingProgressCard(
   isRunning: Boolean,
   onPause: () -> Unit,
   onResume: () -> Unit,
+  onShowUnavailable: () -> Unit,
 ) {
   Surface(
     shape = RoundedCornerShape(20.dp),
@@ -902,10 +954,15 @@ private fun IndexingProgressCard(
             text =
               buildString {
                 append("$indexedCount of $totalCount indexed")
-                if (unavailableCount > 0) append(" · $unavailableCount couldn't be read")
+                if (unavailableCount > 0) {
+                  append(" · $unavailableCount couldn't be read (tap for details)")
+                }
               },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier =
+              if (unavailableCount > 0) Modifier.clickable(onClick = onShowUnavailable)
+              else Modifier,
           )
         }
         IconButton(onClick = if (isRunning) onPause else onResume) {

@@ -183,9 +183,10 @@ fun IndexesScreen(viewModel: MediaSearchViewModel, onDismiss: () -> Unit) {
           )
         IndexMaintenanceAction.DELETE_DATA ->
           Triple(
-            "Delete index data?",
-            "All embeddings in the active index are deleted and search returns nothing until you " +
-              "rebuild it or switch to another index. Other indexes are untouched.",
+            "Delete the active index?",
+            "The active index and all of its data are deleted, and a fresh empty index takes its " +
+              "place on this list. Search returns nothing until you rebuild or switch to another " +
+              "index; other indexes are untouched.",
             "Delete",
           )
       }
@@ -305,7 +306,7 @@ private fun MaintenanceActions(
       enabled = !isBusy,
       modifier = Modifier.fillMaxWidth(),
     ) {
-      Text("Delete active index data")
+      Text("Delete active index")
     }
   }
 }

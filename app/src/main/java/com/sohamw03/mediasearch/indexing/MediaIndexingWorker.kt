@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 data class IndexingProgressUpdate(
   val processedCount: Int = 0,
@@ -73,6 +74,7 @@ constructor(
   // interrupted (paused) or throws.
   private var runReachedLibrary = false
   private val runFailedIds = linkedSetOf<String>()
+  private val runFailedReasons = linkedMapOf<String, String>()
 
   init {
     ensureNotificationChannels()
@@ -246,7 +248,8 @@ constructor(
       try {
         val asset = photoLibraryService.fetchAsset(id)
         if (asset == null) {
-          runFailedIds.add(id)
+          Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
+          recordFailure(id, "No longer in the library (removed or excluded)")
           processedCount++
           setProgress(
             workDataOf(
@@ -260,7 +263,7 @@ constructor(
         }
         val keyframes = photoLibraryService.loadKeyframes(asset, targetDimension = 1024)
         if (keyframes.isEmpty()) {
-          runFailedIds.add(id)
+          recordFailure(id, "No readable frames could be extracted")
           processedCount++
           setProgress(
             workDataOf(
@@ -304,8 +307,9 @@ constructor(
         )
       } catch (e: Exception) {
         if (e is CancellationException) throw e
-        Log.w(TAG, "*** Failed to index photo $id: ${e.message}", e)
-        runFailedIds.add(id)
+        val reason = "${e.javaClass.simpleName}: ${e.message}"
+        Log.w(TAG, "*** Failed to index photo $id: $reason", e)
+        recordFailure(id, reason)
         processedCount++
         setProgress(
           workDataOf(
@@ -322,10 +326,16 @@ constructor(
     return addedCount
   }
 
-  /** Persists the ids that could not be indexed during this run. */
+  /** Persists the ids that could not be indexed during this run, along with why. */
   private suspend fun flushRunBookkeeping() {
     if (!runReachedLibrary) return
-    persistUnavailableIds(applicationContext, runFailedIds)
+    persistUnavailableIds(applicationContext, runFailedIds, runFailedReasons)
+  }
+
+  /** Records that [id] could not be indexed, and why, for the post-run report. */
+  private fun recordFailure(id: String, reason: String) {
+    runFailedIds.add(id)
+    runFailedReasons[id] = reason.take(MAX_FAILURE_REASON_CHARS)
   }
 
   private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo) {
@@ -396,6 +406,10 @@ constructor(
 
     private const val PREFS_NAME = "media_search_indexing_prefs"
     private const val KEY_UNAVAILABLE_IDS = "unavailable_asset_ids"
+    private const val KEY_UNAVAILABLE_REASONS = "unavailable_asset_reasons"
+
+    /** Longest failure reason kept per asset, so one bad message cannot bloat the prefs. */
+    private const val MAX_FAILURE_REASON_CHARS = 200
 
     /**
      * Asset IDs that could not be indexed during the latest run (missing files, decode failures).
@@ -408,11 +422,37 @@ constructor(
         .getStringSet(KEY_UNAVAILABLE_IDS, emptySet())
         ?.toSet() ?: emptySet()
 
-    private fun persistUnavailableIds(context: Context, ids: Set<String>) {
+    /**
+     * Why each asset in [unavailableAssetIds] failed, as reported by the latest run, so failures
+     * stay explainable even after the system log has rolled over.
+     */
+    fun unavailableAssetReasons(context: Context): Map<String, String> {
+      val raw =
+        context
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .getString(KEY_UNAVAILABLE_REASONS, null)
+      if (raw.isNullOrEmpty()) return emptyMap()
+      return try {
+        val obj = JSONObject(raw)
+        buildMap { for (key in obj.keys()) put(key, obj.optString(key)) }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Could not read the unavailable-asset reasons", t)
+        emptyMap()
+      }
+    }
+
+    private fun persistUnavailableIds(
+      context: Context,
+      ids: Set<String>,
+      reasons: Map<String, String>,
+    ) {
+      val reasonsJson =
+        JSONObject().apply { for ((id, reason) in reasons) put(id, reason) }.toString()
       context
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putStringSet(KEY_UNAVAILABLE_IDS, HashSet(ids))
+        .putString(KEY_UNAVAILABLE_REASONS, reasonsJson)
         .apply()
     }
     const val PROGRESS_KEY_PROCESSED = "progress_processed"

@@ -264,9 +264,16 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    */
   val unavailableIds: StateFlow<Set<String>> = _unavailableIds.asStateFlow()
 
+  private val _unavailableReasons = MutableStateFlow<Map<String, String>>(emptyMap())
+
+  /** Why each ID in [unavailableIds] failed during the latest run, for display on demand. */
+  val unavailableReasons: StateFlow<Map<String, String>> = _unavailableReasons.asStateFlow()
+
   /** Re-reads the "could not index" list written by the background worker. */
   fun refreshUnavailableIds() {
-    _unavailableIds.value = MediaIndexingWorker.unavailableAssetIds(getApplication())
+    val app = getApplication<Application>()
+    _unavailableIds.value = MediaIndexingWorker.unavailableAssetIds(app)
+    _unavailableReasons.value = MediaIndexingWorker.unavailableAssetReasons(app)
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -427,16 +434,24 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** Deletes every embedded record; search returns nothing until the index is rebuilt. */
+  /**
+   * Deletes the active index entirely - data file included - and replaces it with a fresh empty
+   * on-device index, so no stale label or record count survives the deletion.
+   */
   fun deleteIndexData() {
     if (_isIndexMaintenanceRunning.value) return
     viewModelScope.launch {
       _isIndexMaintenanceRunning.value = true
       try {
+        val app = getApplication<Application>()
         exitSelectionMode()
-        MediaIndexingWorker.cancel(getApplication<Application>())
-        retrievalService?.deleteAllRecords()
-        _indexedIds.value = emptySet()
+        MediaIndexingWorker.cancel(app)
+        // Close every open database handle before the files are touched, then reset the catalog
+        // entry alongside the files.
+        shutdownRetrievalService()
+        IndexCatalog.resetActive(app)
+        val (_, identifiers) = openServiceAndReadIdentifiers()
+        _indexedIds.value = identifiers
         clearSearch()
         refreshIndexVersions()
       } catch (e: CancellationException) {
@@ -507,11 +522,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
         val service = retrievalService
         if (service != null && newlyExcluded.isNotEmpty()) {
-          for (id in photoLibraryService.fetchAssetIdsInBuckets(newlyExcluded)) {
-            service.deleteRecord(id)
-            service.deleteRecordsWithIdPrefix("${id}_part_")
-          }
+          // Re-read the store first so records written by an indexing run that raced this change
+          // are not missed, then drop everything the folders own in one bulk pass.
           service.loadFromDatabase()
+          val assetIds = photoLibraryService.fetchAssetIdsInBuckets(newlyExcluded).toSet()
+          val removed = service.deleteRecordsForAssets(assetIds)
+          Log.d(TAG, "Removed $removed record(s) for ${newlyExcluded.size} excluded folder(s)")
         }
 
         if (newlyIncluded.isNotEmpty()) {
@@ -802,11 +818,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch {
       try {
         photoLibraryService.removeAssets(ids)
-        val service = retrievalService
-        if (service != null) {
-          for (id in ids) {
-            service.deleteRecord(id)
-          }
+        retrievalService?.let { service ->
+          // Re-read the store first so rows added since the last sync are removed too.
+          service.loadFromDatabase()
+          service.deleteRecordsForAssets(ids)
         }
         exitSelectionMode()
         clearSearch()

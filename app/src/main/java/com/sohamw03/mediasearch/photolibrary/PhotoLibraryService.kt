@@ -33,6 +33,9 @@ import android.util.Size
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -43,6 +46,12 @@ private const val KEY_REMOVED_ASSET_IDS = "removed_asset_ids"
 private const val KEY_EXCLUDED_BUCKET_IDS = "excluded_bucket_ids"
 private const val COLUMN_BUCKET_ID = "bucket_id"
 private const val COLUMN_BUCKET_DISPLAY_NAME = "bucket_display_name"
+/** Duration (minutes) at which a video's keyframe count curve reaches half of its headroom. */
+private const val KEYFRAME_COUNT_HALF_SATURATION_MINUTES = 14.0
+/** Fewest keyframes sampled from a video with a known duration. */
+private const val MIN_VIDEO_KEYFRAMES = 2
+/** Most keyframes sampled from any single video. */
+private const val MAX_VIDEO_KEYFRAMES = 10
 
 data class PhotoAsset(
   val id: String,
@@ -85,8 +94,9 @@ interface PhotoLibraryService {
   /**
    * Loads representative keyframes from the given media asset for vector embedding generation.
    *
-   * For photo assets, returns a single bitmap. For video assets, extracts and returns the first and
-   * last keyframes.
+   * For photo assets, returns a single bitmap. For video assets, extracts a duration-dependent
+   * number of keyframes (2–10) with denser sampling near the start and the end of the video than
+   * in the middle.
    */
   suspend fun loadKeyframes(asset: PhotoAsset, targetDimension: Int = 1024): List<Bitmap> =
     loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
@@ -418,6 +428,9 @@ class DefaultPhotoLibraryService(
     withContext(ioDispatcher) {
       val removedIds = getRemovedAssetIdentifiers()
       if (id in removedIds) return@withContext null
+      // Media in excluded folders reads as gone, so an indexing pass running in the background
+      // cannot race a folder removal and put back what the user just excluded.
+      val excludedBucketIds = getExcludedBucketIds()
       if (id.startsWith("content://") || id.startsWith("file://") || id.startsWith("/")) {
         val uri = if (id.startsWith("/")) Uri.fromFile(File(id)) else Uri.parse(id)
         extractMediaStoreId(uri)?.let { if (it in removedIds) return@withContext null }
@@ -449,6 +462,7 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.DISPLAY_NAME,
           MediaStore.Files.FileColumns.DURATION,
           MediaStore.Files.FileColumns.DATA,
+          COLUMN_BUCKET_ID,
         )
       val selection =
         "${MediaStore.Files.FileColumns._ID} = ? AND (${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?)"
@@ -471,6 +485,13 @@ class DefaultPhotoLibraryService(
           )
           ?.use { cursor ->
             if (cursor.moveToFirst()) {
+              val bucketIdx = cursor.getColumnIndex(COLUMN_BUCKET_ID)
+              if (bucketIdx >= 0 && !cursor.isNull(bucketIdx)) {
+                val bucketId = cursor.getString(bucketIdx)
+                if (bucketId != null && bucketId in excludedBucketIds) {
+                  return@withContext null
+                }
+              }
               foundInFiles = true
               val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
               val dateIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
@@ -849,58 +870,33 @@ class DefaultPhotoLibraryService(
 
         val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
         val durationMs = durationStr?.toLongOrNull() ?: (asset.durationMs ?: 0L)
-        val durationUs = durationMs * 1000L
-
-        // First keyframe at the beginning of the video (timeUs = 0)
-        val firstKeyframe: Bitmap? =
-          if (targetDimension > 0) {
-            retriever.getScaledFrameAtTime(
-              0L,
-              MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-              targetDimension,
-              targetDimension,
-            ) ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-          } else {
-            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-          }
-
-        // Last keyframe near the end of the video
-        val lastKeyframe: Bitmap? =
-          if (durationUs > 1_000_000L) {
-            val targetLastUs = maxOf(0L, durationUs - 500_000L)
-            if (targetDimension > 0) {
-              retriever.getScaledFrameAtTime(
-                targetLastUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                targetDimension,
-                targetDimension,
-              )
-                ?: retriever.getFrameAtTime(
-                  targetLastUs,
-                  MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                )
-            } else {
-              retriever.getFrameAtTime(targetLastUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
-          } else {
-            null
-          }
 
         val keyframes = mutableListOf<Bitmap>()
-        if (firstKeyframe != null) {
-          keyframes.add(firstKeyframe)
+        if (durationMs <= 0L) {
+          // Unknown duration: fall back to a single opening frame.
+          retriever.frameAtTime(0L, targetDimension)?.let { keyframes.add(it) }
+        } else {
+          val frameCount = keyframeCountFor(durationMs)
+          for (index in 0 until frameCount) {
+            val timeUs = keyframeTimeUs(index, frameCount, durationMs)
+            val frame = retriever.frameAtTime(timeUs, targetDimension) ?: continue
+            // OPTION_CLOSEST_SYNC can return the same frame for nearby times; skip consecutive
+            // duplicates, which also collapses videos showing a single static frame.
+            if (keyframes.lastOrNull()?.sameAs(frame) != true) {
+              keyframes.add(frame)
+            }
+          }
+          Log.d(TAG, "Extracted ${keyframes.size}/$frameCount keyframes for video ${asset.id}")
         }
-        if (
-          lastKeyframe != null && (firstKeyframe == null || !firstKeyframe.sameAs(lastKeyframe))
-        ) {
-          keyframes.add(lastKeyframe)
-        }
-        if (firstKeyframe != null && targetDimension > 0) {
-          bitmapLruCache.put("${asset.id}_$targetDimension", firstKeyframe)
+        if (targetDimension > 0) {
+          keyframes.firstOrNull()?.let { bitmapLruCache.put("${asset.id}_$targetDimension", it) }
         }
         keyframes
       } catch (e: Exception) {
-        Log.e(TAG, "Error extracting keyframes from video ${asset.id}: ${e.message}")
+        Log.e(
+          TAG,
+          "Error extracting keyframes from video ${asset.id}: ${e.javaClass.simpleName}: ${e.message}",
+        )
         loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
       } finally {
         try {
@@ -909,6 +905,54 @@ class DefaultPhotoLibraryService(
           // Ignored
         }
       }
+    }
+
+  /**
+   * Returns how many keyframes to sample from a video of [durationMs]: a smooth saturating curve
+   * that yields [MIN_VIDEO_KEYFRAMES] for very short clips, about 3 for a 1–3 minute video, and
+   * approaches [MAX_VIDEO_KEYFRAMES] for very long ones.
+   */
+  private fun keyframeCountFor(durationMs: Long): Int {
+    val minutes = durationMs / 60_000.0
+    val target =
+      MIN_VIDEO_KEYFRAMES +
+        (MAX_VIDEO_KEYFRAMES - MIN_VIDEO_KEYFRAMES) * minutes /
+          (minutes + KEYFRAME_COUNT_HALF_SATURATION_MINUTES)
+    return target.roundToInt().coerceIn(MIN_VIDEO_KEYFRAMES, MAX_VIDEO_KEYFRAMES)
+  }
+
+  /**
+   * Timestamp (µs) of the keyframe at [index] out of [count] for a video of [durationMs].
+   *
+   * The first frame is pinned to the very start and the last to half a second before the end,
+   * matching the original sampling. The frames in between are spread across evenly spaced
+   * quantiles of the arcsine distribution, whose U-shaped density clusters them toward both ends
+   * of the video (title cards, outros) instead of bridging the middle uniformly.
+   */
+  private fun keyframeTimeUs(index: Int, count: Int, durationMs: Long): Long {
+    val durationUs = durationMs * 1000L
+    return when (index) {
+      0 -> 0L
+      count - 1 -> maxOf(0L, durationUs - 500_000L)
+      else -> {
+        val u = index.toDouble() / (count - 1)
+        val sine = sin(PI * u / 2.0)
+        (durationUs * sine * sine).toLong()
+      }
+    }
+  }
+
+  /** Extracts a frame near [timeUs], scaled to [targetDimension] pixels when positive. */
+  private fun MediaMetadataRetriever.frameAtTime(timeUs: Long, targetDimension: Int): Bitmap? =
+    if (targetDimension > 0) {
+      getScaledFrameAtTime(
+        timeUs,
+        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+        targetDimension,
+        targetDimension,
+      ) ?: getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    } else {
+      getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
     }
 
   override suspend fun loadBitmap(asset: PhotoAsset, targetDimension: Int): Bitmap? {

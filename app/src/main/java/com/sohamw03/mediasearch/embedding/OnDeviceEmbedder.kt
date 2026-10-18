@@ -32,6 +32,13 @@ import java.io.File
 
 private const val TAG = "OnDeviceEmbedder"
 
+/** Signature limits of the shipped model, used when the model's own info is not available. */
+private const val DEFAULT_MAX_SEQUENCE_TOKENS = 256
+private const val DEFAULT_VISION_TOKEN_BUDGET_TOKENS = 70
+
+/** Tokens reserved for the prompt scaffolding around the content parts (markers, turn tokens). */
+private const val SEQUENCE_OVERHEAD_TOKENS = 32
+
 /** Interface for on-device embedding inference models (e.g. EmbeddingGemma, LiteRT). */
 interface OnDeviceEmbedder : AutoCloseable {
   /** Checks if the embedding model resources are available on the device. */
@@ -451,7 +458,51 @@ class UniversalOnDeviceEmbedder(
   /** Generates a vector embedding for the given list of images using UniversalEmbedder. */
   override fun generateImagesEmbedding(imageDataList: List<ByteArray>): FloatArray? {
     if (isClosed || imageDataList.isEmpty() || !isAvailable()) return null
-    return embedContentWithRecovery(imageDataList.map { it as Any }, modality = "vision")
+    val chunks = imageDataList.chunked(imagesPerEmbeddingCall())
+    if (chunks.size == 1) {
+      return embedContentWithRecovery(imageDataList.map { it as Any }, modality = "vision")
+    }
+    // A vision part costs up to `visionTokenBudget` tokens and the model signature caps the whole
+    // input sequence length, so a clip with many keyframes cannot be embedded in a single call -
+    // the engine rejects it as "Input sequence length ... exceeds maximum supported signature
+    // length". Embed the frames in budget-sized chunks instead and merge the chunk embeddings,
+    // weighting each chunk by its frame count so every keyframe keeps its share of the vector.
+    val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
+    for (chunk in chunks) {
+      val embedding =
+        embedContentWithRecovery(chunk.map { it as Any }, modality = "vision") ?: return null
+      chunkEmbeddings.add(embedding to chunk.size)
+    }
+    return mergeEmbeddings(chunkEmbeddings)
+  }
+
+  /**
+   * The largest number of images one embedding call may contain: as many as fit in the effective
+   * input sequence length when every image spends its full vision token budget.
+   */
+  private fun imagesPerEmbeddingCall(): Int {
+    val sequenceLength = effectiveMaxInputSequenceLength ?: DEFAULT_MAX_SEQUENCE_TOKENS
+    val visionBudget = effectiveVisionTokenBudget ?: DEFAULT_VISION_TOKEN_BUDGET_TOKENS
+    return maxOf(1, (sequenceLength - SEQUENCE_OVERHEAD_TOKENS) / maxOf(1, visionBudget))
+  }
+
+  /** Merges per-chunk embeddings into one vector, weighting each chunk by its image count. */
+  private fun mergeEmbeddings(weighted: List<Pair<FloatArray, Int>>): FloatArray? {
+    if (weighted.isEmpty()) return null
+    val dimensions = weighted.minOf { it.first.size }
+    if (dimensions == 0) return null
+    val merged = FloatArray(dimensions)
+    var totalWeight = 0f
+    for ((embedding, weight) in weighted) {
+      for (i in 0 until dimensions) {
+        merged[i] += embedding[i] * weight
+      }
+      totalWeight += weight
+    }
+    for (i in merged.indices) {
+      merged[i] /= totalWeight
+    }
+    return merged
   }
 
   /**

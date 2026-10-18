@@ -93,6 +93,22 @@ Send-CsFile $csName "$RemoteRepo/.media-search-ship.tgz" $tarLocal $extract
 Remove-Item -Force $tarLocal -ErrorAction SilentlyContinue
 Write-Output "shipped full tree"
 
+# 1b. restore the shared debug keystore (kept in dist/, never committed or shipped) so every
+#     codespace signs builds with the same key. Without this, a fresh codespace's random debug
+#     key cannot replace a build already installed on a device.
+$keystore = Join-Path $DistDir "debug.keystore"
+if (Test-Path $keystore) {
+  [void](Invoke-Cs $csName "mkdir -p /home/vscode/.android")
+  $out = & gh codespace cp -c $csName -e $keystore "remote:/home/vscode/.android/debug.keystore" 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    throw ("keystore upload failed`n" + (($out | ForEach-Object { "$_" }) -join "`n"))
+  }
+  [void](Invoke-Cs $csName "chmod 600 /home/vscode/.android/debug.keystore")
+  Write-Output "restored shared debug keystore"
+} else {
+  Write-Output "WARNING: dist/debug.keystore missing - codespace will use its own random debug key"
+}
+
 # 2. build (chmod first: fresh clones sometimes lose gradlew's exec bit)
 $buildCmd = "cd " + (Shq $RemoteRepo) + " && chmod +x gradlew && ./gradlew $Task --console=plain 2>&1; echo `"__EXIT__`$?`""
 $started = Get-Date

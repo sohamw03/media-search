@@ -230,6 +230,45 @@ object IndexCatalog {
     }
   }
 
+  /**
+   * Deletes the active index entirely and replaces it with a fresh, empty on-device index.
+   *
+   * The previous entry - an imported one included - is forgotten: its database file (and any
+   * parked copy of it) is removed, so the next indexing run starts from a clean slate and nothing
+   * keeps pointing at the deleted data. Parked versions are untouched. Call with every database
+   * handle closed.
+   */
+  suspend fun resetActive(context: Context) {
+    withContext(Dispatchers.IO) {
+      mutex.withLock {
+        val catalog = readLocked(context)
+        val previousId = catalog.activeId
+        deleteWithSidecars(liveFile(context))
+        if (previousId != null) {
+          deleteWithSidecars(versionFile(context, previousId))
+        }
+        val now = System.currentTimeMillis()
+        val fresh =
+          IndexVersion(
+            id = UUID.randomUUID().toString(),
+            label = LABEL_DEVICE,
+            source = SOURCE_DEVICE,
+            createdAtMillis = now,
+            updatedAtMillis = now,
+            recordCount = 0,
+            sizeBytes = 0,
+          )
+        writeLocked(
+          context,
+          Catalog(
+            activeId = fresh.id,
+            versions = listOf(fresh) + catalog.versions.filterNot { it.id == previousId },
+          ),
+        )
+      }
+    }
+  }
+
   /** Deletes a parked index. The active index cannot be deleted this way. */
   suspend fun delete(context: Context, id: String): Boolean =
     withContext(Dispatchers.IO) {
