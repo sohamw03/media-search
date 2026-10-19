@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.photolibrary
 
 import android.content.ContentUris
@@ -34,8 +18,11 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -47,11 +34,41 @@ private const val KEY_EXCLUDED_BUCKET_IDS = "excluded_bucket_ids"
 private const val COLUMN_BUCKET_ID = "bucket_id"
 private const val COLUMN_BUCKET_DISPLAY_NAME = "bucket_display_name"
 /** Duration (minutes) at which a video's keyframe count curve reaches half of its headroom. */
-private const val KEYFRAME_COUNT_HALF_SATURATION_MINUTES = 14.0
+private const val KEYFRAME_COUNT_HALF_SATURATION_MINUTES = 12.0
 /** Fewest keyframes sampled from a video with a known duration. */
-private const val MIN_VIDEO_KEYFRAMES = 2
+private const val MIN_VIDEO_KEYFRAMES = 3
 /** Most keyframes sampled from any single video. */
-private const val MAX_VIDEO_KEYFRAMES = 10
+private const val MAX_VIDEO_KEYFRAMES = 14
+
+/**
+ * Length of one audio window handed to the embedder. The model consumes roughly 25 tokens per
+ * second of 16 kHz mono audio inside a 256 token signature, so an eight second window (~208
+ * tokens including its markers) is the longest window that reliably fits a single embedding call.
+ */
+private const val AUDIO_WINDOW_MS = 8_000L
+/** Audio up to this length uses the covering plan instead of the sparser sampled one. */
+private const val AUDIO_FULL_COVERAGE_MAX_MS = 5 * 60_000L
+/**
+ * Most windows embedded from a track in the covering plan. Shorter tracks whose full-coverage
+ * count fits are tiled end to end; longer ones up to [AUDIO_FULL_COVERAGE_MAX_MS] spread this
+ * many windows evenly instead, roughly halving the model calls of a typical song.
+ */
+private const val MAX_AUDIO_COVERAGE_WINDOWS = 16
+/** RMS (16-bit scale) below which a window counts as silence and is dropped. */
+private const val AUDIO_SILENCE_RMS = 100.0
+
+/** MediaStore media types the library reads: images, videos, and audio. */
+private val MEDIA_TYPE_ARGS =
+  arrayOf(
+    MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+    MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO.toString(),
+  )
+
+/** Selection matching exactly the media types in [MEDIA_TYPE_ARGS]. */
+private val MEDIA_TYPE_SELECTION =
+  "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?" +
+    " OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
 
 data class PhotoAsset(
   val id: String,
@@ -60,10 +77,14 @@ data class PhotoAsset(
   val sizeBytes: Long = 0L,
   val displayName: String = "",
   val isVideo: Boolean = false,
+  val isAudio: Boolean = false,
   val durationMs: Long? = null,
   /** Absolute file path reported by MediaStore, when available. */
   val filePath: String = "",
 )
+
+/** One decoded slice of an audio file, plus where in the file it sits. */
+data class AudioWindow(val startMs: Long, val endMs: Long, val samples: ShortArray)
 
 /** A device media folder (MediaStore "bucket") with its asset counts. */
 data class MediaBucket(
@@ -71,12 +92,13 @@ data class MediaBucket(
   val displayName: String,
   val imageCount: Int,
   val videoCount: Int,
+  val audioCount: Int = 0,
 ) {
   val totalCount: Int
-    get() = imageCount + videoCount
+    get() = imageCount + videoCount + audioCount
 }
 
-/** Service interface for accessing photos, videos, and metadata from the device photo library. */
+/** Service interface for accessing photos, videos, audio, and metadata from the device library. */
 interface PhotoLibraryService {
   suspend fun fetchAllAssetIdentifiers(): List<String>
 
@@ -95,11 +117,22 @@ interface PhotoLibraryService {
    * Loads representative keyframes from the given media asset for vector embedding generation.
    *
    * For photo assets, returns a single bitmap. For video assets, extracts a duration-dependent
-   * number of keyframes (2–10) with denser sampling near the start and the end of the video than
-   * in the middle.
+   * number of keyframes (3-14) with denser sampling near the start and the end of the video than
+   * in the middle. Audio assets are handled by [loadAudioWindows] instead.
    */
   suspend fun loadKeyframes(asset: PhotoAsset, targetDimension: Int = 1024): List<Bitmap> =
     loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
+
+  /**
+   * Loads the audio windows to embed for [asset], as 16 kHz mono PCM.
+   *
+   * Tracks up to five minutes get their windows spread evenly with a budget of
+   * [MAX_AUDIO_COVERAGE_WINDOWS] windows, so shorter tracks are still covered end to end at
+   * eight second steps; longer ones are sampled with a handful of windows. Near-silent windows
+   * are dropped, so the result may be shorter than the plan and is empty when nothing audible
+   * could be decoded.
+   */
+  suspend fun loadAudioWindows(asset: PhotoAsset): List<AudioWindow> = emptyList()
 
   /** Fetches the total count of MediaStore assets on the device. */
   suspend fun fetchMediaStoreAssetCount(): Int
@@ -207,27 +240,21 @@ class DefaultPhotoLibraryService(
 
   override suspend fun fetchBuckets(): List<MediaBucket> =
     withContext(ioDispatcher) {
-      val buckets = LinkedHashMap<String, Triple<String, Int, Int>>()
+      // Bucket name plus [image, video, audio] counts.
+      val buckets = LinkedHashMap<String, Pair<String, IntArray>>()
       val projection =
         arrayOf(
           COLUMN_BUCKET_ID,
           COLUMN_BUCKET_DISPLAY_NAME,
           MediaStore.Files.FileColumns.MEDIA_TYPE,
         )
-      val selection =
-        "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
-      val selectionArgs =
-        arrayOf(
-          MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-          MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-        )
       try {
         context.contentResolver
           .query(
             MediaStore.Files.getContentUri("external"),
             projection,
-            selection,
-            selectionArgs,
+            MEDIA_TYPE_SELECTION,
+            MEDIA_TYPE_ARGS,
             null,
           )
           ?.use { cursor ->
@@ -241,28 +268,28 @@ class DefaultPhotoLibraryService(
                 if (bucketNameCol >= 0 && !cursor.isNull(bucketNameCol)) {
                   cursor.getString(bucketNameCol) ?: bucketId
                 } else bucketId
-              val isVideo =
-                typeCol >= 0 &&
-                  cursor.getInt(typeCol) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
-              val current = buckets[bucketId] ?: Triple(name, 0, 0)
-              buckets[bucketId] =
-                if (isVideo) {
-                  Triple(current.first, current.second, current.third + 1)
-                } else {
-                  Triple(current.first, current.second + 1, current.third)
-                }
+              val counts = buckets.getOrPut(bucketId) { name to IntArray(3) }.second
+              val mediaType =
+                if (typeCol >= 0) cursor.getInt(typeCol)
+                else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+              when (mediaType) {
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> counts[1]++
+                MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> counts[2]++
+                else -> counts[0]++
+              }
             }
           }
       } catch (e: Exception) {
         Log.e(TAG, "MediaStore bucket query failed: ${e.message}")
       }
       buckets
-        .map { (id, counts) ->
+        .map { (id, entry) ->
           MediaBucket(
             id = id,
-            displayName = counts.first,
-            imageCount = counts.second,
-            videoCount = counts.third,
+            displayName = entry.first,
+            imageCount = entry.second[0],
+            videoCount = entry.second[1],
+            audioCount = entry.second[2],
           )
         }
         .sortedBy { it.displayName.lowercase(Locale.getDefault()) }
@@ -273,14 +300,8 @@ class DefaultPhotoLibraryService(
       if (bucketIds.isEmpty()) return@withContext emptyList()
       val ids = mutableListOf<String>()
       val placeholders = bucketIds.joinToString(",") { "?" }
-      val selection =
-        "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?) " +
-          "AND $COLUMN_BUCKET_ID IN ($placeholders)"
-      val selectionArgs =
-        arrayOf(
-            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-          ) + bucketIds.toList()
+      val selection = "$MEDIA_TYPE_SELECTION AND $COLUMN_BUCKET_ID IN ($placeholders)"
+      val selectionArgs = MEDIA_TYPE_ARGS + bucketIds.toList()
       try {
         context.contentResolver
           .query(
@@ -314,13 +335,8 @@ class DefaultPhotoLibraryService(
         MediaStore.Files.FileColumns.MEDIA_TYPE,
         COLUMN_BUCKET_ID,
       )
-    val selection =
-      "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
-    val selectionArgs =
-      arrayOf(
-        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-      )
+    val selection = MEDIA_TYPE_SELECTION
+    val selectionArgs = MEDIA_TYPE_ARGS
     val sortOrder = "${MediaStore.Files.FileColumns.DATE_TAKEN} DESC"
     val resolver: ContentResolver = context.contentResolver
     var scannedCount = 0
@@ -352,7 +368,7 @@ class DefaultPhotoLibraryService(
       Log.e(TAG, "MediaStore.Files query failed: ${e.message}")
     }
     if (ids.isEmpty() && scannedCount == 0) {
-      val imageVideoIds = mutableListOf<Pair<Long, Long>>()
+      val fallbackIds = mutableListOf<Pair<Long, Long>>()
       try {
         resolver
           .query(
@@ -377,7 +393,7 @@ class DefaultPhotoLibraryService(
               }
               val id = cursor.getLong(idColumn)
               val dateTaken = if (dateColumn >= 0) cursor.getLong(dateColumn) else 0L
-              imageVideoIds.add(id to dateTaken)
+              fallbackIds.add(id to dateTaken)
             }
           }
       } catch (e: Exception) {
@@ -407,14 +423,45 @@ class DefaultPhotoLibraryService(
               }
               val id = cursor.getLong(idColumn)
               val dateTaken = if (dateColumn >= 0) cursor.getLong(dateColumn) else 0L
-              imageVideoIds.add(id to dateTaken)
+              fallbackIds.add(id to dateTaken)
             }
           }
       } catch (e: Exception) {
         Log.e(TAG, "MediaStore.Video query fallback failed: ${e.message}")
       }
-      imageVideoIds.sortByDescending { it.second }
-      ids.addAll(imageVideoIds.map { it.first.toString() }.distinct().filter { it !in removedIds })
+      try {
+        resolver
+          .query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(
+              MediaStore.Audio.Media._ID,
+              MediaStore.Audio.Media.DATE_ADDED,
+              COLUMN_BUCKET_ID,
+            ),
+            null,
+            null,
+            sortOrder,
+          )
+          ?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val dateColumn = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+            val bucketColumn = cursor.getColumnIndex(COLUMN_BUCKET_ID)
+            while (cursor.moveToNext()) {
+              if (bucketColumn >= 0 && !cursor.isNull(bucketColumn)) {
+                val bucketId = cursor.getString(bucketColumn)
+                if (bucketId != null && bucketId in excludedBucketIds) continue
+              }
+              val id = cursor.getLong(idColumn)
+              // DATE_ADDED is in seconds; DATE_TAKEN above is in milliseconds.
+              val dateAdded = if (dateColumn >= 0) cursor.getLong(dateColumn) * 1000L else 0L
+              fallbackIds.add(id to dateAdded)
+            }
+          }
+      } catch (e: Exception) {
+        Log.e(TAG, "MediaStore.Audio query fallback failed: ${e.message}")
+      }
+      fallbackIds.sortByDescending { it.second }
+      ids.addAll(fallbackIds.map { it.first.toString() }.distinct().filter { it !in removedIds })
     }
     return ids
   }
@@ -447,6 +494,7 @@ class DefaultPhotoLibraryService(
 
       val numericId = id.toLongOrNull() ?: return@withContext null
       var isVideo = false
+      var isAudio = false
       var durationMs: Long? = null
       var dateTaken = 0L
       var sizeBytes = 0L
@@ -464,14 +512,8 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.DATA,
           COLUMN_BUCKET_ID,
         )
-      val selection =
-        "${MediaStore.Files.FileColumns._ID} = ? AND (${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?)"
-      val selectionArgs =
-        arrayOf(
-          id,
-          MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-          MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-        )
+      val selection = "${MediaStore.Files.FileColumns._ID} = ? AND $MEDIA_TYPE_SELECTION"
+      val selectionArgs = arrayOf(id) + MEDIA_TYPE_ARGS
       val resolver: ContentResolver = context.contentResolver
       var foundInFiles = false
       try {
@@ -501,13 +543,16 @@ class DefaultPhotoLibraryService(
               val dataIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATA)
 
               if (typeIdx >= 0) {
-                isVideo = cursor.getInt(typeIdx) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                val mediaType = cursor.getInt(typeIdx)
+                isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                isAudio = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
               }
               if (dateIdx >= 0) dateTaken = cursor.getLong(dateIdx)
               if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
               if (nameIdx >= 0) {
                 displayName =
-                  cursor.getString(nameIdx) ?: (if (isVideo) "Video $id" else "Photo $id")
+                  cursor.getString(nameIdx)
+                    ?: (if (isVideo) "Video $id" else if (isAudio) "Audio $id" else "Photo $id")
               }
               if (durIdx >= 0 && !cursor.isNull(durIdx)) durationMs = cursor.getLong(durIdx)
               if (dataIdx >= 0 && !cursor.isNull(dataIdx)) filePath = cursor.getString(dataIdx) ?: ""
@@ -596,13 +641,59 @@ class DefaultPhotoLibraryService(
         }
       }
 
+      if (!foundInFiles) {
+        try {
+          val audioUri =
+            ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, numericId)
+          resolver
+            .query(
+              audioUri,
+              arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DATE_ADDED,
+                MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.DATA,
+              ),
+              null,
+              null,
+              null,
+            )
+            ?.use { cursor ->
+              if (cursor.moveToFirst()) {
+                foundInFiles = true
+                isVideo = false
+                isAudio = true
+                val dateIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                val durIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                val dataIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                // DATE_ADDED is in seconds; the rest of the app uses milliseconds.
+                if (dateIdx >= 0) dateTaken = cursor.getLong(dateIdx) * 1000L
+                if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
+                if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: "Audio $id"
+                if (durIdx >= 0 && !cursor.isNull(durIdx)) durationMs = cursor.getLong(durIdx)
+                if (dataIdx >= 0 && !cursor.isNull(dataIdx))
+                  filePath = cursor.getString(dataIdx) ?: ""
+              }
+            }
+        } catch (e: Exception) {
+          // Fallback ignored
+        }
+      }
+
       if (!foundInFiles) return@withContext null
 
       val contentUri =
-        if (isVideo) {
-          ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, numericId)
-        } else {
-          ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, numericId)
+        when {
+          isVideo ->
+            ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, numericId)
+          isAudio ->
+            ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, numericId)
+          else ->
+            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, numericId)
         }
 
       val asset =
@@ -613,6 +704,7 @@ class DefaultPhotoLibraryService(
           sizeBytes = sizeBytes,
           displayName = displayName,
           isVideo = isVideo,
+          isAudio = isAudio,
           durationMs = durationMs,
           filePath = filePath,
         )
@@ -633,19 +725,15 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns._ID,
           MediaStore.Files.FileColumns.MEDIA_TYPE,
           MediaStore.Files.FileColumns.DATE_TAKEN,
+          MediaStore.Files.FileColumns.DATE_ADDED,
           MediaStore.Files.FileColumns.SIZE,
           MediaStore.Files.FileColumns.DISPLAY_NAME,
           MediaStore.Files.FileColumns.DURATION,
           MediaStore.Files.FileColumns.DATA,
           COLUMN_BUCKET_ID,
         )
-      val selection =
-        "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
-      val selectionArgs =
-        arrayOf(
-          MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-          MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-        )
+      val selection = MEDIA_TYPE_SELECTION
+      val selectionArgs = MEDIA_TYPE_ARGS
       val sortOrder = "${MediaStore.Files.FileColumns.DATE_TAKEN} DESC"
       val resolver: ContentResolver = context.contentResolver
       var scannedCount = 0
@@ -662,6 +750,7 @@ class DefaultPhotoLibraryService(
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
             val typeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
             val dateCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
+            val dateAddedCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_ADDED)
             val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
             val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val durCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DURATION)
@@ -677,25 +766,37 @@ class DefaultPhotoLibraryService(
               val numericId = cursor.getLong(idCol)
               val id = numericId.toString()
               if (id in removedIds) continue
-              val isVideo =
-                if (typeCol >= 0) {
-                  cursor.getInt(typeCol) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
-                } else false
+              val mediaType =
+                if (typeCol >= 0) cursor.getInt(typeCol)
+                else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+              val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+              val isAudio = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
               val contentUri =
-                if (isVideo) {
-                  ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, numericId)
-                } else {
-                  ContentUris.withAppendedId(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    numericId,
-                  )
+                when {
+                  isVideo ->
+                    ContentUris.withAppendedId(
+                      MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                      numericId,
+                    )
+                  isAudio ->
+                    ContentUris.withAppendedId(
+                      MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                      numericId,
+                    )
+                  else ->
+                    ContentUris.withAppendedId(
+                      MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                      numericId,
+                    )
                 }
               val dateTaken = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
+              val dateAdded = if (dateAddedCol >= 0) cursor.getLong(dateAddedCol) else 0L
               val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
               val displayName =
                 if (nameCol >= 0) {
-                  cursor.getString(nameCol) ?: (if (isVideo) "Video $id" else "Photo $id")
-                } else (if (isVideo) "Video $id" else "Photo $id")
+                  cursor.getString(nameCol)
+                    ?: (if (isVideo) "Video $id" else if (isAudio) "Audio $id" else "Photo $id")
+                } else (if (isVideo) "Video $id" else if (isAudio) "Audio $id" else "Photo $id")
               val durationMs =
                 if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else null
               val filePath =
@@ -705,10 +806,14 @@ class DefaultPhotoLibraryService(
                 PhotoAsset(
                   id = id,
                   contentUri = contentUri,
-                  dateTaken = if (dateTaken > 0) dateTaken else System.currentTimeMillis(),
+                  dateTaken =
+                    if (dateTaken > 0) dateTaken
+                    else if (dateAdded > 0) dateAdded * 1000L
+                    else System.currentTimeMillis(),
                   sizeBytes = sizeBytes,
                   displayName = displayName,
                   isVideo = isVideo,
+                  isAudio = isAudio,
                   durationMs = durationMs,
                   filePath = filePath,
                 )
@@ -837,6 +942,66 @@ class DefaultPhotoLibraryService(
         } catch (e: Exception) {
           Log.e(TAG, "MediaStore.Video fetchAllAssets fallback failed: ${e.message}")
         }
+        try {
+          resolver
+            .query(
+              MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+              arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DATE_ADDED,
+                MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.DURATION,
+                COLUMN_BUCKET_ID,
+                MediaStore.Audio.Media.DATA,
+              ),
+              null,
+              null,
+              sortOrder,
+            )
+            ?.use { cursor ->
+              val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+              val dateCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+              val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+              val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+              val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+              val bucketCol = cursor.getColumnIndex(COLUMN_BUCKET_ID)
+              val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+              while (cursor.moveToNext()) {
+                if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
+                  val bucketId = cursor.getString(bucketCol)
+                  if (bucketId != null && bucketId in excludedBucketIds) continue
+                }
+                val numericId = cursor.getLong(idCol)
+                val id = numericId.toString()
+                val asset =
+                  PhotoAsset(
+                    id = id,
+                    contentUri =
+                      ContentUris.withAppendedId(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        numericId,
+                      ),
+                    dateTaken =
+                      if (dateCol >= 0 && cursor.getLong(dateCol) > 0) cursor.getLong(dateCol) * 1000L
+                      else System.currentTimeMillis(),
+                    sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L,
+                    displayName =
+                      if (nameCol >= 0) cursor.getString(nameCol) ?: "Audio $id" else "Audio $id",
+                    isAudio = true,
+                    durationMs =
+                      if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else null,
+                    filePath =
+                      if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: ""
+                      else "",
+                  )
+                assetCache[id] = asset
+                fallbackAssets.add(asset)
+              }
+            }
+        } catch (e: Exception) {
+          Log.e(TAG, "MediaStore.Audio fetchAllAssets fallback failed: ${e.message}")
+        }
         fallbackAssets.sortByDescending { it.dateTaken }
         assets.addAll(fallbackAssets.filterNot { it.id in removedIds })
       }
@@ -909,7 +1074,7 @@ class DefaultPhotoLibraryService(
 
   /**
    * Returns how many keyframes to sample from a video of [durationMs]: a smooth saturating curve
-   * that yields [MIN_VIDEO_KEYFRAMES] for very short clips, about 3 for a 1–3 minute video, and
+   * that yields [MIN_VIDEO_KEYFRAMES] for very short clips, about 5 for a 2-minute video, and
    * approaches [MAX_VIDEO_KEYFRAMES] for very long ones.
    */
   private fun keyframeCountFor(durationMs: Long): Int {
@@ -927,7 +1092,10 @@ class DefaultPhotoLibraryService(
    * The first frame is pinned to the very start and the last to half a second before the end,
    * matching the original sampling. The frames in between are spread across evenly spaced
    * quantiles of the arcsine distribution, whose U-shaped density clusters them toward both ends
-   * of the video (title cards, outros) instead of bridging the middle uniformly.
+   * of the video (title cards, outros) instead of bridging the middle uniformly. The quantiles
+   * are additionally squeezed toward the ends by the square root of the distance from the middle,
+   * which compounds the edge bias so the second frame lands within the opening seconds and the
+   * frames keep crowding the head and tail.
    */
   private fun keyframeTimeUs(index: Int, count: Int, durationMs: Long): Long {
     val durationUs = durationMs * 1000L
@@ -936,7 +1104,9 @@ class DefaultPhotoLibraryService(
       count - 1 -> maxOf(0L, durationUs - 500_000L)
       else -> {
         val u = index.toDouble() / (count - 1)
-        val sine = sin(PI * u / 2.0)
+        val centered = 2.0 * u - 1.0
+        val squeezed = 0.5 + 0.5 * sign(centered) * sqrt(abs(centered))
+        val sine = sin(PI * squeezed / 2.0)
         (durationUs * sine * sine).toLong()
       }
     }
@@ -954,6 +1124,169 @@ class DefaultPhotoLibraryService(
     } else {
       getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
     }
+
+  override suspend fun loadAudioWindows(asset: PhotoAsset): List<AudioWindow> =
+    withContext(ioDispatcher) {
+      // An unreadable duration is treated as a full-coverage plan: reads that reach past the real
+      // end of the file simply come back empty.
+      val durationMs =
+        resolveAudioDurationMs(asset).takeIf { it > 0 } ?: AUDIO_FULL_COVERAGE_MAX_MS
+      val plannedWindows = planAudioWindows(durationMs)
+      if (plannedWindows.isEmpty()) return@withContext emptyList()
+      val extractor = AudioFileExtractor.createOrNull(context, asset)
+      if (extractor == null) {
+        Log.w(TAG, "Could not open the audio track of ${asset.id}; no windows extracted")
+        return@withContext emptyList()
+      }
+      try {
+        val windows = mutableListOf<AudioWindow>()
+        var silentCount = 0
+        for ((startMs, endMs) in plannedWindows) {
+          val samples = extractor.readWindow(startMs, endMs) ?: continue
+          if (isSilentAudio(samples)) {
+            silentCount++
+            continue
+          }
+          windows.add(AudioWindow(startMs, endMs, samples))
+        }
+        val silentSuffix = if (silentCount > 0) " ($silentCount silent)" else ""
+        Log.d(
+          TAG,
+          "Extracted ${windows.size}/${plannedWindows.size} audio windows for ${asset.id}$silentSuffix",
+        )
+        windows
+      } finally {
+        extractor.close()
+      }
+    }
+
+  /** Duration of [asset] in ms, preferring MediaStore metadata and reading the file otherwise. */
+  private fun resolveAudioDurationMs(asset: PhotoAsset): Long {
+    asset.durationMs?.takeIf { it > 0 }?.let {
+      return it
+    }
+    val retriever = MediaMetadataRetriever()
+    return try {
+      if (asset.contentUri.scheme == "file") {
+        retriever.setDataSource(asset.contentUri.path ?: asset.contentUri.schemeSpecificPart)
+      } else {
+        retriever.setDataSource(context, asset.contentUri)
+      }
+      retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+    } catch (e: Exception) {
+      0L
+    } finally {
+      try {
+        retriever.release()
+      } catch (e: Exception) {
+        // Ignored
+      }
+    }
+  }
+
+  /**
+   * Times of the windows to embed from an audio file of [durationMs]: short tracks are covered end
+   * to end, tracks up to [AUDIO_FULL_COVERAGE_MAX_MS] use at most [MAX_AUDIO_COVERAGE_WINDOWS]
+   * windows spread evenly, and longer ones use a duration-scaled handful from the same saturating
+   * count curve as video keyframes. Windows past the real end of a file that turns out shorter
+   * than planned decode to nothing and are skipped, and the spread makes the decoder seek past
+   * the stretches between windows instead of decoding them.
+   */
+  private fun planAudioWindows(durationMs: Long): List<Pair<Long, Long>> {
+    if (durationMs <= 0) return emptyList()
+    val windowCount =
+      if (durationMs <= AUDIO_FULL_COVERAGE_MAX_MS) {
+        // Integer ceiling division: the window count that would tile the track.
+        val coveringCount = ((durationMs + AUDIO_WINDOW_MS - 1) / AUDIO_WINDOW_MS).toInt()
+        minOf(coveringCount, MAX_AUDIO_COVERAGE_WINDOWS)
+      } else {
+        keyframeCountFor(durationMs)
+      }
+    return spreadAudioWindows(durationMs, windowCount)
+  }
+
+  /**
+   * [windowCount] windows of up to [AUDIO_WINDOW_MS] spread evenly from the start of the file to
+   * its end. Counts large enough to cover the whole track tile it; smaller counts sample it, and
+   * runs of adjacent windows may overlap slightly when the count nearly covers the track.
+   */
+  private fun spreadAudioWindows(durationMs: Long, windowCount: Int): List<Pair<Long, Long>> {
+    val count = maxOf(1, windowCount)
+    if (count == 1) {
+      return listOf(0L to minOf(durationMs, AUDIO_WINDOW_MS))
+    }
+    val spanMs = (durationMs - AUDIO_WINDOW_MS).coerceAtLeast(0L)
+    return (0 until count).map { index ->
+      val startMs = spanMs * index / (count - 1)
+      startMs to minOf(startMs + AUDIO_WINDOW_MS, durationMs)
+    }
+  }
+
+  /** Whether [samples] are effectively silent (below [AUDIO_SILENCE_RMS] on the 16-bit scale). */
+  private fun isSilentAudio(samples: ShortArray): Boolean {
+    if (samples.isEmpty()) return true
+    var sumOfSquares = 0.0
+    for (sample in samples) {
+      sumOfSquares += sample.toDouble() * sample
+    }
+    return sqrt(sumOfSquares / samples.size) < AUDIO_SILENCE_RMS
+  }
+
+  /** Best-effort album artwork for an audio asset: MediaStore's thumbnail, then embedded art. */
+  private fun loadAudioArtwork(asset: PhotoAsset, targetDimension: Int): Bitmap? {
+    if (asset.contentUri.scheme == "content") {
+      try {
+        return context.contentResolver.loadThumbnail(
+          asset.contentUri,
+          Size(maxOf(1, targetDimension), maxOf(1, targetDimension)),
+          null,
+        )
+      } catch (e: Exception) {
+        // Fall through to the embedded picture.
+      }
+    }
+    val retriever = MediaMetadataRetriever()
+    return try {
+      if (
+        asset.contentUri.scheme == "file" || asset.contentUri.toString().startsWith("file://")
+      ) {
+        retriever.setDataSource(asset.contentUri.path ?: asset.contentUri.schemeSpecificPart)
+      } else {
+        retriever.setDataSource(context, asset.contentUri)
+      }
+      val picture = retriever.embeddedPicture
+      val decoded =
+        if (picture == null || picture.isEmpty()) {
+          null
+        } else {
+          BitmapFactory.decodeByteArray(picture, 0, picture.size)
+        }
+      if (decoded == null || targetDimension <= 0) {
+        decoded
+      } else {
+        val maxDim = maxOf(decoded.width, decoded.height)
+        if (maxDim > targetDimension) {
+          val scale = targetDimension.toFloat() / maxDim
+          Bitmap.createScaledBitmap(
+            decoded,
+            maxOf(1, (decoded.width * scale).toInt()),
+            maxOf(1, (decoded.height * scale).toInt()),
+            true,
+          )
+        } else {
+          decoded
+        }
+      }
+    } catch (e: Exception) {
+      null
+    } finally {
+      try {
+        retriever.release()
+      } catch (e: Exception) {
+        // Ignored
+      }
+    }
+  }
 
   override suspend fun loadBitmap(asset: PhotoAsset, targetDimension: Int): Bitmap? {
     val cacheKey = "${asset.id}_$targetDimension"
@@ -973,6 +1306,10 @@ class DefaultPhotoLibraryService(
 
     val bitmap =
       withContext(ioDispatcher) {
+        if (asset.isAudio) {
+          return@withContext loadAudioArtwork(asset, targetDimension)
+        }
+
         if (asset.isVideo) {
           if (asset.contentUri.scheme == "content") {
             try {
@@ -1081,6 +1418,7 @@ class DefaultPhotoLibraryService(
         )
       }
       var isVideo = false
+      var isAudio = false
       var durationMs: Long? = null
       var displayName = uri.lastPathSegment ?: "Media"
 
@@ -1088,6 +1426,7 @@ class DefaultPhotoLibraryService(
         val mimeType = context.contentResolver.getType(uri)
         if (mimeType != null) {
           isVideo = mimeType.startsWith("video/")
+          isAudio = mimeType.startsWith("audio/")
         }
       } catch (e: Exception) {
         // Fallback to URI analysis
@@ -1097,6 +1436,14 @@ class DefaultPhotoLibraryService(
         isVideo =
           uriString.contains("/video/") ||
             listOf(".mp4", ".mov", ".mkv", ".webm", ".3gp").any {
+              uriString.endsWith(it, ignoreCase = true)
+            }
+      }
+
+      if (!isAudio) {
+        isAudio =
+          uriString.contains("/audio/") ||
+            listOf(".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac", ".amr").any {
               uriString.endsWith(it, ignoreCase = true)
             }
       }
@@ -1116,7 +1463,7 @@ class DefaultPhotoLibraryService(
         // Fallback
       }
 
-      if (isVideo) {
+      if (isVideo || isAudio) {
         try {
           val retriever = MediaMetadataRetriever()
           try {
@@ -1137,6 +1484,7 @@ class DefaultPhotoLibraryService(
         dateTaken = System.currentTimeMillis(),
         displayName = displayName,
         isVideo = isVideo,
+        isAudio = isAudio,
         durationMs = durationMs,
       )
     }

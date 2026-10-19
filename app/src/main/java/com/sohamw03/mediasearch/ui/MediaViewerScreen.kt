@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
@@ -24,6 +8,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +17,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -41,22 +27,32 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,16 +67,26 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
+import kotlinx.coroutines.delay
 
 private const val VIEWER_MAX_SCALE = 6f
 private const val VIEWER_ZOOMED_THRESHOLD = 1.01f
@@ -116,13 +122,46 @@ fun MediaViewerScreen(
   var infoRecordId by remember { mutableStateOf<String?>(null) }
   val currentAsset = assets.getOrNull(pagerState.currentPage)
 
-  // A single player is reused for every video in the carousel.
+  // The video player's stock controller and the audio page's transport controls both dock at the
+  // bottom of their page, which would otherwise draw them underneath this screen's own bottom
+  // chrome text. The media pages reserve the chrome's height (minus the navigation bar they
+  // already sit above) so the two can never overlap.
+  var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
+  val density = LocalDensity.current
+  val navBarInsetPx = WindowInsets.navigationBars.getBottom(density)
+  val pageBottomInsetPx =
+    if (chromeVisible) (bottomChromeHeightPx - navBarInsetPx).coerceAtLeast(0) else 0
+
+  // A single player is reused for every video and audio file in the carousel.
   val player = remember { ExoPlayer.Builder(context).build() }
-  DisposableEffect(Unit) { onDispose { player.release() } }
+  DisposableEffect(Unit) {
+    player.setAudioAttributes(
+      AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+        .build(),
+      /* handleAudioFocus = */ true,
+    )
+    player.setHandleAudioBecomingNoisy(true)
+    onDispose { player.release() }
+  }
+
+  // Pause when the app leaves the foreground so nothing keeps sounding in the background.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_STOP) {
+          player.pause()
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   LaunchedEffect(pagerState.currentPage) {
     val asset = assets.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
-    if (asset.isVideo) {
+    if (asset.isVideo || asset.isAudio) {
       player.setMediaItem(MediaItem.fromUri(asset.contentUri))
       player.prepare()
       player.playWhenReady = true
@@ -143,19 +182,29 @@ fun MediaViewerScreen(
           .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
     ) { page ->
       val asset = assets[page]
-      if (asset.isVideo) {
-        VideoPage(
-          asset = asset,
-          player = player,
-          isCurrentPage = page == pagerState.currentPage,
-          photoLibraryService = photoLibraryService,
-        )
-      } else {
-        ImagePage(
-          asset = asset,
-          photoLibraryService = photoLibraryService,
-          onTap = { chromeVisible = !chromeVisible },
-        )
+      when {
+        asset.isAudio ->
+          AudioPage(
+            asset = asset,
+            player = player,
+            isCurrentPage = page == pagerState.currentPage,
+            photoLibraryService = photoLibraryService,
+            bottomInsetPx = pageBottomInsetPx,
+          )
+        asset.isVideo ->
+          VideoPage(
+            asset = asset,
+            player = player,
+            isCurrentPage = page == pagerState.currentPage,
+            photoLibraryService = photoLibraryService,
+            bottomInsetPx = pageBottomInsetPx,
+          )
+        else ->
+          ImagePage(
+            asset = asset,
+            photoLibraryService = photoLibraryService,
+            onTap = { chromeVisible = !chromeVisible },
+          )
       }
     }
 
@@ -174,7 +223,8 @@ fun MediaViewerScreen(
         asset = currentAsset,
         position = pagerState.currentPage + 1,
         count = assets.size,
-        modifier = Modifier.align(Alignment.BottomCenter),
+        modifier =
+          Modifier.align(Alignment.BottomCenter).onSizeChanged { bottomChromeHeightPx = it.height },
       )
     }
   }
@@ -306,8 +356,13 @@ private fun VideoPage(
   player: ExoPlayer,
   isCurrentPage: Boolean,
   photoLibraryService: PhotoLibraryService,
+  bottomInsetPx: Int,
 ) {
-  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+  Box(
+    modifier =
+      Modifier.fillMaxSize().padding(bottom = with(LocalDensity.current) { bottomInsetPx.toDp() }),
+    contentAlignment = Alignment.Center,
+  ) {
     if (isCurrentPage) {
       AndroidView(
         factory = { ctx ->
@@ -348,6 +403,196 @@ private fun VideoPoster(asset: PhotoAsset, photoLibraryService: PhotoLibraryServ
       tint = Color.White.copy(alpha = 0.85f),
       modifier = Modifier.size(72.dp),
     )
+  }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Audio
+// -----------------------------------------------------------------------------------------------
+
+/**
+ * Page for an audio file: artwork plus transport controls, played by the carousel's shared player.
+ * Controls only show on the current page, since the player only ever plays that item.
+ */
+@Composable
+private fun AudioPage(
+  asset: PhotoAsset,
+  player: ExoPlayer,
+  isCurrentPage: Boolean,
+  photoLibraryService: PhotoLibraryService,
+  bottomInsetPx: Int,
+) {
+  Box(
+    modifier =
+      Modifier.fillMaxSize().padding(bottom = with(LocalDensity.current) { bottomInsetPx.toDp() }),
+  ) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+      AudioArtwork(asset = asset, photoLibraryService = photoLibraryService)
+    }
+    if (isCurrentPage) {
+      AudioTransportControls(
+        player = player,
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp, vertical = 12.dp),
+      )
+    }
+  }
+}
+
+/** Large artwork (or a music note stand-in) for the audio file being played. */
+@Composable
+private fun AudioArtwork(asset: PhotoAsset, photoLibraryService: PhotoLibraryService) {
+  var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(null) }
+  LaunchedEffect(asset.id) {
+    bitmap = photoLibraryService.loadBitmap(asset, targetDimension = 512)
+  }
+
+  Surface(
+    shape = RoundedCornerShape(20.dp),
+    color = MaterialTheme.colorScheme.surfaceVariant,
+    modifier = Modifier.size(240.dp),
+  ) {
+    val loaded = bitmap
+    if (loaded != null) {
+      Image(
+        bitmap = loaded.asImageBitmap(),
+        contentDescription = asset.displayName,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    } else {
+      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = Icons.Rounded.MusicNote,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+          modifier = Modifier.size(96.dp),
+        )
+      }
+    }
+  }
+}
+
+/** Play/pause, 10 second seek buttons, and a seek bar driven by the shared player. */
+@Composable
+private fun AudioTransportControls(player: ExoPlayer, modifier: Modifier = Modifier) {
+  var isPlaying by remember { mutableStateOf(false) }
+  var failed by remember { mutableStateOf(false) }
+  var positionMs by remember { mutableLongStateOf(0L) }
+  var durationMs by remember { mutableLongStateOf(0L) }
+  var dragging by remember { mutableStateOf(false) }
+  var dragPositionMs by remember { mutableFloatStateOf(0f) }
+
+  DisposableEffect(player) {
+    val listener =
+      object : Player.Listener {
+        override fun onIsPlayingChanged(playing: Boolean) {
+          isPlaying = playing
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+          if (playbackState == Player.STATE_READY) {
+            durationMs = player.duration.coerceAtLeast(0L)
+          }
+          if (playbackState == Player.STATE_ENDED) {
+            player.seekTo(0)
+            player.pause()
+          }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+          failed = true
+        }
+      }
+    player.addListener(listener)
+    isPlaying = player.isPlaying
+    onDispose { player.removeListener(listener) }
+  }
+
+  // Keep the seek bar and clock moving while playback runs.
+  LaunchedEffect(player) {
+    while (true) {
+      if (!dragging) {
+        positionMs = player.currentPosition.coerceAtLeast(0L)
+      }
+      if (player.duration > 0) {
+        durationMs = player.duration
+      }
+      delay(200)
+    }
+  }
+
+  Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+    val maxDuration = maxOf(durationMs, 1L).toFloat()
+    val shownPosition =
+      (if (dragging) dragPositionMs else positionMs.toFloat()).coerceIn(0f, maxDuration)
+    Slider(
+      value = shownPosition,
+      valueRange = 0f..maxDuration,
+      onValueChange = {
+        dragging = true
+        dragPositionMs = it
+      },
+      onValueChangeFinished = {
+        player.seekTo(dragPositionMs.toLong())
+        positionMs = dragPositionMs.toLong()
+        dragging = false
+      },
+    )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+      Text(
+        text = formatDuration(shownPosition.toLong()),
+        color = Color.White.copy(alpha = 0.7f),
+        style = MaterialTheme.typography.labelMedium,
+      )
+      Text(
+        text = if (durationMs > 0) formatDuration(durationMs) else "--:--",
+        color = Color.White.copy(alpha = 0.7f),
+        style = MaterialTheme.typography.labelMedium,
+      )
+    }
+    Spacer(modifier = Modifier.size(8.dp))
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+      IconButton(onClick = { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) }) {
+        Icon(
+          imageVector = Icons.Default.Replay10,
+          contentDescription = "Back 10 seconds",
+          tint = Color.White,
+          modifier = Modifier.size(36.dp),
+        )
+      }
+      FilledIconButton(
+        onClick = { if (player.isPlaying) player.pause() else player.play() },
+        modifier = Modifier.size(72.dp),
+      ) {
+        Icon(
+          imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+          contentDescription = if (isPlaying) "Pause" else "Play",
+          modifier = Modifier.size(36.dp),
+        )
+      }
+      IconButton(onClick = { player.seekTo(player.currentPosition + 10_000L) }) {
+        Icon(
+          imageVector = Icons.Default.Forward10,
+          contentDescription = "Forward 10 seconds",
+          tint = Color.White,
+          modifier = Modifier.size(36.dp),
+        )
+      }
+    }
+    if (failed) {
+      Spacer(modifier = Modifier.size(8.dp))
+      Text(
+        text = "This file can't be played.",
+        color = MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.bodySmall,
+      )
+    }
   }
 }
 

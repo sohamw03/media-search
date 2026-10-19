@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.ui
 
 import android.app.Application
@@ -27,6 +11,7 @@ import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexCatalog
 import com.sohamw03.mediasearch.data.IndexImporter
 import com.sohamw03.mediasearch.data.IndexVersion
+import com.sohamw03.mediasearch.data.AppPreferences
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
@@ -231,6 +216,56 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     startIndexing(trigger = MediaIndexingWorker.TRIGGER_RESUME)
   }
 
+  /**
+   * Whether indexing should keep running while the app is not in the foreground. On by default;
+   * when off, the main screen pauses the run on ON_PAUSE and resumes it on ON_RESUME.
+   */
+  private val _backgroundIndexingEnabled =
+    MutableStateFlow(AppPreferences.backgroundIndexingEnabled(getApplication()))
+
+  val backgroundIndexingEnabled: StateFlow<Boolean> = _backgroundIndexingEnabled.asStateFlow()
+
+  fun setBackgroundIndexingEnabled(enabled: Boolean) {
+    if (_backgroundIndexingEnabled.value == enabled) return
+    _backgroundIndexingEnabled.value = enabled
+    AppPreferences.setBackgroundIndexingEnabled(getApplication(), enabled)
+  }
+
+  /**
+   * File-type filter (All/Photos/Videos/Audio) for the grids, persisted so the library opens on
+   * the same view it was left on.
+   */
+  private val _mediaTypeFilter =
+    MutableStateFlow(
+      MediaTypeFilter.entries
+        .firstOrNull { it.name == AppPreferences.mediaTypeFilter(getApplication()) }
+        ?: MediaTypeFilter.All
+    )
+
+  val mediaTypeFilter: StateFlow<MediaTypeFilter> = _mediaTypeFilter.asStateFlow()
+
+  fun setMediaTypeFilter(filter: MediaTypeFilter) {
+    if (_mediaTypeFilter.value == filter) return
+    _mediaTypeFilter.value = filter
+    AppPreferences.setMediaTypeFilter(getApplication(), filter.name)
+  }
+
+  /**
+   * Starts indexing only when something is actually waiting to be indexed or retried. Used when
+   * the library changes, so maintenance actions like removals don't spin up a worker for a run
+   * that would find nothing to do (and flash the indexing card while doing it).
+   */
+  fun startIndexingIfNeeded() {
+    val assets = _allAssets.value
+    if (assets.isEmpty()) return
+    val indexed = _indexedIds.value
+    val unavailable = _unavailableIds.value
+    val pending = assets.count { it.id !in indexed && it.id !in unavailable }
+    val retryable = assets.count { it.id !in indexed && it.id in unavailable }
+    if (pending == 0 && retryable == 0) return
+    startIndexing()
+  }
+
   /** Deletes every vector record and restarts indexing from scratch. */
   fun clearAndRestartIndexing() {
     viewModelScope.launch {
@@ -242,8 +277,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** Brings back photos the user previously removed from the app, then re-indexes them. */
-  fun showAllPhotosAgain() {
+  /** Brings back the media the user previously removed from the app, then re-indexes it. */
+  fun indexRemovedMediaAgain() {
     viewModelScope.launch {
       photoLibraryService.clearRemovedAssets()
       refreshAssets()
@@ -500,6 +535,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Stages a folder exclusion toggle; call [applyFolderChanges] to persist it. */
   fun toggleBucketExcluded(bucketId: String) {
     _excludedBucketIds.update { if (bucketId in it) it - bucketId else it + bucketId }
+  }
+
+  /** Stages an "all folders at once" toggle; call [applyFolderChanges] to persist it. */
+  fun setAllBucketsExcluded(excluded: Boolean) {
+    _excludedBucketIds.value = if (excluded) _buckets.value.map { it.id }.toSet() else emptySet()
   }
 
   /**
@@ -811,21 +851,28 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /**
    * Hides [ids] from this app (like Edge Gallery's "remove from album") and deletes their vector
    * records so they no longer appear in search. The device files are untouched.
+   *
+   * The grid is updated in one step before anything else runs, so removing a multi-selection reads
+   * as a single action; the bookkeeping - the removed-ids preference and the bulk index deletion -
+   * happens behind it without re-reading the library or flashing the indexing card.
    */
   fun removeSelectedPhotos() {
     val ids = _selectedIds.value
     if (ids.isEmpty()) return
+    _allAssets.update { assets -> assets.filterNot { it.id in ids } }
+    exitSelectionMode()
+    clearSearch()
     viewModelScope.launch {
       try {
         photoLibraryService.removeAssets(ids)
+        // A library refresh that raced this removal could have put the items back in the grid;
+        // drop them again, now that the removed-ids preference is on disk.
+        _allAssets.update { assets -> assets.filterNot { it.id in ids } }
         retrievalService?.let { service ->
           // Re-read the store first so rows added since the last sync are removed too.
           service.loadFromDatabase()
           service.deleteRecordsForAssets(ids)
         }
-        exitSelectionMode()
-        clearSearch()
-        refreshAssets()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {

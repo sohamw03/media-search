@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.ui
 
 import android.content.ClipData
@@ -22,21 +6,26 @@ import android.content.Intent
 import android.net.Uri
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 
-/** Sends photos/videos to other apps through the Android sharesheet. */
+/** Sends photos, videos, and audio to other apps through the Android sharesheet. */
 object ShareUtils {
 
-  /** Shares a single photo or video. */
+  /** Shares a single photo, video, or audio file. */
   fun shareAsset(context: Context, asset: PhotoAsset) {
     val intent =
       Intent(Intent.ACTION_SEND).apply {
-        type = if (asset.isVideo) "video/*" else "image/*"
+        type =
+          when {
+            asset.isVideo -> "video/*"
+            asset.isAudio -> "audio/*"
+            else -> "image/*"
+          }
         putExtra(Intent.EXTRA_STREAM, asset.contentUri)
         attachReadGrant(context, listOf(asset.contentUri))
       }
     context.startActivity(Intent.createChooser(intent, "Share media"))
   }
 
-  /** Shares a multi-selection of photos and videos. */
+  /** Shares a multi-selection of photos, videos, and audio files. */
   fun shareAssets(context: Context, assets: List<PhotoAsset>) {
     if (assets.isEmpty()) return
     if (assets.size == 1) {
@@ -44,11 +33,25 @@ object ShareUtils {
       return
     }
     val uris = assets.mapNotNull { it.contentUri }
-    val hasVideo = assets.any { it.isVideo }
-    val hasImage = assets.any { !it.isVideo }
+    val kinds =
+      assets
+        .map {
+          when {
+            it.isVideo -> "video"
+            it.isAudio -> "audio"
+            else -> "image"
+          }
+        }
+        .toSet()
     val intent =
       Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-        type = if (hasVideo && hasImage) "*/*" else if (hasVideo) "video/*" else "image/*"
+        type =
+          when {
+            kinds.size != 1 -> "*/*"
+            kinds.first() == "video" -> "video/*"
+            kinds.first() == "audio" -> "audio/*"
+            else -> "image/*"
+          }
         putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
         attachReadGrant(context, uris)
       }

@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.retrieval
 
 import android.content.Context
@@ -562,20 +546,12 @@ open class SemanticRetrievalService(
   }
 
   /**
-   * Removes [ids] from the retriever and the store, batching the deletes to stay within SQLite's
-   * bound-parameter limits on huge removals. The store delete is authoritative; a retriever-side
-   * failure only means its own bookkeeping may be stale.
+   * Removes [ids] from the vector store in batches, staying within SQLite's bound-parameter limits
+   * on huge removals. The retriever's own delete is a straight delegation to the store, so the
+   * store is called directly instead of performing every deletion twice.
    */
   private fun deleteIdsBlocking(ids: List<String>) {
-    val retriever = semanticRetriever
     for (batch in ids.chunked(STORE_DELETE_BATCH_SIZE)) {
-      try {
-        retriever?.delete(batch)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.w(TAG, "SemanticRetriever delete failed; relying on VectorStore delete", e)
-      }
       vectorStore.delete(batch)
     }
   }

@@ -1,8 +1,8 @@
 # Media Search
 
-A standalone Android app that turns your photo library into a semantic search index — entirely
+A standalone Android app that turns your library into a semantic search index — entirely
 on-device. Type words, pick a similar photo, or point your camera at something, and Media Search
-finds matching photos and videos.
+finds matching photos, videos, and audio.
 
 This app is extracted and adapted from the **Smart Album** feature of
 [Google AI Edge Gallery](https://github.com/google-ai-edge/gallery) (Apache License 2.0). The
@@ -16,6 +16,9 @@ repository; reused files in this project keep their original license headers.
 - **Search by photo** — pick any image and find visually similar items in your library.
 - **Live camera search** — point the camera around and watch matches appear in real time.
 - **Photos and videos** — videos are indexed from their first and last keyframes.
+- **Audio files** — embedded from decoded audio (16 kHz PCM windows sampled across the track), so
+  they show up in text search and find-similar alongside photos and videos, and play in the
+  built-in viewer. Soundtracks inside videos are never indexed.
 - **Importable index** — the app doesn't ship an index. If you already have a vector database
   generated with this exact model (e.g. moved over from another install), import it from the
   overflow menu or the Index history screen and those items are searchable immediately with no
@@ -24,7 +27,11 @@ repository; reused files in this project keep their original license headers.
   EmbeddingGemma 2 (740M) via LiteRT-LM + MediaPipe `tasks-retrieval`, and stores vectors in a
   local SQLite vector store.
 - **Works while indexing** — search results stream in as more of the library gets embedded;
-  indexing politely pauses while you scroll and resumes automatically.
+  indexing politely pauses while you scroll and resumes automatically. An "Index in background"
+  toggle decides whether it keeps running when you leave the app.
+- **Expressive interface** — Material 3 Expressive throughout: a navigation drawer with a Home
+  action, file-type filters (All / Photos / Videos / Audio) that stick across launches,
+  folder-level include/exclude with Select all, and slide-to-select in the grids.
 - **One-time model download** — the model (~462 MB) is fetched from HuggingFace on first launch
   with a resumable download and stored in the app's storage. No runtime network use after that.
 
@@ -40,10 +47,11 @@ repository; reused files in this project keep their original license headers.
 | Piece | Location |
 | --- | --- |
 | Model file management + resumable HF download | `app/src/main/java/com/sohamw03/mediasearch/data/ModelStore.kt` |
-| Embedder (MediaPipe UniversalEmbedder, L2-normalized, 70 vision tokens, 256 ctx) | `.../embedding/OnDeviceEmbedder.kt` |
+| Embedder (MediaPipe UniversalEmbedder, L2-normalized, 70 vision tokens, 256 ctx, audio via the model's audio encoder) | `.../embedding/OnDeviceEmbedder.kt` |
 | Embedder + vector service registry | `.../retrieval/ModelProvider.kt` |
 | Vector store + retrieval (SQLite via MediaPipe, cosine similarity) | `.../retrieval/SemanticRetrievalService.kt` |
 | Device photo library access (MediaStore, thumbnails, video keyframes) | `.../photolibrary/PhotoLibraryService.kt` |
+| Audio decoding (16 kHz mono PCM windows for embedding) | `.../photolibrary/AudioFileExtractor.kt` |
 | Background indexing (WorkManager foreground worker) | `.../indexing/MediaIndexingWorker.kt` |
 | Compose UI (library grid, search results, camera search, media viewer, index history, folder manager) | `.../ui/` |
 

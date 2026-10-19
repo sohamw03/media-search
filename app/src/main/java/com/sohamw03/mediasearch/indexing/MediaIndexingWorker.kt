@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.indexing
 
 import android.app.NotificationChannel
@@ -33,6 +17,7 @@ import androidx.work.workDataOf
 import com.sohamw03.mediasearch.R
 import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
@@ -261,32 +246,73 @@ constructor(
           )
           continue
         }
-        val keyframes = photoLibraryService.loadKeyframes(asset, targetDimension = 1024)
-        if (keyframes.isEmpty()) {
-          recordFailure(id, "No readable frames could be extracted")
-          processedCount++
-          setProgress(
-            workDataOf(
-              PROGRESS_KEY_PROCESSED to processedCount,
-              PROGRESS_KEY_TOTAL to totalCount,
-              PROGRESS_KEY_IS_INITIALIZING to false,
-              PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+        if (asset.isAudio) {
+          if (!embedder.supportsAudio()) {
+            recordFailure(id, "The embedding model build on this device cannot embed audio")
+            processedCount++
+            setProgress(
+              workDataOf(
+                PROGRESS_KEY_PROCESSED to processedCount,
+                PROGRESS_KEY_TOTAL to totalCount,
+                PROGRESS_KEY_IS_INITIALIZING to false,
+                PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+              )
             )
+            continue
+          }
+          val windows = photoLibraryService.loadAudioWindows(asset)
+          if (windows.isEmpty()) {
+            recordFailure(id, "No audible audio could be decoded")
+            processedCount++
+            setProgress(
+              workDataOf(
+                PROGRESS_KEY_PROCESSED to processedCount,
+                PROGRESS_KEY_TOTAL to totalCount,
+                PROGRESS_KEY_IS_INITIALIZING to false,
+                PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+              )
+            )
+            continue
+          }
+          semanticRetrievalService.addMultimodalRecord(
+            id = id,
+            parts = windows.map { EmbedPart.Audio(it.samples) },
+            metadata =
+              mapOf(
+                "displayName" to asset.displayName,
+                "locationName" to "",
+                "isVideo" to "false",
+                "isAudio" to "true",
+              ),
           )
-          continue
-        }
-        val imageDataList = keyframes.map { ImageUtils.encodeTga(it) }
+        } else {
+          val keyframes = photoLibraryService.loadKeyframes(asset, targetDimension = 1024)
+          if (keyframes.isEmpty()) {
+            recordFailure(id, "No readable frames could be extracted")
+            processedCount++
+            setProgress(
+              workDataOf(
+                PROGRESS_KEY_PROCESSED to processedCount,
+                PROGRESS_KEY_TOTAL to totalCount,
+                PROGRESS_KEY_IS_INITIALIZING to false,
+                PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+              )
+            )
+            continue
+          }
+          val imageDataList = keyframes.map { ImageUtils.encodeTga(it) }
 
-        semanticRetrievalService.addRecord(
-          id = id,
-          imageDataList = imageDataList,
-          metadata =
-            mapOf(
-              "displayName" to asset.displayName,
-              "locationName" to "",
-              "isVideo" to asset.isVideo.toString(),
-            ),
-        )
+          semanticRetrievalService.addRecord(
+            id = id,
+            imageDataList = imageDataList,
+            metadata =
+              mapOf(
+                "displayName" to asset.displayName,
+                "locationName" to "",
+                "isVideo" to asset.isVideo.toString(),
+              ),
+          )
+        }
 
         processedCount++
         addedCount++

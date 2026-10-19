@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
@@ -47,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -92,11 +77,16 @@ import kotlin.math.sqrt
 private val DESATURATED_COLOR_FILTER =
   ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
 
+private val TILE_CORNER = RoundedCornerShape(8.dp)
+
+private val TILE_SCRIM =
+  Brush.verticalGradient(0.55f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.65f))
+
 internal fun formatDuration(durationMs: Long): String {
   val totalSeconds = durationMs / 1000
   val minutes = totalSeconds / 60
   val seconds = totalSeconds % 60
-  return String.format(Locale.getDefault(), "%d:%02d", minutes, seconds)
+  return "$minutes:" + seconds.toString().padStart(2, '0')
 }
 
 internal fun formatDate(dateTakenMs: Long): String =
@@ -129,13 +119,13 @@ fun MediaGridTile(
     modifier =
       modifier
         .aspectRatio(1f)
-        .clip(RoundedCornerShape(8.dp))
+        .clip(TILE_CORNER)
         .then(
           if (isSelected) {
             Modifier.border(
               width = 2.5.dp,
               color = MaterialTheme.colorScheme.primary,
-              shape = RoundedCornerShape(8.dp),
+              shape = TILE_CORNER,
             )
           } else {
             Modifier
@@ -144,9 +134,10 @@ fun MediaGridTile(
         .background(MaterialTheme.colorScheme.surfaceVariant)
         .combinedClickable(onClick = onClick, onLongClick = onLongClick)
   ) {
-    bitmap?.let {
+    bitmap?.let { loaded ->
+      val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
       Image(
-        bitmap = it.asImageBitmap(),
+        bitmap = imageBitmap,
         contentDescription = asset.displayName,
         contentScale = ContentScale.Crop,
         colorFilter = if (isDimmed) DESATURATED_COLOR_FILTER else null,
@@ -162,17 +153,19 @@ fun MediaGridTile(
       )
     }
 
+    if (bitmap == null && asset.isAudio) {
+      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = Icons.Rounded.MusicNote,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+          modifier = Modifier.size(32.dp),
+        )
+      }
+    }
+
     // Fade out to black at the bottom of the photo.
-    Box(
-      modifier =
-        Modifier.fillMaxSize()
-          .background(
-            Brush.verticalGradient(
-              0.55f to Color.Transparent,
-              1.0f to Color.Black.copy(alpha = 0.65f),
-            )
-          )
-    )
+    Box(modifier = Modifier.fillMaxSize().background(TILE_SCRIM))
 
     if (isSelected) {
       Box(
@@ -192,7 +185,7 @@ fun MediaGridTile(
       }
     }
 
-    if (asset.isVideo) {
+    if (asset.isVideo || asset.isAudio) {
       Surface(
         shape = RoundedCornerShape(4.dp),
         color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
@@ -203,8 +196,9 @@ fun MediaGridTile(
           modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
           Icon(
-            imageVector = Icons.Default.PlayArrow,
-            contentDescription = "Video",
+            imageVector =
+              if (asset.isVideo) Icons.Default.PlayArrow else Icons.Rounded.MusicNote,
+            contentDescription = if (asset.isVideo) "Video" else "Audio",
             tint = Color.White,
             modifier = Modifier.size(12.dp),
           )
@@ -401,12 +395,24 @@ fun PhotoDetailDialog(
 
         Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
           Text(
-            text = asset.displayName.ifBlank { if (asset.isVideo) "Video" else "Photo" },
+            text =
+              asset.displayName.ifBlank {
+                if (asset.isVideo) "Video" else if (asset.isAudio) "Audio" else "Photo"
+              },
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
           )
           Spacer(modifier = Modifier.height(8.dp))
-          InfoRow("Type", if (asset.isVideo) "Video" + (asset.durationMs?.let { " · ${formatDuration(it)}" } ?: "") else "Photo")
+          InfoRow(
+            "Type",
+            when {
+              asset.isVideo ->
+                "Video" + (asset.durationMs?.let { " · ${formatDuration(it)}" } ?: "")
+              asset.isAudio ->
+                "Audio" + (asset.durationMs?.let { " · ${formatDuration(it)}" } ?: "")
+              else -> "Photo"
+            },
+          )
           InfoRow("Captured", formatDate(asset.dateTaken))
           if (match.similarity != null) {
             InfoRow("Similarity", String.format(Locale.US, "%.3f", match.similarity))
@@ -612,7 +618,7 @@ fun CameraSearchResultTile(
               )
             )
       )
-      if (match.asset.isVideo) {
+      if (match.asset.isVideo || match.asset.isAudio) {
         Surface(
           shape = CircleShape,
           color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
@@ -620,8 +626,9 @@ fun CameraSearchResultTile(
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
-              imageVector = Icons.Default.PlayArrow,
-              contentDescription = "Video",
+              imageVector =
+                if (match.asset.isVideo) Icons.Default.PlayArrow else Icons.Rounded.MusicNote,
+              contentDescription = if (match.asset.isVideo) "Video" else "Audio",
               tint = Color.White,
               modifier = Modifier.size(12.dp),
             )

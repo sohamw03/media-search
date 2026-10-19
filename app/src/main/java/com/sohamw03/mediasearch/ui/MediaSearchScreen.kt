@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.ui
 
 import android.Manifest
@@ -33,6 +17,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,6 +44,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
@@ -66,34 +53,44 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -101,11 +98,15 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -123,6 +124,71 @@ import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
+import kotlinx.coroutines.launch
+
+/** File-type filter shown as chips above the grids; the selection is persisted across launches. */
+enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
+  All("All", Icons.Default.Apps),
+  Photos("Photos", Icons.Default.Photo),
+  Videos("Videos", Icons.Default.PlayCircle),
+  Audio("Audio", Icons.Rounded.MusicNote);
+
+  val emptyMessage: String
+    get() =
+      when (this) {
+        All -> "Nothing here yet."
+        Photos -> "No photos found."
+        Videos -> "No videos found."
+        Audio -> "No audio files found."
+      }
+
+  fun matches(asset: PhotoAsset): Boolean =
+    when (this) {
+      All -> true
+      Photos -> !asset.isVideo && !asset.isAudio
+      Videos -> asset.isVideo
+      Audio -> asset.isAudio
+    }
+}
+
+/** Single-choice row of file-type chips; scrolls when it outgrows the screen. */
+@Composable
+private fun MediaTypeFilterRow(
+  selected: MediaTypeFilter,
+  onSelect: (MediaTypeFilter) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Row(
+    modifier = modifier.horizontalScroll(rememberScrollState()),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    MediaTypeFilter.entries.forEach { option ->
+      FilterChip(
+        selected = option == selected,
+        onClick = { onSelect(option) },
+        label = { Text(option.label) },
+        leadingIcon = {
+          Icon(
+            imageVector = option.icon,
+            contentDescription = null,
+            modifier = Modifier.size(FilterChipDefaults.IconSize),
+          )
+        },
+        trailingIcon =
+          if (option == selected) {
+            {
+              Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = null,
+                modifier = Modifier.size(FilterChipDefaults.IconSize),
+              )
+            }
+          } else null,
+      )
+    }
+  }
+}
 
 private fun hasFullMediaAccess(context: Context): Boolean =
   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -140,12 +206,22 @@ private fun hasPartialMediaAccess(context: Context): Boolean =
       Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
     ) == PackageManager.PERMISSION_GRANTED
 
+private fun hasAudioMediaAccess(context: Context): Boolean =
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) ==
+      PackageManager.PERMISSION_GRANTED
+  } else {
+    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+      PackageManager.PERMISSION_GRANTED
+  }
+
 private fun mediaPermissionRequest(): Array<String> =
   when {
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
       arrayOf(
         Manifest.permission.READ_MEDIA_IMAGES,
         Manifest.permission.READ_MEDIA_VIDEO,
+        Manifest.permission.READ_MEDIA_AUDIO,
         Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
         Manifest.permission.POST_NOTIFICATIONS,
       )
@@ -153,6 +229,7 @@ private fun mediaPermissionRequest(): Array<String> =
       arrayOf(
         Manifest.permission.READ_MEDIA_IMAGES,
         Manifest.permission.READ_MEDIA_VIDEO,
+        Manifest.permission.READ_MEDIA_AUDIO,
         Manifest.permission.POST_NOTIFICATIONS,
       )
     else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -208,6 +285,14 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val requestAccess: () -> Unit = { permissionLauncher.launch(mediaPermissionRequest()) }
   val canReadMedia = hasFullAccess || hasPartialAccess
 
+  // Installs that granted photos and videos before audio indexing existed never get the audio
+  // permission prompt, so ask for it once per launch while it is still missing.
+  LaunchedEffect(Unit) {
+    if (canReadMedia && !hasAudioMediaAccess(context)) {
+      permissionLauncher.launch(arrayOf(Manifest.permission.READ_MEDIA_AUDIO))
+    }
+  }
+
   val pickImageLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
       if (uri != null) {
@@ -242,13 +327,32 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   // Latched separately from viewerAssetId so the viewer keeps rendering its photo while it
   // animates out, and predictive-back peeks stay stable.
   var viewerContentId by remember { mutableStateOf<String?>(null) }
+
   var showReindexConfirm by remember { mutableStateOf(false) }
   var showIndexes by remember { mutableStateOf(false) }
   var showFolderManager by remember { mutableStateOf(false) }
   var showDeleteModelConfirm by remember { mutableStateOf(false) }
   var showModelInfo by remember { mutableStateOf(false) }
   var showUnavailableDetails by remember { mutableStateOf(false) }
-  var menuExpanded by remember { mutableStateOf(false) }
+
+  // The navigation drawer hosts the maintenance actions and the indexing toggle.
+  val drawerState = rememberDrawerState(DrawerValue.Closed)
+  val drawerScope = rememberCoroutineScope()
+
+  // Only one page overlay is ever open, so the drawer can switch between pages freely.
+  fun closeAllPages() {
+    showIndexes = false
+    showFolderManager = false
+  }
+
+  // "Media Search" in the drawer header: back to the plain home grid.
+  fun goHome() {
+    closeAllPages()
+    viewerAssetId = null
+    if (isCameraActive) viewModel.closeLiveCameraSearch()
+    if (isSelectionMode) viewModel.exitSelectionMode()
+    viewModel.clearSearch()
+  }
 
   val importStatus by viewModel.indexImportStatus.collectAsState()
   val importIndexLauncher =
@@ -278,10 +382,11 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  // Kick off (or resume) background indexing once assets are known.
+  // Kick off (or resume) background indexing once assets are known. Stays quiet when everything
+  // readable is already indexed, so list changes like removals don't flash the indexing card.
   LaunchedEffect(canReadMedia, allAssets.size) {
-    if (canReadMedia && allAssets.isNotEmpty()) {
-      viewModel.startIndexing()
+    if (canReadMedia) {
+      viewModel.startIndexingIfNeeded()
     }
   }
 
@@ -291,14 +396,32 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     viewModel.refreshUnavailableIds()
   }
 
-  // Let the worker know when the screen is visible so it can throttle politely.
+  // Let the worker know when the screen is visible so it can throttle politely, and honor the
+  // "index in background" toggle: when it's off, leaving the app pauses the run and coming back
+  // resumes it.
   val lifecycleOwner = LocalLifecycleOwner.current
+  val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
+  val latestBackgroundIndexingEnabled by rememberUpdatedState(backgroundIndexingEnabled)
+  val latestIsIndexingRunning by rememberUpdatedState(isIndexingRunning)
+  var backgroundPausedIndexing by remember { mutableStateOf(false) }
   DisposableEffect(lifecycleOwner) {
     val observer =
       LifecycleEventObserver { _, event ->
         when (event) {
-          Lifecycle.Event.ON_RESUME -> MediaIndexingCoordinator.isScreenVisible = true
-          Lifecycle.Event.ON_PAUSE -> MediaIndexingCoordinator.isScreenVisible = false
+          Lifecycle.Event.ON_RESUME -> {
+            MediaIndexingCoordinator.isScreenVisible = true
+            if (backgroundPausedIndexing) {
+              backgroundPausedIndexing = false
+              viewModel.resumeIndexing()
+            }
+          }
+          Lifecycle.Event.ON_PAUSE -> {
+            MediaIndexingCoordinator.isScreenVisible = false
+            if (!latestBackgroundIndexingEnabled && latestIsIndexingRunning) {
+              backgroundPausedIndexing = true
+              viewModel.pauseIndexing()
+            }
+          }
           else -> {}
         }
       }
@@ -337,13 +460,123 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
   val currentResults = (searchState as? SearchUiState.Results)?.matches
 
-  Box(modifier = Modifier.fillMaxSize()) {
-    Scaffold(
+  // File-type filter (persisted) shared by the grids below and the viewer carousel they open
+  // into.
+  val typeFilter by viewModel.mediaTypeFilter.collectAsState()
+  val visibleResults =
+    remember(currentResults, typeFilter) { currentResults?.filter { typeFilter.matches(it.asset) } }
+  val visibleAssets = remember(allAssets, typeFilter) {
+    allAssets.filter { typeFilter.matches(it) }
+  }
+
+  ModalNavigationDrawer(
+    drawerState = drawerState,
+    // Never steal the edge swipe while the viewer is open or tiles are being slide-selected.
+    gesturesEnabled = viewerAssetId == null && !isSelectionMode,
+    drawerContent = {
+      ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+          Spacer(modifier = Modifier.height(8.dp))
+          Column(
+            modifier =
+              Modifier.fillMaxWidth()
+                .padding(NavigationDrawerItemDefaults.ItemPadding)
+                .clip(MaterialTheme.shapes.extraLarge)
+                .clickable {
+                  drawerScope.launch { drawerState.close() }
+                  goHome()
+                }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+          ) {
+            Text(
+              text = "Media Search",
+              style = MaterialTheme.typography.titleLarge,
+              fontWeight = FontWeight.Bold,
+            )
+            Text(
+              text =
+                if (canReadMedia) "$indexedCount of $totalCount indexed"
+                else "On-device photo search",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Spacer(modifier = Modifier.height(16.dp))
+          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+          Spacer(modifier = Modifier.height(8.dp))
+
+          DrawerItem(Icons.Default.History, "Indexes") {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            showIndexes = true
+          }
+          DrawerItem(Icons.Default.FileOpen, "Import index file") {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            importIndexLauncher.launch(arrayOf("*/*"))
+          }
+          DrawerItem(Icons.Default.Folder, "Manage folders") {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            showFolderManager = true
+          }
+
+          Spacer(modifier = Modifier.height(4.dp))
+          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+          Spacer(modifier = Modifier.height(8.dp))
+
+          DrawerSwitchItem(
+            icon = Icons.Default.Sync,
+            label = "Index in background",
+            supporting =
+              if (backgroundIndexingEnabled) "Keeps indexing while you're away"
+              else "Pauses when you leave the app",
+            checked = backgroundIndexingEnabled,
+            onCheckedChange = viewModel::setBackgroundIndexingEnabled,
+          )
+
+          Spacer(modifier = Modifier.height(4.dp))
+          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+          Spacer(modifier = Modifier.height(8.dp))
+
+          DrawerItem(Icons.Default.Refresh, "Rebuild search index", isDestructive = true) {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            showReindexConfirm = true
+          }
+          DrawerItem(Icons.Default.Restore, "Index removed media again") {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            viewModel.indexRemovedMediaAgain()
+          }
+          DrawerItem(Icons.Default.Info, "Model info") {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            showModelInfo = true
+          }
+          DrawerItem(Icons.Default.Delete, "Delete model", isDestructive = true) {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            showDeleteModelConfirm = true
+          }
+
+          Spacer(modifier = Modifier.height(16.dp))
+        }
+      }
+    },
+  ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+      Scaffold(
       // Keep the floating search bar above the keyboard: the bottom content inset is whichever
       // is taller, the navigation bar or the IME.
       contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.ime),
       topBar = {
         TopAppBar(
+          navigationIcon = {
+            IconButton(onClick = { drawerScope.launch { drawerState.open() } }) {
+              Icon(Icons.Default.Menu, contentDescription = "Open navigation menu")
+            }
+          },
           title = {
             Column {
               Text("Media Search", fontWeight = FontWeight.Bold)
@@ -356,89 +589,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               )
             }
           },
-          actions = {
-            Box {
-              IconButton(onClick = { menuExpanded = true }) {
-                Icon(Icons.Default.MoreVert, contentDescription = "More options")
-              }
-              DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                // The index and the folders that feed it.
-                DropdownMenuItem(
-                  text = { Text("Indexes") },
-                  leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
-                  onClick = {
-                    menuExpanded = false
-                    showIndexes = true
-                  },
-                )
-                DropdownMenuItem(
-                  text = { Text("Import index file") },
-                  leadingIcon = { Icon(Icons.Default.FileOpen, contentDescription = null) },
-                  onClick = {
-                    menuExpanded = false
-                    importIndexLauncher.launch(arrayOf("*/*"))
-                  },
-                )
-                DropdownMenuItem(
-                  text = { Text("Manage folders") },
-                  leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null) },
-                  onClick = {
-                    menuExpanded = false
-                    showFolderManager = true
-                  },
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                // Costly maintenance actions; both ask for confirmation before they run.
-                DropdownMenuItem(
-                  text = { Text("Rebuild search index") },
-                  leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null) },
-                  colors =
-                    MenuDefaults.itemColors(
-                      textColor = MaterialTheme.colorScheme.error,
-                      leadingIconColor = MaterialTheme.colorScheme.error,
-                    ),
-                  onClick = {
-                    menuExpanded = false
-                    showReindexConfirm = true
-                  },
-                )
-                DropdownMenuItem(
-                  text = { Text("Show removed photos again") },
-                  leadingIcon = { Icon(Icons.Default.Restore, contentDescription = null) },
-                  onClick = {
-                    menuExpanded = false
-                    viewModel.showAllPhotosAgain()
-                  },
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                DropdownMenuItem(
-                  text = { Text("Model info") },
-                  leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
-                  onClick = {
-                    menuExpanded = false
-                    showModelInfo = true
-                  },
-                )
-                DropdownMenuItem(
-                  text = { Text("Delete model") },
-                  leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
-                  colors =
-                    MenuDefaults.itemColors(
-                      textColor = MaterialTheme.colorScheme.error,
-                      leadingIconColor = MaterialTheme.colorScheme.error,
-                    ),
-                  onClick = {
-                    menuExpanded = false
-                    showDeleteModelConfirm = true
-                  },
-                )
-              }
-            }
-          },
         )
       },
     ) { padding ->
@@ -446,6 +596,14 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         Column(modifier = Modifier.fillMaxSize()) {
           if (hasPartialAccess && !hasFullAccess) {
             LimitedAccessBanner(onManage = requestAccess)
+          }
+
+          if (canReadMedia) {
+            MediaTypeFilterRow(
+              selected = typeFilter,
+              onSelect = { viewModel.setMediaTypeFilter(it) },
+              modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 2.dp),
+            )
           }
 
         when {
@@ -458,6 +616,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           }
 
           currentResults != null -> {
+            val shownResults = visibleResults.orEmpty()
             Row(
               modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
               verticalAlignment = Alignment.CenterVertically,
@@ -467,7 +626,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                   if (searchedAsset != null) {
                     "Similar to \"${searchedAsset?.displayName}\""
                   } else {
-                    "${currentResults.size} results for \"$searchText\""
+                    "${shownResults.size} results for \"$searchText\""
                   },
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.weight(1f),
@@ -483,6 +642,14 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                   text = "No matches. Try different words.",
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = TextAlign.Center,
+                )
+              }
+            } else if (shownResults.isEmpty() && !isSearching) {
+              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                  text = typeFilter.emptyMessage,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,
                 )
@@ -503,7 +670,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       onSetSelected = viewModel::setPhotosSelected,
                     ),
               ) {
-                items(currentResults, key = { it.asset.id }) { match ->
+                items(shownResults, key = { it.asset.id }) { match ->
                   MediaGridTile(
                     asset = match.asset,
                     photoLibraryService = viewModel.photoLibraryService,
@@ -538,10 +705,20 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           allAssets.isEmpty() -> {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
               Text(
-                text = "No photos or videos found on this device.",
+                text = "No photos, videos, or audio found on this device.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 32.dp),
+              )
+            }
+          }
+
+          visibleAssets.isEmpty() -> {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+              Text(
+                text = typeFilter.emptyMessage,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
               )
             }
           }
@@ -562,7 +739,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     onSetSelected = viewModel::setPhotosSelected,
                   ),
             ) {
-              items(allAssets, key = { it.id }) { asset ->
+              items(visibleAssets, key = { it.id }) { asset ->
                 MediaGridTile(
                   asset = asset,
                   photoLibraryService = viewModel.photoLibraryService,
@@ -654,12 +831,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           onCancel = viewModel::exitSelectionMode,
           onFindSimilar =
             if (selectedIds.size == 1) {
-              {
-                val asset = allAssets.find { it.id == selectedIds.first() }
-                if (asset != null) {
-                  viewModel.searchSimilarImages(asset)
-                }
-              }
+              val selectedAsset = allAssets.find { it.id == selectedIds.first() }
+              if (selectedAsset != null) {
+                { viewModel.searchSimilarImages(selectedAsset) }
+              } else null
             } else null,
           onShare = {
             ShareUtils.shareAssets(context, allAssets.filter { it.id in selectedIds })
@@ -674,7 +849,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   // Overlays
   // -----------------------------------------------------------------------------------------
 
-  val viewerAssets = currentResults?.map { it.asset } ?: allAssets
+  val viewerAssets = visibleResults?.map { it.asset } ?: visibleAssets
   val openViewerId = viewerAssetId
   PredictiveBackOverlay(
     visible = openViewerId != null && viewerAssets.any { it.id == openViewerId },
@@ -712,18 +887,26 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
   PredictiveBackOverlay(
     visible = showIndexes,
-    motion = OverlayMotion.FromEnd,
+    motion = OverlayMotion.FadeThrough,
     onDismiss = { showIndexes = false },
   ) {
-    IndexesScreen(viewModel = viewModel, onDismiss = { showIndexes = false })
+    IndexesScreen(
+      viewModel = viewModel,
+      onDismiss = { showIndexes = false },
+      onOpenDrawer = { drawerScope.launch { drawerState.open() } },
+    )
   }
 
   PredictiveBackOverlay(
     visible = showFolderManager,
-    motion = OverlayMotion.FromEnd,
+    motion = OverlayMotion.FadeThrough,
     onDismiss = { showFolderManager = false },
   ) {
-    FolderManagerScreen(viewModel = viewModel, onDismiss = { showFolderManager = false })
+    FolderManagerScreen(
+      viewModel = viewModel,
+      onDismiss = { showFolderManager = false },
+      onOpenDrawer = { drawerScope.launch { drawerState.open() } },
+    )
   }
 
     if (showReindexConfirm) {
@@ -859,6 +1042,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         },
       )
     }
+    }
   }
 }
 
@@ -872,6 +1056,67 @@ private fun InfoLine(label: String, value: String) {
       modifier = Modifier.width(140.dp),
     )
     Text(text = value, style = MaterialTheme.typography.bodySmall)
+  }
+}
+
+@Composable
+private fun DrawerItem(
+  icon: ImageVector,
+  label: String,
+  isDestructive: Boolean = false,
+  onClick: () -> Unit,
+) {
+  NavigationDrawerItem(
+    label = { Text(label) },
+    icon = { Icon(icon, contentDescription = null) },
+    selected = false,
+    onClick = onClick,
+    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
+    colors =
+      if (isDestructive) {
+        NavigationDrawerItemDefaults.colors(
+          unselectedTextColor = MaterialTheme.colorScheme.error,
+          unselectedIconColor = MaterialTheme.colorScheme.error,
+        )
+      } else {
+        NavigationDrawerItemDefaults.colors()
+      },
+  )
+}
+
+/** A drawer row whose trailing switch (and the row itself) flips a boolean setting. */
+@Composable
+private fun DrawerSwitchItem(
+  icon: ImageVector,
+  label: String,
+  supporting: String,
+  checked: Boolean,
+  onCheckedChange: (Boolean) -> Unit,
+) {
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .padding(NavigationDrawerItemDefaults.ItemPadding)
+        .clip(MaterialTheme.shapes.extraLarge)
+        .clickable { onCheckedChange(!checked) }
+        .padding(horizontal = 16.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(modifier = Modifier.width(12.dp))
+    Column(modifier = Modifier.weight(1f)) {
+      Text(text = label, style = MaterialTheme.typography.labelLarge)
+      Text(
+        text = supporting,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+    Switch(checked = checked, onCheckedChange = onCheckedChange)
   }
 }
 
@@ -897,8 +1142,8 @@ private fun PermissionRequestContent(onGrant: () -> Unit) {
     Spacer(modifier = Modifier.height(10.dp))
     Text(
       text =
-        "Media Search indexes your photos and videos on this device so you can find them " +
-          "by typing words, picking a similar photo, or pointing your camera.",
+        "Media Search indexes your photos, videos, and audio on this device so you can find " +
+          "them by typing words, picking a similar photo, or pointing your camera.",
       style = MaterialTheme.typography.bodyMedium,
       textAlign = TextAlign.Center,
       color = MaterialTheme.colorScheme.onSurfaceVariant,

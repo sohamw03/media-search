@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.ui
 
 import android.Manifest
@@ -61,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -154,7 +139,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             shape = CircleShape,
             color = MaterialTheme.colorScheme.primary,
             modifier =
-              Modifier.clickable {
+              Modifier.clip(CircleShape).clickable {
                 permissionLauncher.launch(Manifest.permission.CAMERA)
               },
           ) {
@@ -227,7 +212,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
             shadowElevation = 4.dp,
             modifier =
-              Modifier.size(56.dp).clickable { viewModel.toggleCameraSearchPause() },
+              Modifier.size(56.dp).clip(CircleShape).clickable { viewModel.toggleCameraSearchPause() },
           ) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
               Icon(
@@ -244,7 +229,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
             shadowElevation = 4.dp,
             modifier =
-              Modifier.size(56.dp).clickable {
+              Modifier.size(56.dp).clip(CircleShape).clickable {
                 cameraSelector =
                   if (cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA) {
                     CameraSelector.DEFAULT_BACK_CAMERA

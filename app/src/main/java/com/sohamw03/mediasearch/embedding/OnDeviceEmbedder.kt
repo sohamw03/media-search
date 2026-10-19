@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.embedding
 
 import android.content.Context
@@ -29,6 +13,7 @@ import com.google.mediapipe.tasks.retrieval.universalembedder.UniversalEmbedder
 import com.google.mediapipe.tasks.retrieval.universalembedder.UniversalEmbedderOptions
 import com.sohamw03.mediasearch.data.Accelerator
 import java.io.File
+import kotlin.math.ceil
 
 private const val TAG = "OnDeviceEmbedder"
 
@@ -38,6 +23,17 @@ private const val DEFAULT_VISION_TOKEN_BUDGET_TOKENS = 70
 
 /** Tokens reserved for the prompt scaffolding around the content parts (markers, turn tokens). */
 private const val SEQUENCE_OVERHEAD_TOKENS = 32
+
+/**
+ * Audio tokens the model consumes per second of 16 kHz mono audio, measured on device: a call
+ * with three ten second windows was rejected as a 758 token sequence, i.e. about 250 tokens per
+ * window. (The gallery's `AudioInterleaving` constant of 6.25 tokens/s belongs to a different
+ * model build and undercounts this one roughly fourfold.)
+ */
+private const val AUDIO_TOKENS_PER_SECOND = 25.0
+
+/** Tokens reserved around each audio part for its timestamp and modality markers. */
+private const val AUDIO_PART_OVERHEAD_TOKENS = 8
 
 /** Interface for on-device embedding inference models (e.g. EmbeddingGemma, LiteRT). */
 interface OnDeviceEmbedder : AutoCloseable {
@@ -510,11 +506,83 @@ class UniversalOnDeviceEmbedder(
    *
    * The engine inserts the `<SOI>`/`<EOI>` and `<SOA>`/`<EOA>` markers around each part itself, so
    * the caller only has to supply the parts in the order the model should see them.
+   *
+   * Part lists whose estimated token cost exceeds the input sequence length are embedded in
+   * budget-sized chunks and merged, weighting each chunk by the estimated token cost of its parts
+   * so longer audio keeps its share of the vector. Audio records stitched from many eight second
+   * windows rely on this; a list that fits in one chunk behaves exactly like a single call.
+   *
+   * Individual chunks that fail are dropped as long as at least one chunk succeeds, so one bad
+   * window cannot take down a whole record that has plenty of good ones.
    */
   override fun generateMultimodalEmbedding(parts: List<EmbedPart>): FloatArray? {
     if (isClosed || parts.isEmpty() || !isAvailable()) return null
-    return embedContentWithRecovery(parts.map { it.toEmbedderContent() }, modality = "multimodal")
+    val chunks = chunkPartsByTokenBudget(parts)
+    if (chunks.size == 1) {
+      return embedContentWithRecovery(parts.map { it.toEmbedderContent() }, modality = "multimodal")
+    }
+    val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
+    var failedChunks = 0
+    for (chunk in chunks) {
+      val embedding =
+        try {
+          embedContentWithRecovery(chunk.map { it.toEmbedderContent() }, modality = "multimodal")
+        } catch (e: Exception) {
+          Log.w(TAG, "Multimodal chunk failed: ${e.message}")
+          null
+        }
+      if (embedding == null) {
+        failedChunks++
+        continue
+      }
+      chunkEmbeddings.add(embedding to chunk.sumOf { estimatedTokensFor(it) })
+    }
+    if (failedChunks > 0) {
+      Log.w(TAG, "Dropped $failedChunks of ${chunks.size} multimodal chunks")
+    }
+    return if (chunkEmbeddings.isEmpty()) null else mergeEmbeddings(chunkEmbeddings)
   }
+
+  /**
+   * Splits [parts] into runs whose estimated token cost fits inside the effective input sequence
+   * length, keeping the parts' order.
+   *
+   * Costs are conservative estimates ([estimatedTokensFor]): an image spends its full vision token
+   * budget, audio scales with its duration, and text with its length. A single part that exceeds
+   * the budget on its own still becomes its own chunk, preserving the old single call behavior for
+   * oversized inputs.
+   */
+  private fun chunkPartsByTokenBudget(parts: List<EmbedPart>): List<List<EmbedPart>> {
+    val sequenceLength = effectiveMaxInputSequenceLength ?: DEFAULT_MAX_SEQUENCE_TOKENS
+    val budget = maxOf(1, sequenceLength - SEQUENCE_OVERHEAD_TOKENS)
+    val chunks = mutableListOf<List<EmbedPart>>()
+    var current = mutableListOf<EmbedPart>()
+    var currentTokens = 0
+    for (part in parts) {
+      val cost = estimatedTokensFor(part)
+      if (current.isNotEmpty() && currentTokens + cost > budget) {
+        chunks.add(current)
+        current = mutableListOf()
+        currentTokens = 0
+      }
+      current.add(part)
+      currentTokens += cost
+    }
+    if (current.isNotEmpty()) {
+      chunks.add(current)
+    }
+    return chunks
+  }
+
+  /** Conservative token estimate for a single part, used for chunk budgeting and merge weights. */
+  private fun estimatedTokensFor(part: EmbedPart): Int =
+    when (part) {
+      is EmbedPart.Image -> effectiveVisionTokenBudget ?: DEFAULT_VISION_TOKEN_BUDGET_TOKENS
+      is EmbedPart.Audio ->
+        ceil(part.pcm.size.toDouble() / part.sampleRateHz * AUDIO_TOKENS_PER_SECOND).toInt() +
+          AUDIO_PART_OVERHEAD_TOKENS
+      is EmbedPart.Text -> part.text.length / 4 + 2
+    }
 
   /**
    * Converts a part to the type [UniversalEmbedder.embedContent] maps to the matching modality.
