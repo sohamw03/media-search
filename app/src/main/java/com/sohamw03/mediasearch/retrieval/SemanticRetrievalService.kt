@@ -23,6 +23,7 @@ import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -211,6 +212,9 @@ open class SemanticRetrievalService(
      * removals (a whole excluded folder, or a full index wipe).
      */
     private const val STORE_DELETE_BATCH_SIZE = 500
+
+    /** Batch size for key-value reads when loading the in-memory embedding index. */
+    private const val MEMORY_INDEX_FETCH_BATCH_SIZE = 256
     private val inMemoryVectorStores = ConcurrentHashMap<String, InMemoryVectorStore>()
 
     /**
@@ -294,6 +298,13 @@ open class SemanticRetrievalService(
         } ?: inMemoryVectorStores.computeIfAbsent(databaseName) { InMemoryVectorStore() }
       }
   }
+
+  /**
+   * True when the on-disk vector store could not be opened and this service fell back to the
+   * process-local [InMemoryVectorStore]: searches still work, but the index is lost on restart.
+   */
+  val isUsingInMemoryStore: Boolean
+    get() = vectorStore is InMemoryVectorStore
 
   private val embeddingProvider: DelegatingEmbeddingProvider by lazy {
     DelegatingEmbeddingProvider(onDeviceEmbedder)
@@ -396,8 +407,6 @@ open class SemanticRetrievalService(
     }
   }
 
-  fun saveToDisk() {}
-
   fun addIndexedIds(ids: Collection<String>) {
     if (ids.isEmpty()) return
     _indexedIds.update { it + ids }
@@ -473,6 +482,8 @@ open class SemanticRetrievalService(
     fallbackEmbedding: () -> FloatArray,
   ) {
     val encodedMetadata = encodeMetadataForStore(metadata)
+    // A re-embedded record must be re-fetched by the in-memory copy on the next query.
+    memoryRecordIds = memoryRecordIds - id
     val retriever = semanticRetriever
     if (retriever != null) {
       retriever.insertContent(id, taskParts, encodedMetadata)
@@ -563,6 +574,117 @@ open class SemanticRetrievalService(
   private fun baseAssetIdOf(recordId: String): String =
     recordId.substringBefore("/").substringBefore("_part_")
 
+  /**
+   * One record's embedding kept in memory for querying.
+   *
+   * The native [VectorStore]'s `search()` hands every one of the top-K full records (embedding
+   * included) back across JNI, and on device that cost dominated everything else: a 1000-hit query
+   * measured ~5.5 s while the camera's 100-hit queries were usable. Keeping the embeddings in
+   * Kotlin makes a query a plain cosine scan (~4k vectors costs single-digit milliseconds) and
+   * leaves the store for inserts, deletes and lookups.
+   */
+  private data class MemoryRecord(val id: String, val embedding: FloatArray)
+
+  private val memoryIndexMutex = Mutex()
+  @Volatile private var memoryRecords: List<MemoryRecord> = emptyList()
+  @Volatile private var memoryRecordIds: Set<String> = emptySet()
+  @Volatile private var memoryIndexReady = false
+
+  /**
+   * Brings [memoryRecords] up to date with [indexedIds].
+   *
+   * The first call loads every embedding in batches through the store's key-value lookup; later
+   * calls fetch only newly indexed IDs and drop deleted ones, so a query made while the worker
+   * runs pays for the handful of rows added since the previous query.
+   */
+  private suspend fun ensureMemoryIndex() {
+    ensureIndexLoaded()
+    if (memoryIndexReady && memoryRecordIds == _indexedIds.value) return
+    memoryIndexMutex.withLock {
+      if (isClosed) return
+      val ids = _indexedIds.value
+      if (memoryIndexReady && ids == memoryRecordIds) return
+      withContext(ioDispatcher) {
+        val missing = if (memoryIndexReady) ids - memoryRecordIds else ids
+        val removed = if (memoryIndexReady) memoryRecordIds - ids else emptySet()
+        val additions = ArrayList<MemoryRecord>(missing.size)
+        val fetched = HashSet<String>(missing.size)
+        for (batch in missing.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
+          for (record in vectorStore.get(batch)) {
+            fetched += record.id
+            if (record.embeddings.isNotEmpty()) {
+              additions += MemoryRecord(record.id, record.embeddings)
+            }
+          }
+        }
+        val kept =
+          if (removed.isEmpty()) memoryRecords
+          else memoryRecords.filterNot { it.id in removed }
+        memoryRecords = if (additions.isEmpty()) kept else kept + additions
+        // Latch only the IDs the store actually returned, so a row a concurrent write has not
+        // committed yet is retried by the next query instead of being marked as loaded.
+        memoryRecordIds = if (memoryIndexReady) (memoryRecordIds - removed) + fetched else fetched
+        if (!memoryIndexReady) {
+          memoryIndexReady = true
+          Log.d(TAG, "Loaded ${memoryRecords.size} embeddings into the in-memory search index")
+        } else if (additions.isNotEmpty() || removed.isNotEmpty()) {
+          Log.d(TAG, "In-memory search index updated: +${additions.size}/-${removed.size}")
+        }
+      }
+    }
+  }
+
+  /** Warms the in-memory index so the first query does not pay for the load. */
+  suspend fun preloadSearchIndex() {
+    try {
+      ensureMemoryIndex()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not preload the in-memory search index", e)
+    }
+  }
+
+  /** Cosine top-[limit] over the in-memory embeddings; never touches the vector store. */
+  private suspend fun searchMemory(
+    queryVec: FloatArray,
+    limit: Int,
+  ): List<SemanticRetrievalResult> {
+    ensureMemoryIndex()
+    val records = memoryRecords
+    if (records.isEmpty() || limit <= 0 || queryVec.isEmpty()) return emptyList()
+    return withContext(Dispatchers.Default) {
+      var queryNorm = 0f
+      for (value in queryVec) queryNorm += value * value
+      val queryNormRoot = sqrt(queryNorm)
+      val scores = FloatArray(records.size)
+      for (i in records.indices) {
+        val embedding = records[i].embedding
+        val dimension = minOf(embedding.size, queryVec.size)
+        var dot = 0f
+        var norm = 0f
+        for (j in 0 until dimension) {
+          val value = embedding[j]
+          dot += queryVec[j] * value
+          norm += value * value
+        }
+        val denominator = queryNormRoot * sqrt(norm)
+        scores[i] = if (denominator > 0f) dot / denominator else 0f
+      }
+      records.indices
+        .sortedByDescending { scores[it] }
+        .take(limit)
+        .map { index ->
+          SemanticRetrievalResult(
+            id = records[index].id,
+            embeddings = FloatArray(0),
+            metadata = emptyMap(),
+            similarityScore = scores[index],
+          )
+        }
+    }
+  }
+
   open suspend fun retrieveEntities(
     queryText: String,
     limit: Int = 1000,
@@ -594,54 +716,25 @@ open class SemanticRetrievalService(
     limit: Int,
     metadataFilter: Map<String, String> = emptyMap(),
   ): List<SemanticRetrievalResult> {
+    if (metadataFilter.isEmpty()) {
+      val startedAt = System.nanoTime()
+      val queryVec = withContext(ioDispatcher) { generateEmbeddingForText(queryText) }
+      return searchMemory(queryVec, limit).also {
+        Log.d(
+          TAG,
+          "Text search: ${it.size} hits in ${(System.nanoTime() - startedAt) / 1_000_000} ms",
+        )
+      }
+    }
+    // Filtered queries are rare; the native store evaluates metadata filters, so those still go
+    // through it instead of the in-memory copy.
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
-      val encodedFilter =
-        if (metadataFilter.isEmpty()) emptyMap() else encodeMetadataForStore(metadataFilter)
-      val retriever = semanticRetriever
-      if (retriever != null) {
-        try {
-          val records =
-            if (encodedFilter.isEmpty()) {
-              retriever.retrieve(queryText, limit)
-            } else {
-              retriever.retrieve(queryText, limit, encodedFilter)
-            }
-          // A retrieve that completes without throwing is authoritative, including when it matches
-          // nothing. Falling through to the fallback below would re-run the on-device text
-          // embedding and a second store search on every zero-match query.
-          if (records.isEmpty()) return@withContext emptyList<SemanticRetrievalResult>()
-
-          val embeddingsMap = vectorStore.get(records.map { it.id() }).associateBy { it.id }
-          return@withContext records
-            .map { record ->
-              SemanticRetrievalResult(
-                id = record.id(),
-                embeddings = embeddingsMap[record.id()]?.embeddings ?: FloatArray(0),
-                metadata = decodeMetadataFromStore(record.metadata().orEmpty()),
-                similarityScore = record.score().toFloat(),
-              )
-            }
-            .distinctBy { it.id }
-            .sortedByDescending { it.similarityScore ?: 0f }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (e: Exception) {
-          Log.w(
-            TAG,
-            "SemanticRetriever retrieve failed; falling back to direct VectorStore search",
-            e,
-          )
-        }
-      }
+      val startedAt = System.nanoTime()
+      val encodedFilter = encodeMetadataForStore(metadataFilter)
       val queryVec = generateEmbeddingForText(queryText)
-      val records =
-        if (encodedFilter.isEmpty()) {
-          vectorStore.search(queryVec, limit)
-        } else {
-          vectorStore.search(queryVec, limit, encodedFilter)
-        }
-      records
+      vectorStore
+        .search(queryVec, limit, encodedFilter)
         .map { record ->
           val emb = record.embeddings
           SemanticRetrievalResult(
@@ -653,6 +746,13 @@ open class SemanticRetrievalService(
         }
         .distinctBy { it.id }
         .sortedByDescending { it.similarityScore ?: 0f }
+        .also {
+          Log.d(
+            TAG,
+            "Filtered text search: ${it.size} hits in " +
+              "${(System.nanoTime() - startedAt) / 1_000_000} ms",
+          )
+        }
     }
   }
 
@@ -661,30 +761,10 @@ open class SemanticRetrievalService(
     seedId: String? = null,
     limit: Int = 1000,
   ): List<SemanticRetrievalResult> {
-    ensureIndexLoaded()
-    return withContext(ioDispatcher) {
-      val queryVec = generateEmbeddingForImage(imageData)
-      val records = vectorStore.search(queryVec, limit)
-      val results =
-        records
-          .map { record ->
-            val emb = record.embeddings
-            val score = if (emb.isNotEmpty()) cosineSimilarity(queryVec, emb) else null
-            SemanticRetrievalResult(
-              id = record.id,
-              embeddings = emb,
-              metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
-              similarityScore = score,
-            )
-          }
-          .distinctBy { it.id }
-          .sortedByDescending { it.similarityScore ?: 0f }
-      if (seedId != null) {
-        results.filter { it.id != seedId }
-      } else {
-        results
-      }
-    }
+    val queryVec = withContext(ioDispatcher) { generateEmbeddingForImage(imageData) }
+    // Ask for one extra hit so excluding the seed still leaves a full page.
+    val results = searchMemory(queryVec, if (seedId != null) limit + 1 else limit)
+    return if (seedId != null) results.filter { it.id != seedId }.take(limit) else results
   }
 
   private fun generateEmbeddingForImage(imageData: ByteArray): FloatArray {
@@ -718,6 +798,9 @@ open class SemanticRetrievalService(
   override fun close() {
     if (isClosed) return
     isClosed = true
+    // Release the embedding copies promptly; a rebuilt service loads its own.
+    memoryRecords = emptyList()
+    memoryRecordIds = emptySet()
     try {
       semanticRetriever?.close()
     } catch (e: Exception) {

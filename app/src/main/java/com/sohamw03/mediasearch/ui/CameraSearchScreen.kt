@@ -165,6 +165,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
           cameraSelector = cameraSelector,
           preferredSize = 1080,
           isPaused = isPaused,
+          skipFramesWhilePaused = true,
           onError = viewModel::closeLiveCameraSearch,
           fallBackToAvailableCamera = true,
           modifier = Modifier.fillMaxSize(),

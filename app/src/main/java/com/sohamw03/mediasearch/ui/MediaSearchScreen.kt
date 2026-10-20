@@ -316,6 +316,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val unavailableIds by viewModel.unavailableIds.collectAsState()
   val unavailableReasons by viewModel.unavailableReasons.collectAsState()
   val searchRevision by viewModel.searchRevision.collectAsState()
+  val indexStoreFallback by viewModel.indexStoreFallback.collectAsState()
 
   val workManager = remember { WorkManager.getInstance(context) }
   val workInfos by
@@ -390,10 +391,18 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  // Pick up rows written by the indexing worker.
+  // Pick up rows written by the indexing worker. Folding the worker's recent IDs into the index
+  // set is cheap; full re-reads of the index are throttled and forced when a run finishes.
   LaunchedEffect(workInfos) {
-    viewModel.syncIndex()
-    viewModel.refreshUnavailableIds()
+    val recentIds =
+      workInfos.flatMap { info ->
+        info.progress
+          .getNullableStringArray(MediaIndexingWorker.PROGRESS_KEY_RECENT_IDS)
+          ?.filterNotNull()
+          .orEmpty()
+      }
+    viewModel.addRecentlyIndexedIds(recentIds)
+    viewModel.syncIndexThrottled(force = workInfos.any { it.state.isFinished })
   }
 
   // Let the worker know when the screen is visible so it can throttle politely, and honor the
@@ -596,6 +605,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         Column(modifier = Modifier.fillMaxSize()) {
           if (hasPartialAccess && !hasFullAccess) {
             LimitedAccessBanner(onManage = requestAccess)
+          }
+
+          if (indexStoreFallback) {
+            IndexStoreFallbackBanner()
           }
 
           if (canReadMedia) {
@@ -1150,6 +1163,20 @@ private fun PermissionRequestContent(onGrant: () -> Unit) {
     )
     Spacer(modifier = Modifier.height(28.dp))
     Button(onClick = onGrant) { Text("Allow access") }
+  }
+}
+
+@Composable
+private fun IndexStoreFallbackBanner() {
+  Surface(color = MaterialTheme.colorScheme.errorContainer) {
+    Text(
+      text =
+        "The search index could not be opened. This session runs in memory only, so search " +
+          "results reset when the app restarts.",
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onErrorContainer,
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    )
   }
 }
 

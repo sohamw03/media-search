@@ -126,10 +126,7 @@ constructor(
         )
 
       try {
-        val indexedCount = indexUserPhotos(photoService, retrievalService, embedder)
-        if (indexedCount > 0) {
-          retrievalService.saveToDisk()
-        }
+        indexUserPhotos(photoService, retrievalService, embedder)
         withContext(NonCancellable) { flushRunBookkeeping() }
         Result.success()
       } catch (e: CancellationException) {
@@ -137,7 +134,6 @@ constructor(
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Indexing worker encountered an error: ${e.message}", e)
-        retrievalService.saveToDisk()
         withContext(NonCancellable) { flushRunBookkeeping() }
         if (isStopped) {
           Result.success()
@@ -154,7 +150,11 @@ constructor(
     semanticRetrievalService: SemanticRetrievalService,
     embedder: OnDeviceEmbedder,
   ): Int {
-    val allIds = photoLibraryService.fetchAllAssetIdentifiers()
+    // One MediaStore pass supplies both the IDs and the metadata the loop needs, instead of a
+    // fetchAsset() query per item.
+    val allAssets = photoLibraryService.fetchAllAssets()
+    val assetById = allAssets.associateBy { it.id }
+    val allIds = allAssets.map { it.id }
     val indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
     val unindexedIds = allIds.filter { !indexedSet.contains(it) }
     val totalCount = allIds.size
@@ -219,6 +219,21 @@ constructor(
       )
     )
 
+    // Progress and the notification update for every processed item.
+    suspend fun publishProgress() {
+      setProgress(
+        workDataOf(
+          PROGRESS_KEY_PROCESSED to processedCount,
+          PROGRESS_KEY_TOTAL to totalCount,
+          PROGRESS_KEY_IS_INITIALIZING to false,
+          PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+        )
+      )
+      safeSetForeground(
+        createForegroundInfo(processedCount = processedCount, totalCount = totalCount)
+      )
+    }
+
     for (id in unindexedIds) {
       if (isStopped) {
         Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
@@ -231,47 +246,26 @@ constructor(
       if (isStopped) break
 
       try {
-        val asset = photoLibraryService.fetchAsset(id)
+        val asset = assetById[id]
         if (asset == null) {
           Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
           recordFailure(id, "No longer in the library (removed or excluded)")
           processedCount++
-          setProgress(
-            workDataOf(
-              PROGRESS_KEY_PROCESSED to processedCount,
-              PROGRESS_KEY_TOTAL to totalCount,
-              PROGRESS_KEY_IS_INITIALIZING to false,
-              PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-            )
-          )
+          publishProgress()
           continue
         }
         if (asset.isAudio) {
           if (!embedder.supportsAudio()) {
             recordFailure(id, "The embedding model build on this device cannot embed audio")
             processedCount++
-            setProgress(
-              workDataOf(
-                PROGRESS_KEY_PROCESSED to processedCount,
-                PROGRESS_KEY_TOTAL to totalCount,
-                PROGRESS_KEY_IS_INITIALIZING to false,
-                PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-              )
-            )
+            publishProgress()
             continue
           }
           val windows = photoLibraryService.loadAudioWindows(asset)
           if (windows.isEmpty()) {
             recordFailure(id, "No audible audio could be decoded")
             processedCount++
-            setProgress(
-              workDataOf(
-                PROGRESS_KEY_PROCESSED to processedCount,
-                PROGRESS_KEY_TOTAL to totalCount,
-                PROGRESS_KEY_IS_INITIALIZING to false,
-                PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-              )
-            )
+            publishProgress()
             continue
           }
           semanticRetrievalService.addMultimodalRecord(
@@ -290,14 +284,7 @@ constructor(
           if (keyframes.isEmpty()) {
             recordFailure(id, "No readable frames could be extracted")
             processedCount++
-            setProgress(
-              workDataOf(
-                PROGRESS_KEY_PROCESSED to processedCount,
-                PROGRESS_KEY_TOTAL to totalCount,
-                PROGRESS_KEY_IS_INITIALIZING to false,
-                PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-              )
-            )
+            publishProgress()
             continue
           }
           val imageDataList = keyframes.map { ImageUtils.encodeTga(it) }
@@ -320,34 +307,18 @@ constructor(
         if (recentIds.size > MAX_RECENT_INDEXED_IDS) {
           recentIds.removeAt(0)
         }
-        setProgress(
-          workDataOf(
-            PROGRESS_KEY_PROCESSED to processedCount,
-            PROGRESS_KEY_TOTAL to totalCount,
-            PROGRESS_KEY_IS_INITIALIZING to false,
-            PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-          )
-        )
-        safeSetForeground(
-          createForegroundInfo(processedCount = processedCount, totalCount = totalCount)
-        )
+        publishProgress()
       } catch (e: Exception) {
         if (e is CancellationException) throw e
         val reason = "${e.javaClass.simpleName}: ${e.message}"
         Log.w(TAG, "*** Failed to index photo $id: $reason", e)
         recordFailure(id, reason)
         processedCount++
-        setProgress(
-          workDataOf(
-            PROGRESS_KEY_PROCESSED to processedCount,
-            PROGRESS_KEY_TOTAL to totalCount,
-            PROGRESS_KEY_IS_INITIALIZING to false,
-            PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-          )
-        )
+        publishProgress()
       }
-      val pauseDuration = if (MediaIndexingCoordinator.isScreenVisible) 100L else 20L
-      delay(pauseDuration)
+      // The scroll gate above already pauses during scrolling, so the old flat 100 ms sleep on
+      // top of every item only stretched each run out (and kept the device warm for longer).
+      delay(if (MediaIndexingCoordinator.isScreenVisible) 20L else 5L)
     }
     return addedCount
   }

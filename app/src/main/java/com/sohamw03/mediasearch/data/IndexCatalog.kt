@@ -298,8 +298,17 @@ object IndexCatalog {
    * Reads the on-disk database stats: file size, last-modified time, and the number of stored
    * records that carry an embedding. Never throws; a locked or missing database yields zeros.
    */
+  private data class DbStatsCacheKey(val path: String, val length: Long, val modified: Long)
+
+  @Volatile private var cachedStatsKey: DbStatsCacheKey? = null
+  @Volatile private var cachedStats: IndexDbStats? = null
+
   fun readDbStats(file: File): IndexDbStats {
     if (!file.exists()) return IndexDbStats(0L, 0L, 0)
+    // count(*) over the embeddings column scans the whole table and the Indexes screen can ask
+    // for it repeatedly, so reuse the last result until the file itself changes.
+    val cacheKey = DbStatsCacheKey(file.absolutePath, file.length(), file.lastModified())
+    cachedStats?.let { cached -> if (cachedStatsKey == cacheKey) return cached }
     var count = 0
     try {
       val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
@@ -314,7 +323,15 @@ object IndexCatalog {
     } catch (t: Throwable) {
       Log.w(TAG, "Could not read vector database stats", t)
     }
-    return IndexDbStats(fileBytes = file.length(), lastModifiedMillis = file.lastModified(), recordCount = count)
+    val stats =
+      IndexDbStats(
+        fileBytes = file.length(),
+        lastModifiedMillis = file.lastModified(),
+        recordCount = count,
+      )
+    cachedStats = stats
+    cachedStatsKey = cacheKey
+    return stats
   }
 
   // ---------------------------------------------------------------------------------------------

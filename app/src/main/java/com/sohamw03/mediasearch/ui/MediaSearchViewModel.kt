@@ -3,6 +3,7 @@ package com.sohamw03.mediasearch.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -21,6 +22,7 @@ import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,9 +31,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 private const val TAG = "MediaSearchVM"
-private const val SEARCH_DEBOUNCE_MS = 300L
+private const val SEARCH_DEBOUNCE_MS = 150L
+
+/**
+ * How often the main screen may re-read the whole index while the worker is running. Between full
+ * syncs the screen folds in the worker's recently indexed IDs instead of scanning the store.
+ */
+private const val INDEX_SYNC_MIN_INTERVAL_MS = 5_000L
 
 /** One search hit: the device asset plus its cosine similarity to the query. */
 data class MatchedAssetResult(val asset: PhotoAsset, val similarity: Float? = null)
@@ -135,6 +146,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         indexedIdsCollectJob =
           viewModelScope.launch { service.indexedIds.collect { _indexedIds.value = it } }
         service.loadFromDatabase()
+        _indexStoreFallback.value = service.isUsingInMemoryStore
+        // Warm the embedder off the main thread so the first text search doesn't pay the model
+        // load. initializeEmbedder() is safe to call repeatedly and shared with the worker.
+        withContext(Dispatchers.Default) { service.initializeEmbedder() }
+        // Load the embeddings into memory too, so the first query is a Kotlin scan instead of a
+        // multi-second native top-K search.
+        service.preloadSearchIndex()
       }
     serviceCreationJob = job
     return job
@@ -189,6 +207,32 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val service = retrievalService ?: return
     viewModelScope.launch { service.loadFromDatabase() }
   }
+
+  private var lastIndexSyncAt = 0L
+
+  /**
+   * Throttled [syncIndex]. The main screen calls this on every WorkInfo emission, which happens
+   * once per indexed item; full re-reads are limited to [INDEX_SYNC_MIN_INTERVAL_MS] and callers
+   * force one when the worker finishes.
+   */
+  fun syncIndexThrottled(force: Boolean) {
+    val now = SystemClock.elapsedRealtime()
+    if (!force && now - lastIndexSyncAt < INDEX_SYNC_MIN_INTERVAL_MS) return
+    lastIndexSyncAt = now
+    syncIndex()
+    refreshUnavailableIds()
+  }
+
+  /** Folds IDs reported in the worker's progress into the index set without a full scan. */
+  fun addRecentlyIndexedIds(ids: Collection<String>) {
+    if (ids.isEmpty()) return
+    retrievalService?.addIndexedIds(ids)
+  }
+
+  private val _indexStoreFallback = MutableStateFlow(false)
+
+  /** True when the vector store failed to open and search runs on a process-local fallback. */
+  val indexStoreFallback: StateFlow<Boolean> = _indexStoreFallback.asStateFlow()
 
   // ---------------------------------------------------------------------------------------------
   // Indexing
@@ -612,11 +656,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   val searchedAsset: StateFlow<PhotoAsset?> = _searchedAsset.asStateFlow()
 
   private var searchJob: Job? = null
+  private val searchMutex = Mutex()
+  private var searchGeneration = 0
 
   fun onSearchTextChanged(newText: String, immediate: Boolean = false) {
     exitSelectionMode()
     _searchText.value = newText
     searchJob?.cancel()
+    val generation = ++searchGeneration
 
     if (newText.isBlank()) {
       _isSearching.value = false
@@ -638,8 +685,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           }
           if (!isActive) return@launch
           val service = awaitRetrievalService() ?: return@launch
-          val results = service.retrieveEntities(newText.trim(), limit = 1000)
-          updateSearchResults(results)
+          // The embed + store scan is blocking, so a cancelled search can't be interrupted.
+          // Serialize queries and re-check the generation inside the lock: stale queries queued
+          // behind a running one bail out instead of running one after another.
+          searchMutex.withLock {
+            if (generation != searchGeneration) return@launch
+            val results = service.retrieveEntities(newText.trim(), limit = 1000)
+            if (generation != searchGeneration) return@launch
+            updateSearchResults(results)
+          }
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
@@ -648,7 +702,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             _searchState.value = SearchUiState.Results(emptyList())
           }
         } finally {
-          _isSearching.value = false
+          if (generation == searchGeneration) _isSearching.value = false
         }
       }
   }
@@ -658,6 +712,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     _searchText.value = ""
     _searchedAsset.value = asset
     searchJob?.cancel()
+    val generation = ++searchGeneration
     if (_searchState.value !is SearchUiState.Results) {
       _searchState.value = SearchUiState.Loading
     }
@@ -674,6 +729,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           val imageData = ImageUtils.encodeTga(bitmap)
           val service = awaitRetrievalService() ?: return@launch
           val results = service.retrieveEntities(imageData, seedId = asset.id, limit = 1000)
+          if (generation != searchGeneration) return@launch
           updateSearchResults(results)
         } catch (e: CancellationException) {
           throw e
@@ -683,7 +739,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             _searchState.value = SearchUiState.Results(emptyList())
           }
         } finally {
-          _isSearching.value = false
+          if (generation == searchGeneration) _isSearching.value = false
         }
       }
   }
@@ -702,16 +758,33 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
+  private var cachedAssetMapSource: List<PhotoAsset>? = null
+  private var cachedAssetMap: Map<String, PhotoAsset> = emptyMap()
+
+  /** id→asset lookup that is rebuilt only when the library list itself is replaced. */
+  private fun currentAssetMap(): Map<String, PhotoAsset> {
+    val source = _allAssets.value
+    if (source !== cachedAssetMapSource) {
+      cachedAssetMap = source.associateBy { it.id }
+      cachedAssetMapSource = source
+    }
+    return cachedAssetMap
+  }
+
   private suspend fun updateSearchResults(results: List<SemanticRetrievalResult>) {
-    val assetMap = _allAssets.value.associateBy { it.id }
+    val assetMap = currentAssetMap()
+    // Mapping hundreds of hits and sorting them off the main thread keeps typing smooth while
+    // results land.
     val matched =
-      results
-        .mapNotNull { result ->
-          val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
-          asset?.let { MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f) }
-        }
-        .distinctBy { it.asset.id }
-        .sortedByDescending { it.similarity ?: 0f }
+      withContext(Dispatchers.Default) {
+        results
+          .mapNotNull { result ->
+            val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
+            asset?.let { MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f) }
+          }
+          .distinctBy { it.asset.id }
+          .sortedByDescending { it.similarity ?: 0f }
+      }
     _searchState.value = SearchUiState.Results(matched)
     _searchRevision.update { it + 1 }
   }
@@ -777,17 +850,19 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           val imageData = ImageUtils.encodeTga(bitmap)
           val service = awaitRetrievalService() ?: return@launch
           val results = service.retrieveEntities(imageData, limit = 100)
-          val assetMap = _allAssets.value.associateBy { it.id }
+          val assetMap = currentAssetMap()
           val matched =
-            results
-              .mapNotNull { result ->
-                val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
-                asset?.let {
-                  MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f)
+            withContext(Dispatchers.Default) {
+              results
+                .mapNotNull { result ->
+                  val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
+                  asset?.let {
+                    MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f)
+                  }
                 }
-              }
-              .distinctBy { it.asset.id }
-              .sortedByDescending { it.similarity ?: 0f }
+                .distinctBy { it.asset.id }
+                .sortedByDescending { it.similarity ?: 0f }
+            }
           _cameraSearchResults.value = matched
         } catch (e: CancellationException) {
           throw e
