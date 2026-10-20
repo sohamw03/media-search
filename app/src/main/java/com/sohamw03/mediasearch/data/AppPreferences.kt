@@ -11,13 +11,16 @@ import android.content.SharedPreferences
 object AppPreferences {
   private const val PREFS_NAME = "media_search_preferences"
   private const val KEY_BACKGROUND_INDEXING = "background_indexing_enabled"
+  private const val KEY_INDEXING_PAUSED = "indexing_paused"
   private const val KEY_MEDIA_TYPE_FILTER = "media_type_filter"
 
   @Volatile private var prefs: SharedPreferences? = null
 
   @Volatile private var backgroundIndexingEnabled = true
 
-  @Volatile private var mediaTypeFilter = "All"
+  @Volatile private var indexingPaused = false
+
+  @Volatile private var mediaTypeFilters: Set<String> = emptySet()
 
   private fun ensureLoaded(context: Context): SharedPreferences {
     prefs?.let {
@@ -29,7 +32,8 @@ object AppPreferences {
       }
       val loaded = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       backgroundIndexingEnabled = loaded.getBoolean(KEY_BACKGROUND_INDEXING, true)
-      mediaTypeFilter = loaded.getString(KEY_MEDIA_TYPE_FILTER, "All") ?: "All"
+      indexingPaused = loaded.getBoolean(KEY_INDEXING_PAUSED, false)
+      mediaTypeFilters = parseMediaTypeFilters(loaded.getString(KEY_MEDIA_TYPE_FILTER, "All"))
       prefs = loaded
       return loaded
     }
@@ -46,14 +50,40 @@ object AppPreferences {
     ensureLoaded(context).edit().putBoolean(KEY_BACKGROUND_INDEXING, enabled).apply()
   }
 
-  /** File-type filter on the main screen ("All", "Photos", "Videos", "Audio"). Defaults to "All". */
-  fun mediaTypeFilter(context: Context): String {
+  /**
+   * Whether the user paused indexing. Persisted so a paused run stays paused across launches
+   * instead of restarting every time the app is opened.
+   */
+  fun indexingPaused(context: Context): Boolean {
     ensureLoaded(context)
-    return mediaTypeFilter
+    return indexingPaused
   }
 
-  fun setMediaTypeFilter(context: Context, value: String) {
-    mediaTypeFilter = value
-    ensureLoaded(context).edit().putString(KEY_MEDIA_TYPE_FILTER, value).apply()
+  fun setIndexingPaused(context: Context, paused: Boolean) {
+    indexingPaused = paused
+    ensureLoaded(context).edit().putBoolean(KEY_INDEXING_PAUSED, paused).apply()
   }
+
+  /**
+   * File-type filters on the main screen, stored as filter names. An empty set means "All"; the
+   * old single-value preference ("All", "Photos", ...) is read as the matching one-item set.
+   */
+  fun mediaTypeFilters(context: Context): Set<String> {
+    ensureLoaded(context)
+    return mediaTypeFilters
+  }
+
+  fun setMediaTypeFilters(context: Context, values: Set<String>) {
+    mediaTypeFilters = values
+    val stored = values.joinToString(",").ifEmpty { "All" }
+    ensureLoaded(context).edit().putString(KEY_MEDIA_TYPE_FILTER, stored).apply()
+  }
+
+  private fun parseMediaTypeFilters(raw: String?): Set<String> =
+    raw
+      ?.split(',')
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() && it != "All" }
+      ?.toSet()
+      .orEmpty()
 }

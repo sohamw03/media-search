@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -45,7 +46,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.AlertDialog
@@ -124,9 +125,12 @@ import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.launch
 
-/** File-type filter shown as chips above the grids; the selection is persisted across launches. */
+/** File-type filters shown as chips above the grids; the selection is persisted across launches. */
 enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
   All("All", Icons.Default.Apps),
   Photos("Photos", Icons.Default.Photo),
@@ -151,11 +155,23 @@ enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
     }
 }
 
-/** Single-choice row of file-type chips; scrolls when it outgrows the screen. */
+/** True when any selected filter matches; an empty selection means "All". */
+private fun Set<MediaTypeFilter>.matches(asset: PhotoAsset): Boolean =
+  isEmpty() || any { it.matches(asset) }
+
+/** Empty-state copy for the current selection. */
+private fun Set<MediaTypeFilter>.emptyMessage(): String =
+  when {
+    isEmpty() -> MediaTypeFilter.All.emptyMessage
+    size == 1 -> first().emptyMessage
+    else -> "No matching media in the selected types."
+  }
+
+/** Multi-choice row of file-type chips; scrolls when it outgrows the screen. */
 @Composable
 private fun MediaTypeFilterRow(
-  selected: MediaTypeFilter,
-  onSelect: (MediaTypeFilter) -> Unit,
+  selected: Set<MediaTypeFilter>,
+  onToggle: (MediaTypeFilter) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   Row(
@@ -164,9 +180,11 @@ private fun MediaTypeFilterRow(
     verticalAlignment = Alignment.CenterVertically,
   ) {
     MediaTypeFilter.entries.forEach { option ->
+      // "All" is the absence of a concrete filter; selecting every type collapses back to it.
+      val isSelected = if (option == MediaTypeFilter.All) selected.isEmpty() else option in selected
       FilterChip(
-        selected = option == selected,
-        onClick = { onSelect(option) },
+        selected = isSelected,
+        onClick = { onToggle(option) },
         label = { Text(option.label) },
         leadingIcon = {
           Icon(
@@ -175,16 +193,6 @@ private fun MediaTypeFilterRow(
             modifier = Modifier.size(FilterChipDefaults.IconSize),
           )
         },
-        trailingIcon =
-          if (option == selected) {
-            {
-              Icon(
-                imageVector = Icons.Default.Check,
-                contentDescription = null,
-                modifier = Modifier.size(FilterChipDefaults.IconSize),
-              )
-            }
-          } else null,
       )
     }
   }
@@ -317,6 +325,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val unavailableReasons by viewModel.unavailableReasons.collectAsState()
   val searchRevision by viewModel.searchRevision.collectAsState()
   val indexStoreFallback by viewModel.indexStoreFallback.collectAsState()
+  val isIndexReady by viewModel.isIndexReady.collectAsState()
 
   val workManager = remember { WorkManager.getInstance(context) }
   val workInfos by
@@ -356,10 +365,20 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   }
 
   val importStatus by viewModel.indexImportStatus.collectAsState()
+  val exportStatus by viewModel.indexExportStatus.collectAsState()
   val importIndexLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) viewModel.importIndexFromUri(uri)
     }
+  val exportIndexLauncher =
+    rememberLauncherForActivityResult(
+      ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+      if (uri != null) viewModel.exportIndexToUri(uri)
+    }
+  val exportIndexFileName = remember {
+    "media-search-index-" + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) + ".db"
+  }
 
   // Back steps back through the gallery before it closes the app: first leave selection mode,
   // then clear the active search. Fullscreen overlays are composed later, so they take back
@@ -383,9 +402,11 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  // Kick off (or resume) background indexing once assets are known. Stays quiet when everything
-  // readable is already indexed, so list changes like removals don't flash the indexing card.
-  LaunchedEffect(canReadMedia, allAssets.size) {
+  // Kick off (or resume) background indexing once both the library and the existing index are
+  // known. Stays quiet when everything readable is already indexed, so list changes like removals
+  // don't flash the indexing card, and a file that cannot be read no longer starts a run on every
+  // launch.
+  LaunchedEffect(canReadMedia, isIndexReady, allAssets.size) {
     if (canReadMedia) {
       viewModel.startIndexingIfNeeded()
     }
@@ -421,14 +442,17 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             MediaIndexingCoordinator.isScreenVisible = true
             if (backgroundPausedIndexing) {
               backgroundPausedIndexing = false
-              viewModel.resumeIndexing()
+              // A background pause is not a user pause. Never override a pause the user set.
+              if (!viewModel.indexingPaused.value) {
+                viewModel.resumeIndexing()
+              }
             }
           }
           Lifecycle.Event.ON_PAUSE -> {
             MediaIndexingCoordinator.isScreenVisible = false
             if (!latestBackgroundIndexingEnabled && latestIsIndexingRunning) {
               backgroundPausedIndexing = true
-              viewModel.pauseIndexing()
+              viewModel.pauseIndexingForBackground()
             }
           }
           else -> {}
@@ -465,17 +489,33 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       allAssets.count { it.id !in indexedIds && it.id in unavailableIds }
     }
   val pendingCount = (unindexedCount - unavailableCount).coerceAtLeast(0)
-  val showIndexingCard = canReadMedia && totalCount > 0 && (isIndexingRunning || pendingCount > 0)
+  val indexedPercent =
+    if (totalCount > 0) (indexedCount * 100 / totalCount).coerceIn(0, 100) else 0
+  val indexingSummary =
+    if (!canReadMedia) "On-device photo search"
+    else "$indexedPercent% indexed ($indexedCount of $totalCount)"
+  // The home subtitle also names the embedder's accelerator; the drawer summary stays short.
+  val homeIndexingSummary =
+    if (canReadMedia) "$indexingSummary · ${viewModel.defaultAccelerator.label}"
+    else indexingSummary
+  // The drawer card is the home for indexing progress. It also stays for unreadable files, which
+  // are otherwise invisible now that automatic runs skip them.
+  val showIndexingCard =
+    canReadMedia && totalCount > 0 &&
+      (isIndexingRunning || pendingCount > 0 || unavailableCount > 0)
 
   val currentResults = (searchState as? SearchUiState.Results)?.matches
 
-  // File-type filter (persisted) shared by the grids below and the viewer carousel they open
+  // File-type filters (persisted) shared by the grids below and the viewer carousel they open
   // into.
-  val typeFilter by viewModel.mediaTypeFilter.collectAsState()
+  val selectedFilters by viewModel.mediaTypeFilters.collectAsState()
+  val filterEmptyMessage = remember(selectedFilters) { selectedFilters.emptyMessage() }
   val visibleResults =
-    remember(currentResults, typeFilter) { currentResults?.filter { typeFilter.matches(it.asset) } }
-  val visibleAssets = remember(allAssets, typeFilter) {
-    allAssets.filter { typeFilter.matches(it) }
+    remember(currentResults, selectedFilters) {
+      currentResults?.filter { selectedFilters.matches(it.asset) }
+    }
+  val visibleAssets = remember(allAssets, selectedFilters) {
+    allAssets.filter { selectedFilters.matches(it) }
   }
 
   ModalNavigationDrawer(
@@ -503,14 +543,30 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               fontWeight = FontWeight.Bold,
             )
             Text(
-              text =
-                if (canReadMedia) "$indexedCount of $totalCount indexed"
-                else "On-device photo search",
+              text = indexingSummary,
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          Spacer(modifier = Modifier.height(16.dp))
+          if (showIndexingCard) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+              IndexingProgressCard(
+                indexedCount = indexedCount,
+                totalCount = totalCount,
+                unavailableCount = unavailableCount,
+                isRunning = isIndexingRunning,
+                hasPending = pendingCount > 0,
+                onPause = viewModel::pauseIndexing,
+                onResume = viewModel::resumeIndexing,
+                onRetryUnavailable = viewModel::retryUnavailableAssets,
+                onShowUnavailable = { showUnavailableDetails = true },
+              )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+          } else {
+            Spacer(modifier = Modifier.height(16.dp))
+          }
           HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
           Spacer(modifier = Modifier.height(8.dp))
 
@@ -523,6 +579,11 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             drawerScope.launch { drawerState.close() }
             closeAllPages()
             importIndexLauncher.launch(arrayOf("*/*"))
+          }
+          DrawerItem(Icons.Default.Upload, "Export index file") {
+            drawerScope.launch { drawerState.close() }
+            closeAllPages()
+            exportIndexLauncher.launch(exportIndexFileName)
           }
           DrawerItem(Icons.Default.Folder, "Manage folders") {
             drawerScope.launch { drawerState.close() }
@@ -590,9 +651,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             Column {
               Text("Media Search", fontWeight = FontWeight.Bold)
               Text(
-                text =
-                  if (canReadMedia) "$indexedCount of $totalCount indexed · ${viewModel.defaultAccelerator.label}"
-                  else "On-device photo search",
+                text = homeIndexingSummary,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -613,8 +672,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
           if (canReadMedia) {
             MediaTypeFilterRow(
-              selected = typeFilter,
-              onSelect = { viewModel.setMediaTypeFilter(it) },
+              selected = selectedFilters,
+              onToggle = viewModel::toggleMediaTypeFilter,
               modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 2.dp),
             )
           }
@@ -662,7 +721,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             } else if (shownResults.isEmpty() && !isSearching) {
               Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                  text = typeFilter.emptyMessage,
+                  text = filterEmptyMessage,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,
                 )
@@ -729,7 +788,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           visibleAssets.isEmpty() -> {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
               Text(
-                text = typeFilter.emptyMessage,
+                text = filterEmptyMessage,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
               )
@@ -780,9 +839,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         }
       }
 
-      // Bottom-hovered controls: the indexing pill floats right above the search bar, both
-      // overlaying the grid (Edge Gallery style). They slide away while selecting, and the whole
-      // stack rides above the keyboard.
+      // Bottom-hovered control: the search pill floats over the grid (Edge Gallery style). It
+      // slides away while selecting and rides above the keyboard.
       AnimatedVisibility(
         visible = !isSelectionMode,
         enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -795,21 +853,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 32.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          AnimatedVisibility(
-            visible = showIndexingCard,
-            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
-          ) {
-            IndexingProgressCard(
-              indexedCount = indexedCount,
-              totalCount = totalCount,
-              unavailableCount = unavailableCount,
-              isRunning = isIndexingRunning,
-              onPause = viewModel::pauseIndexing,
-              onResume = viewModel::resumeIndexing,
-              onShowUnavailable = { showUnavailableDetails = true },
-            )
-          }
           FloatingSearchBar(
             searchText = searchText,
             canReadMedia = canReadMedia,
@@ -907,6 +950,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       viewModel = viewModel,
       onDismiss = { showIndexes = false },
       onOpenDrawer = { drawerScope.launch { drawerState.open() } },
+      onExport = { exportIndexLauncher.launch(exportIndexFileName) },
     )
   }
 
@@ -1011,6 +1055,28 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       )
     }
 
+    val exported = exportStatus
+    if (exported != null) {
+      AlertDialog(
+        onDismissRequest = viewModel::clearIndexExportStatus,
+        title = {
+          Text(if (exported is IndexExportStatus.Success) "Index exported" else "Export failed")
+        },
+        text = {
+          Text(
+            when (exported) {
+              is IndexExportStatus.Success ->
+                "The index file is ready (${Formatter.formatShortFileSize(context, exported.sizeBytes)})."
+              is IndexExportStatus.Failure -> exported.message
+            }
+          )
+        },
+        confirmButton = {
+          TextButton(onClick = viewModel::clearIndexExportStatus) { Text("OK") }
+        },
+      )
+    }
+
     if (showUnavailableDetails) {
       // Only items that are still unindexed are listed, so the list shrinks again after a
       // successful retry.
@@ -1026,8 +1092,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         text = {
           Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
             Text(
-              "These items are left out of search for now. A later indexing run retries them " +
-                "automatically.",
+              "These items are left out of search. Automatic indexing skips them, so they won't " +
+                "start a run every time the app opens. Retry to try them again.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1047,6 +1113,18 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
+            }
+          }
+        },
+        dismissButton = {
+          if (failures.isNotEmpty()) {
+            TextButton(
+              onClick = {
+                showUnavailableDetails = false
+                viewModel.retryUnavailableAssets()
+              }
+            ) {
+              Text("Retry")
             }
           }
         },
@@ -1204,21 +1282,30 @@ private fun IndexingProgressCard(
   totalCount: Int,
   unavailableCount: Int,
   isRunning: Boolean,
+  hasPending: Boolean,
   onPause: () -> Unit,
   onResume: () -> Unit,
+  onRetryUnavailable: () -> Unit,
   onShowUnavailable: () -> Unit,
 ) {
   Surface(
     shape = RoundedCornerShape(20.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    shadowElevation = 6.dp,
+    // This card lives in the navigation drawer now, so it should read as a card rather than float
+    // above other content.
     modifier = Modifier.fillMaxWidth(),
   ) {
     Column(modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
           Text(
-            text = if (isRunning) "Indexing media…" else "Indexing paused",
+            text =
+              when {
+                isRunning -> "Indexing media…"
+                hasPending -> "Indexing paused"
+                unavailableCount > 0 -> "Some items couldn't be read"
+                else -> "Indexing complete"
+              },
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
           )
@@ -1237,11 +1324,20 @@ private fun IndexingProgressCard(
               else Modifier,
           )
         }
-        IconButton(onClick = if (isRunning) onPause else onResume) {
-          Icon(
-            imageVector = if (isRunning) Icons.Default.Pause else Icons.Default.PlayArrow,
-            contentDescription = if (isRunning) "Pause indexing" else "Resume indexing",
-          )
+        if (isRunning) {
+          IconButton(onClick = onPause) {
+            Icon(Icons.Default.Pause, contentDescription = "Pause indexing")
+          }
+        } else if (hasPending) {
+          IconButton(onClick = onResume) {
+            Icon(Icons.Default.PlayArrow, contentDescription = "Resume indexing")
+          }
+        } else if (unavailableCount > 0) {
+          // Nothing indexable is left; the only meaningful action is one explicit retry of the
+          // files automatic runs skip.
+          IconButton(onClick = onRetryUnavailable) {
+            Icon(Icons.Default.Refresh, contentDescription = "Retry unreadable items")
+          }
         }
       }
       Spacer(modifier = Modifier.height(4.dp))

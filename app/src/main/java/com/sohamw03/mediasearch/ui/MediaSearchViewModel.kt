@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexCatalog
+import com.sohamw03.mediasearch.data.IndexExporter
 import com.sohamw03.mediasearch.data.IndexImporter
 import com.sohamw03.mediasearch.data.IndexVersion
 import com.sohamw03.mediasearch.data.AppPreferences
@@ -127,6 +128,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
 
   /**
+   * True once the active index's record IDs have been read. Auto-indexing waits for this so a
+   * launch cannot mistake "the index hasn't loaded yet" for "nothing is indexed" and start a
+   * pointless worker run.
+   */
+  private val _isIndexReady = MutableStateFlow(false)
+  val isIndexReady: StateFlow<Boolean> = _isIndexReady.asStateFlow()
+
+  /**
    * Starts (or joins) creation of the shared retrieval service.
    *
    * Creation is asynchronous (opening the vector store touches disk). Callers that need the
@@ -146,6 +155,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         indexedIdsCollectJob =
           viewModelScope.launch { service.indexedIds.collect { _indexedIds.value = it } }
         service.loadFromDatabase()
+        _isIndexReady.value = true
         _indexStoreFallback.value = service.isUsingInMemoryStore
         // Warm the embedder off the main thread so the first text search doesn't pay the model
         // load. initializeEmbedder() is safe to call repeatedly and shared with the worker.
@@ -178,6 +188,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     serviceCreationJob?.cancel()
     serviceCreationJob = null
     retrievalService = null
+    _isIndexReady.value = false
     indexedIdsCollectJob?.cancel()
     indexedIdsCollectJob = null
   }
@@ -238,10 +249,28 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   // Indexing
   // ---------------------------------------------------------------------------------------------
 
+  private val _indexingPaused = MutableStateFlow(AppPreferences.indexingPaused(getApplication()))
+
+  /** Whether the user paused indexing. Survives process death, so opening the app won't resume it. */
+  val indexingPaused: StateFlow<Boolean> = _indexingPaused.asStateFlow()
+
+  private fun setIndexingPaused(paused: Boolean) {
+    if (_indexingPaused.value == paused) return
+    _indexingPaused.value = paused
+    AppPreferences.setIndexingPaused(getApplication(), paused)
+  }
+
   fun startIndexing(
     forceRestart: Boolean = false,
     trigger: String = MediaIndexingWorker.TRIGGER_AUTO,
+    resumePaused: Boolean = false,
   ) {
+    // Only an explicit Resume/Retry/Rebuild clears a user pause. Other callers (import, index
+    // switch, folder changes, auto-start) must not quietly undo it.
+    if (_indexingPaused.value) {
+      if (!resumePaused) return
+      setIndexingPaused(false)
+    }
     val modelPath = ModelStore.modelPathOrNull() ?: return
     MediaIndexingWorker.enqueue(
       context = getApplication<Application>(),
@@ -253,10 +282,20 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun pauseIndexing() {
+    setIndexingPaused(true)
+    MediaIndexingWorker.cancel(getApplication<Application>())
+  }
+
+  /**
+   * Stops the run because the "index in background" toggle is off. Unlike [pauseIndexing] this is
+   * not a user pause: coming back to the app resumes the run.
+   */
+  fun pauseIndexingForBackground() {
     MediaIndexingWorker.cancel(getApplication<Application>())
   }
 
   fun resumeIndexing() {
+    setIndexingPaused(false)
     startIndexing(trigger = MediaIndexingWorker.TRIGGER_RESUME)
   }
 
@@ -276,37 +315,51 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /**
-   * File-type filter (All/Photos/Videos/Audio) for the grids, persisted so the library opens on
-   * the same view it was left on.
+   * Selected file-type filters for the grids, persisted so the library opens on the same view it
+   * was left on. An empty set means "All".
    */
-  private val _mediaTypeFilter =
+  private val _mediaTypeFilters =
     MutableStateFlow(
       MediaTypeFilter.entries
-        .firstOrNull { it.name == AppPreferences.mediaTypeFilter(getApplication()) }
-        ?: MediaTypeFilter.All
+        .filter { it != MediaTypeFilter.All }
+        .filter { it.name in AppPreferences.mediaTypeFilters(getApplication()) }
+        .toSet()
     )
 
-  val mediaTypeFilter: StateFlow<MediaTypeFilter> = _mediaTypeFilter.asStateFlow()
+  val mediaTypeFilters: StateFlow<Set<MediaTypeFilter>> = _mediaTypeFilters.asStateFlow()
 
-  fun setMediaTypeFilter(filter: MediaTypeFilter) {
-    if (_mediaTypeFilter.value == filter) return
-    _mediaTypeFilter.value = filter
-    AppPreferences.setMediaTypeFilter(getApplication(), filter.name)
+  fun toggleMediaTypeFilter(filter: MediaTypeFilter) {
+    val current = _mediaTypeFilters.value
+    val next =
+      when (filter) {
+        MediaTypeFilter.All -> emptySet()
+        else -> {
+          val toggled = if (filter in current) current - filter else current + filter
+          // Selecting every concrete type is the same as "All"; collapse it so the All chip stays
+          // the single source of truth instead of leaving four chips all lit.
+          if (toggled.size == MediaTypeFilter.entries.count { it != MediaTypeFilter.All }) emptySet()
+          else toggled
+        }
+      }
+    if (next == current) return
+    _mediaTypeFilters.value = next
+    AppPreferences.setMediaTypeFilters(getApplication(), next.map { it.name }.toSet())
   }
 
   /**
-   * Starts indexing only when something is actually waiting to be indexed or retried. Used when
-   * the library changes, so maintenance actions like removals don't spin up a worker for a run
-   * that would find nothing to do (and flash the indexing card while doing it).
+   * Starts indexing only when something readable is actually waiting. Unreadable files are skipped
+   * here, so a handful of broken files can no longer start a full worker run (and a model load) on
+   * every launch; [retryUnavailableAssets] retries those on demand. Also waits for the index's own
+   * record IDs, so "still loading" is never mistaken for "nothing indexed".
    */
   fun startIndexingIfNeeded() {
+    if (_indexingPaused.value || !_isIndexReady.value) return
     val assets = _allAssets.value
     if (assets.isEmpty()) return
     val indexed = _indexedIds.value
     val unavailable = _unavailableIds.value
     val pending = assets.count { it.id !in indexed && it.id !in unavailable }
-    val retryable = assets.count { it.id !in indexed && it.id in unavailable }
-    if (pending == 0 && retryable == 0) return
+    if (pending == 0) return
     startIndexing()
   }
 
@@ -314,10 +367,18 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun clearAndRestartIndexing() {
     viewModelScope.launch {
       exitSelectionMode()
+      val app = getApplication<Application>()
       retrievalService?.deleteAllRecords()
       _indexedIds.value = emptySet()
+      MediaIndexingWorker.clearUnavailableIds(app)
+      _unavailableIds.value = emptySet()
+      _unavailableReasons.value = emptyMap()
       clearSearch()
-      startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_REBUILD)
+      startIndexing(
+        forceRestart = true,
+        trigger = MediaIndexingWorker.TRIGGER_REBUILD,
+        resumePaused = true,
+      )
     }
   }
 
@@ -338,8 +399,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   /**
    * Asset IDs the indexer tried but could not read (missing files, decode failures). They stay out
-   * of the "still to index" count so a single bad file can no longer pin the indexing card on
-   * screen forever; a later run retries them.
+   * of the "still to index" count and are skipped by automatic runs, so a few bad files cannot
+   * start a worker (and load the embedding model) on every launch. They are retried only when the
+   * user asks via [retryUnavailableAssets].
    */
   val unavailableIds: StateFlow<Set<String>> = _unavailableIds.asStateFlow()
 
@@ -353,6 +415,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val app = getApplication<Application>()
     _unavailableIds.value = MediaIndexingWorker.unavailableAssetIds(app)
     _unavailableReasons.value = MediaIndexingWorker.unavailableAssetReasons(app)
+  }
+
+  /**
+   * Forgets the remembered failures and starts one run that tries those files again. Replacing the
+   * queued work makes sure the worker reads the cleared failure list even if a run is in flight.
+   */
+  fun retryUnavailableAssets() {
+    val app = getApplication<Application>()
+    MediaIndexingWorker.clearUnavailableIds(app)
+    _unavailableIds.value = emptySet()
+    _unavailableReasons.value = emptyMap()
+    startIndexing(
+      forceRestart = true,
+      trigger = MediaIndexingWorker.TRIGGER_RETRY,
+      resumePaused = true,
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -386,6 +464,46 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Dismisses the import result report. */
   fun clearIndexImportStatus() {
     _indexImportStatus.value = null
+  }
+
+  private val _indexExportStatus = MutableStateFlow<IndexExportStatus?>(null)
+
+  /** Result of the most recent index export, for the UI to report; `null` when there is none. */
+  val indexExportStatus: StateFlow<IndexExportStatus?> = _indexExportStatus.asStateFlow()
+
+  /** Dismisses the export result report. */
+  fun clearIndexExportStatus() {
+    _indexExportStatus.value = null
+  }
+
+  /**
+   * Writes a consistent snapshot of the active index to [uri] and reports the result.
+   *
+   * The exporter snapshots the live database into a self-contained temp file first, so search and
+   * indexing can keep using the open database while the export is written.
+   */
+  fun exportIndexToUri(uri: Uri) {
+    if (_isIndexMaintenanceRunning.value) return
+    viewModelScope.launch {
+      _isIndexMaintenanceRunning.value = true
+      _indexExportStatus.value = null
+      try {
+        val result = IndexExporter.exportToUri(getApplication(), uri)
+        _indexExportStatus.value =
+          when (result) {
+            is IndexExporter.ExportResult.Success -> IndexExportStatus.Success(result.sizeBytes)
+            is IndexExporter.ExportResult.Failure -> IndexExportStatus.Failure(result.message)
+          }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not export index", e)
+        _indexExportStatus.value =
+          IndexExportStatus.Failure("Export failed: ${e.message ?: "unknown error"}")
+      } finally {
+        _isIndexMaintenanceRunning.value = false
+      }
+    }
   }
 
   /**
@@ -968,4 +1086,13 @@ sealed interface IndexImportStatus {
 
   /** Nothing was changed; [message] explains why. */
   data class Failure(val message: String) : IndexImportStatus
+}
+
+/** Outcome of an index file export, surfaced to the UI. */
+sealed interface IndexExportStatus {
+  /** The snapshot was written; [sizeBytes] is the exported file's size. */
+  data class Success(val sizeBytes: Long) : IndexExportStatus
+
+  /** No file was written; [message] explains why. */
+  data class Failure(val message: String) : IndexExportStatus
 }

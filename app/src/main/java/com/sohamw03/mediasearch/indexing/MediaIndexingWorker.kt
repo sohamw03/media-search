@@ -60,6 +60,8 @@ constructor(
   private var runReachedLibrary = false
   private val runFailedIds = linkedSetOf<String>()
   private val runFailedReasons = linkedMapOf<String, String>()
+  private val runAttemptedIds = linkedSetOf<String>()
+  private var runPreviouslyUnavailable: Set<String> = emptySet()
 
   init {
     ensureNotificationChannels()
@@ -156,14 +158,23 @@ constructor(
     val assetById = allAssets.associateBy { it.id }
     val allIds = allAssets.map { it.id }
     val indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
-    val unindexedIds = allIds.filter { !indexedSet.contains(it) }
+    // Files that already failed are skipped until the user explicitly retries them. Otherwise a
+    // handful of unreadable files would start a worker (and load the embedding model) on every
+    // launch. An ID that has since become indexed is dropped from the failure list.
+    runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - indexedSet
+    val unindexedIds =
+      allIds.filter { !indexedSet.contains(it) && it !in runPreviouslyUnavailable }
     val totalCount = allIds.size
     var processedCount = allIds.size - unindexedIds.size
     var addedCount = 0
     runReachedLibrary = true
 
     if (unindexedIds.isEmpty()) {
-      Log.d(TAG, "All ${allIds.size} photos already indexed; skipping background worker")
+      Log.d(
+        TAG,
+        "All readable media already indexed; skipping background worker " +
+          "(${runPreviouslyUnavailable.size} unreadable file(s) left alone)",
+      )
       setProgress(
         workDataOf(
           PROGRESS_KEY_PROCESSED to processedCount,
@@ -200,7 +211,8 @@ constructor(
 
     Log.d(
       TAG,
-      "Background indexing photos: $processedCount already indexed, ${unindexedIds.size} remaining",
+      "Background indexing media: $processedCount already indexed or unreadable, " +
+        "${unindexedIds.size} remaining",
     )
 
     setProgress(
@@ -246,6 +258,7 @@ constructor(
       if (isStopped) break
 
       try {
+        runAttemptedIds.add(id)
         val asset = assetById[id]
         if (asset == null) {
           Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
@@ -318,7 +331,12 @@ constructor(
       }
       // The scroll gate above already pauses during scrolling, so the old flat 100 ms sleep on
       // top of every item only stretched each run out (and kept the device warm for longer).
-      delay(if (MediaIndexingCoordinator.isScreenVisible) 20L else 5L)
+      // When the app is not visible, index slowly: this is the "keeps indexing while you're away"
+      // mode, where a sustained max-speed run is what makes the phone feel hot.
+      delay(
+        if (MediaIndexingCoordinator.isScreenVisible) FOREGROUND_ITEM_DELAY_MS
+        else BACKGROUND_ITEM_DELAY_MS
+      )
     }
     return addedCount
   }
@@ -326,7 +344,21 @@ constructor(
   /** Persists the ids that could not be indexed during this run, along with why. */
   private suspend fun flushRunBookkeeping() {
     if (!runReachedLibrary) return
-    persistUnavailableIds(applicationContext, runFailedIds, runFailedReasons)
+    // Read the current list rather than reusing the start-of-run snapshot: a Retry clears the
+    // preferences while the old worker is being cancelled, and writing the snapshot back here
+    // would resurrect the skipped failures and defeat the retry. Keep anything still present,
+    // remove IDs this run attempted, and refresh the reasons for anything that failed again.
+    val currentUnavailable = unavailableAssetIds(applicationContext)
+    val currentReasons = unavailableAssetReasons(applicationContext)
+    val remainingIds = (currentUnavailable - runAttemptedIds) + runFailedIds
+    val remainingReasons =
+      buildMap {
+        for (id in remainingIds) {
+          val reason = runFailedReasons[id] ?: currentReasons[id]
+          if (reason != null) put(id, reason)
+        }
+      }
+    persistUnavailableIds(applicationContext, remainingIds, remainingReasons)
   }
 
   /** Records that [id] could not be indexed, and why, for the post-run report. */
@@ -400,6 +432,13 @@ constructor(
     const val TRIGGER_REBUILD = "rebuild"
     const val TRIGGER_RESUME = "resume"
     const val TRIGGER_FOLDERS = "folders"
+    const val TRIGGER_RETRY = "retry"
+
+    /** Per-item pacing while the app is visible: fast enough to finish, slow enough to stay cool. */
+    private const val FOREGROUND_ITEM_DELAY_MS = 20L
+
+    /** Per-item pacing while the app is away. Background indexing must not run at full tilt. */
+    private const val BACKGROUND_ITEM_DELAY_MS = 100L
 
     private const val PREFS_NAME = "media_search_indexing_prefs"
     private const val KEY_UNAVAILABLE_IDS = "unavailable_asset_ids"
@@ -409,9 +448,9 @@ constructor(
     private const val MAX_FAILURE_REASON_CHARS = 200
 
     /**
-     * Asset IDs that could not be indexed during the latest run (missing files, decode failures).
-     * They are excluded from the "still to index" count so a single unreadable file cannot keep the
-     * indexing card alive forever; a later run retries them.
+     * Asset IDs that could not be indexed (missing files, decode failures). They are excluded from
+     * automatic runs so a few unreadable files cannot spin up the worker forever; the user can
+     * retry them explicitly.
      */
     fun unavailableAssetIds(context: Context): Set<String> =
       context
@@ -419,9 +458,19 @@ constructor(
         .getStringSet(KEY_UNAVAILABLE_IDS, emptySet())
         ?.toSet() ?: emptySet()
 
+    /** Forgets the remembered failures so the next run tries those assets again. */
+    fun clearUnavailableIds(context: Context) {
+      context
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .remove(KEY_UNAVAILABLE_IDS)
+        .remove(KEY_UNAVAILABLE_REASONS)
+        .apply()
+    }
+
     /**
-     * Why each asset in [unavailableAssetIds] failed, as reported by the latest run, so failures
-     * stay explainable even after the system log has rolled over.
+     * Why each asset in [unavailableAssetIds] failed, as reported by the run that last tried it,
+     * so failures stay explainable even after the system log has rolled over.
      */
     fun unavailableAssetReasons(context: Context): Map<String, String> {
       val raw =

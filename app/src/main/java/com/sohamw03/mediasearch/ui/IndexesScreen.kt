@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -72,6 +73,7 @@ fun IndexesScreen(
   viewModel: MediaSearchViewModel,
   onDismiss: () -> Unit,
   onOpenDrawer: () -> Unit,
+  onExport: () -> Unit,
 ) {
   val versions by viewModel.indexVersions.collectAsState()
   val activeId by viewModel.activeIndexVersionId.collectAsState()
@@ -122,6 +124,7 @@ fun IndexesScreen(
         MaintenanceActions(
           isBusy = isBusy,
           onAction = { pendingAction = it },
+          onExport = onExport,
         )
       }
 
@@ -264,6 +267,7 @@ fun IndexesScreen(
 private fun MaintenanceActions(
   isBusy: Boolean,
   onAction: (IndexMaintenanceAction) -> Unit,
+  onExport: () -> Unit,
 ) {
   Column {
     if (isBusy) {
@@ -293,6 +297,16 @@ private fun MaintenanceActions(
         Spacer(modifier = Modifier.width(6.dp))
         Text("Rebuild")
       }
+    }
+    Spacer(modifier = Modifier.height(8.dp))
+    OutlinedButton(
+      onClick = onExport,
+      enabled = !isBusy,
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
+      Spacer(modifier = Modifier.width(6.dp))
+      Text("Export active index")
     }
     Spacer(modifier = Modifier.height(8.dp))
     OutlinedButton(
