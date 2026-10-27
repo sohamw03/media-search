@@ -3,6 +3,7 @@ package com.sohamw03.mediasearch.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -24,15 +26,17 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,6 +51,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.sohamw03.mediasearch.data.IndexVersion
@@ -93,14 +99,7 @@ fun IndexesScreen(
     topBar = {
       TopAppBar(
         title = {
-          Column {
-            Text("Indexes", fontWeight = FontWeight.Bold)
-            Text(
-              text = "Pick an index to search and continue from",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+          Text("Indexes", fontWeight = FontWeight.Bold)
         },
         navigationIcon = {
           IconButton(onClick = onOpenDrawer) {
@@ -269,52 +268,149 @@ private fun MaintenanceActions(
   onAction: (IndexMaintenanceAction) -> Unit,
   onExport: () -> Unit,
 ) {
-  Column {
-    if (isBusy) {
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
-        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+  Surface(
+    shape = RoundedCornerShape(24.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+          imageVector = Icons.Outlined.Tune,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(20.dp),
+        )
         Spacer(modifier = Modifier.width(10.dp))
-        Text("Working…", style = MaterialTheme.typography.bodySmall)
+        Text(
+          text = "Index tools",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier.weight(1f),
+        )
+        if (isBusy) {
+          CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+        }
       }
-      LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp))
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      Button(
+
+      if (isBusy) {
+        Spacer(modifier = Modifier.height(10.dp))
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+      }
+      Spacer(modifier = Modifier.height(6.dp))
+
+      // Ordered by how much they change the library: bring one in, take a copy out, rebuild the
+      // vectors, then the destructive reset. Each row carries the matching M3 color role.
+      IndexActionRow(
+        icon = Icons.Default.Download,
+        title = "Import index",
+        supporting = "Add a .db from another device",
+        actionLabel = "Import",
         onClick = { onAction(IndexMaintenanceAction.IMPORT) },
+        iconContainer = MaterialTheme.colorScheme.primaryContainer,
+        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+        buttonContainer = MaterialTheme.colorScheme.primary,
+        buttonContent = MaterialTheme.colorScheme.onPrimary,
         enabled = !isBusy,
-        modifier = Modifier.weight(1f),
-      ) {
-        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text("Import file")
-      }
-      OutlinedButton(
+      )
+      ActionDivider()
+      IndexActionRow(
+        icon = Icons.Default.Upload,
+        title = "Export active index",
+        supporting = "Save a copy of the one you're using",
+        actionLabel = "Export",
+        onClick = onExport,
+        iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+        iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+        buttonContainer = MaterialTheme.colorScheme.secondaryContainer,
+        buttonContent = MaterialTheme.colorScheme.onSecondaryContainer,
+        enabled = !isBusy,
+      )
+      ActionDivider()
+      IndexActionRow(
+        icon = Icons.Default.Refresh,
+        title = "Rebuild index",
+        supporting = "Embed every item again",
+        actionLabel = "Rebuild",
         onClick = { onAction(IndexMaintenanceAction.REBUILD) },
+        iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
+        iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
+        buttonContainer = MaterialTheme.colorScheme.tertiaryContainer,
+        buttonContent = MaterialTheme.colorScheme.onTertiaryContainer,
         enabled = !isBusy,
-        modifier = Modifier.weight(1f),
-      ) {
-        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text("Rebuild")
+      )
+      ActionDivider()
+      IndexActionRow(
+        icon = Icons.Default.Delete,
+        title = "Delete active index",
+        supporting = "Start over with an empty index",
+        actionLabel = "Delete",
+        onClick = { onAction(IndexMaintenanceAction.DELETE_DATA) },
+        iconContainer = MaterialTheme.colorScheme.errorContainer,
+        iconTint = MaterialTheme.colorScheme.onErrorContainer,
+        buttonContainer = MaterialTheme.colorScheme.errorContainer,
+        buttonContent = MaterialTheme.colorScheme.onErrorContainer,
+        enabled = !isBusy,
+      )
+    }
+  }
+}
+
+@Composable
+private fun ActionDivider() {
+  HorizontalDivider(
+    modifier = Modifier.padding(start = 52.dp),
+    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+  )
+}
+
+@Composable
+private fun IndexActionRow(
+  icon: ImageVector,
+  title: String,
+  supporting: String,
+  actionLabel: String,
+  onClick: () -> Unit,
+  iconContainer: Color,
+  iconTint: Color,
+  buttonContainer: Color,
+  buttonContent: Color,
+  enabled: Boolean,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Surface(shape = CircleShape, color = iconContainer, modifier = Modifier.size(40.dp)) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
       }
     }
-    Spacer(modifier = Modifier.height(8.dp))
-    OutlinedButton(
-      onClick = onExport,
-      enabled = !isBusy,
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
-      Spacer(modifier = Modifier.width(6.dp))
-      Text("Export active index")
+    Spacer(modifier = Modifier.width(12.dp))
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Medium,
+      )
+      Text(
+        text = supporting,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
-    Spacer(modifier = Modifier.height(8.dp))
-    OutlinedButton(
-      onClick = { onAction(IndexMaintenanceAction.DELETE_DATA) },
-      enabled = !isBusy,
-      modifier = Modifier.fillMaxWidth(),
+    Spacer(modifier = Modifier.width(8.dp))
+    Button(
+      onClick = onClick,
+      enabled = enabled,
+      colors =
+        ButtonDefaults.buttonColors(
+          containerColor = buttonContainer,
+          contentColor = buttonContent,
+        ),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
-      Text("Delete active index")
+      Text(actionLabel, style = MaterialTheme.typography.labelLarge)
     }
   }
 }

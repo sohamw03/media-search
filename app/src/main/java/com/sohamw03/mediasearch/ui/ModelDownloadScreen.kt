@@ -37,6 +37,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ fun ModelDownloadScreen(
   status: ModelStore.Status,
   accelerator: Accelerator,
   onDownload: () -> Unit,
+  onDelete: () -> Unit,
 ) {
   Column(
     modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
@@ -133,6 +135,36 @@ fun ModelDownloadScreen(
             }
           }
 
+          is ModelStore.Status.Partial -> {
+            val fraction =
+              if (status.total > 0) (status.received.toFloat() / status.total).coerceIn(0f, 1f)
+              else 0f
+            LinearProgressIndicator(
+              progress = { fraction },
+              modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+              text =
+                String.format(
+                  Locale.US,
+                  "Download paused at %.0f%% (%d / %d MB)",
+                  fraction * 100,
+                  status.received / (1024 * 1024),
+                  status.total / (1024 * 1024),
+                ),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(onClick = onDownload, modifier = Modifier.fillMaxWidth()) {
+              Text("Resume download")
+            }
+            TextButton(onClick = onDelete, modifier = Modifier.fillMaxWidth()) {
+              Text("Delete partial download")
+            }
+          }
+
           is ModelStore.Status.Downloading -> {
             val fraction =
               if (status.total > 0) (status.received.toFloat() / status.total).coerceIn(0f, 1f)
@@ -174,6 +206,9 @@ fun ModelDownloadScreen(
             Spacer(modifier = Modifier.height(12.dp))
             Button(onClick = onDownload, modifier = Modifier.fillMaxWidth()) {
               Text("Retry download")
+            }
+            TextButton(onClick = onDelete, modifier = Modifier.fillMaxWidth()) {
+              Text("Delete partial download")
             }
           }
 

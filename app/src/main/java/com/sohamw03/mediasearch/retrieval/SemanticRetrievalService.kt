@@ -533,6 +533,13 @@ open class SemanticRetrievalService(
       }
       _indexedIds.value = emptySet()
     }
+    // The in-memory copy is authoritative for search, so clearing the store alone would keep
+    // matching the deleted rows until the process restarts.
+    memoryIndexMutex.withLock {
+      memoryRecords = emptyList()
+      memoryRecordIds = emptySet()
+      memoryIndexReady = false
+    }
   }
 
   /**
@@ -552,7 +559,23 @@ open class SemanticRetrievalService(
       if (matches.isEmpty()) return@withContext 0
       deleteIdsBlocking(matches)
       _indexedIds.update { it - matches.toSet() }
+      forgetMemoryRecords(matches.toSet())
       matches.size
+    }
+  }
+
+  /**
+   * Removes [ids] from the in-memory search copy.
+   *
+   * Without this a delete only updated [indexedIds]; if the same ID was re-indexed before the next
+   * query, the memory diff saw no change and kept serving the pre-delete embedding.
+   */
+  private suspend fun forgetMemoryRecords(ids: Set<String>) {
+    if (ids.isEmpty()) return
+    memoryIndexMutex.withLock {
+      if (memoryRecords.isEmpty() && memoryRecordIds.isEmpty()) return@withLock
+      memoryRecords = memoryRecords.filterNot { it.id in ids }
+      memoryRecordIds = memoryRecordIds - ids
     }
   }
 
@@ -617,9 +640,12 @@ open class SemanticRetrievalService(
             }
           }
         }
+        // `missing` also covers a re-embedded ID whose old copy was not eagerly forgotten; drop
+        // the stale entry before appending the fresh one so it cannot win a query by accident.
+        val superseded = missing
         val kept =
-          if (removed.isEmpty()) memoryRecords
-          else memoryRecords.filterNot { it.id in removed }
+          if (removed.isEmpty() && superseded.isEmpty()) memoryRecords
+          else memoryRecords.filterNot { it.id in removed || it.id in superseded }
         memoryRecords = if (additions.isEmpty()) kept else kept + additions
         // Latch only the IDs the store actually returned, so a row a concurrent write has not
         // committed yet is retried by the next query instead of being marked as loaded.
@@ -716,9 +742,13 @@ open class SemanticRetrievalService(
     limit: Int,
     metadataFilter: Map<String, String> = emptyMap(),
   ): List<SemanticRetrievalResult> {
+    // Trim at the boundary too: surrounding whitespace must never produce a different embedding,
+    // even if a future caller forgets to normalize its input.
+    val normalizedQuery = queryText.trim()
+    if (normalizedQuery.isEmpty()) return emptyList()
     if (metadataFilter.isEmpty()) {
       val startedAt = System.nanoTime()
-      val queryVec = withContext(ioDispatcher) { generateEmbeddingForText(queryText) }
+      val queryVec = withContext(ioDispatcher) { generateEmbeddingForText(normalizedQuery) }
       return searchMemory(queryVec, limit).also {
         Log.d(
           TAG,
@@ -732,7 +762,7 @@ open class SemanticRetrievalService(
     return withContext(ioDispatcher) {
       val startedAt = System.nanoTime()
       val encodedFilter = encodeMetadataForStore(metadataFilter)
-      val queryVec = generateEmbeddingForText(queryText)
+      val queryVec = generateEmbeddingForText(normalizedQuery)
       vectorStore
         .search(queryVec, limit, encodedFilter)
         .map { record ->

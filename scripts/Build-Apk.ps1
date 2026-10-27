@@ -15,12 +15,17 @@
 .EXAMPLE
   .\scripts\Build-Apk.ps1
   .\scripts\Build-Apk.ps1 -Task ":app:assembleRelease" -Label "media-search-release"
+
+.EXAMPLE
+  # Emulator build with the x86/x86_64 libraries (phone builds stay ARM-only)
+  .\scripts\Build-Apk.ps1 -IncludeEmulatorAbis -Label "media-search-debug-x86"
 #>
 [CmdletBinding()]
 param(
   [string]$Task = ":app:assembleDebug",
   [string]$Label = "media-search-debug",
-  [string]$CodespaceName = "media-search"
+  [string]$CodespaceName = "media-search",
+  [switch]$IncludeEmulatorAbis
 )
 
 $ErrorActionPreference = "Stop"
@@ -110,7 +115,8 @@ if (Test-Path $keystore) {
 }
 
 # 2. build (chmod first: fresh clones sometimes lose gradlew's exec bit)
-$buildCmd = "cd " + (Shq $RemoteRepo) + " && chmod +x gradlew && ./gradlew $Task --console=plain 2>&1; echo `"__EXIT__`$?`""
+$extraArgs = if ($IncludeEmulatorAbis) { " -PmediaSearchIncludeEmulatorAbis=true" } else { "" }
+$buildCmd = "cd " + (Shq $RemoteRepo) + " && chmod +x gradlew && ./gradlew $Task$extraArgs --console=plain 2>&1; echo `"__EXIT__`$?`""
 $started = Get-Date
 $b = Invoke-Cs $csName $buildCmd
 $secs = ((Get-Date) - $started).TotalSeconds.ToString("0.0")

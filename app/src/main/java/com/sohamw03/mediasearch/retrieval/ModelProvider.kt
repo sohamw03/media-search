@@ -123,6 +123,25 @@ object ModelProvider {
     }
   }
 
+  /**
+   * Closes one service and drops it from the cache.
+   *
+   * Used by a ViewModel being cleared: [closeServices] is global and would also close a service a
+   * running worker or another screen still needs.
+   */
+  fun releaseService(service: SemanticRetrievalService) {
+    for ((key, services) in serviceCache) {
+      if (services.remove(service) && services.isEmpty()) {
+        serviceCache.remove(key, services)
+      }
+    }
+    try {
+      service.close()
+    } catch (e: Exception) {
+      Log.w(TAG, "Error closing SemanticRetrievalService: ${e.message}")
+    }
+  }
+
   /** Closes and clears all cached services and embedders. */
   fun clear() {
     closeServices()

@@ -54,12 +54,23 @@ object ModelStore {
     "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/" +
       "$HF_COMMIT/$MODEL_FILE_NAME"
 
+  /** HTTP 416, which a resume request past the end of the file receives. */
+  private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+
   /** Model lifecycle state observed by the UI. */
   sealed interface Status {
     /** No model file and no partial download on disk. */
     data object Missing : Status
 
-    /** A partial download exists; [received]/[total] drive the progress UI when downloading. */
+    /**
+     * Bytes left by an interrupted download, with no download running.
+     *
+     * This is distinct from [Downloading] so the screen can offer Resume/Delete instead of
+     * showing a progress bar that never moves after a process restart.
+     */
+    data class Partial(val received: Long, val total: Long) : Status
+
+    /** A download is running; [received]/[total] drive the progress UI. */
     data class Downloading(val received: Long, val total: Long) : Status
 
     /** The model file is present and matches the expected size. */
@@ -97,17 +108,26 @@ object ModelStore {
   fun refresh() {
     if (!::appContext.isInitialized) return
     val file = modelFile()
+    val partial = partialFile()
     _status.value =
       when {
         file.exists() && file.length() == MODEL_TOTAL_BYTES -> Status.Ready(file.absolutePath)
         file.exists() -> Status.Error("Model file has unexpected size ${file.length()} bytes")
-        else -> {
-          val partial = partialFile().length()
-          if (partial > 0) {
-            Status.Downloading(received = partial, total = MODEL_TOTAL_BYTES)
+        partial.length() == MODEL_TOTAL_BYTES -> {
+          // The bytes are all there but the rename did not finish (process death, full target).
+          // Promote instead of asking the server to resume from the end, which answers HTTP 416.
+          if (partial.renameTo(file)) {
+            Status.Ready(file.absolutePath)
           } else {
-            Status.Missing
+            Status.Partial(partial.length(), MODEL_TOTAL_BYTES)
           }
+        }
+        partial.length() > 0 && partial.length() < MODEL_TOTAL_BYTES ->
+          Status.Partial(partial.length(), MODEL_TOTAL_BYTES)
+        else -> {
+          // Zero-byte or oversized leftovers cannot be resumed.
+          if (partial.exists()) partial.delete()
+          Status.Missing
         }
       }
   }
@@ -131,11 +151,21 @@ object ModelStore {
           _status.value = Status.Ready(target.absolutePath)
           return@withLock
         }
+        // A wrong-size target makes renameTo fail at the end of the download.
+        if (target.exists()) target.delete()
 
         var existing = partial.length()
         if (existing > MODEL_TOTAL_BYTES) {
           partial.delete()
           existing = 0
+        }
+        if (existing == MODEL_TOTAL_BYTES) {
+          // Every byte arrived but the rename was interrupted in an earlier attempt.
+          if (partial.renameTo(target)) {
+            _status.value = Status.Ready(target.absolutePath)
+            return@withLock
+          }
+          throw IllegalStateException("Could not move completed download into place")
         }
         Log.d(TAG, "Downloading model to ${target.absolutePath} (resume at $existing bytes)")
 
@@ -149,12 +179,34 @@ object ModelStore {
           connection.connect()
 
           val code = connection.responseCode
+          if (code == HTTP_RANGE_NOT_SATISFIABLE) {
+            // The server has nothing at or after the requested offset. Keeping the file would make
+            // every retry repeat the 416, so drop the unusable resume point.
+            connection.disconnect()
+            partial.delete()
+            throw IllegalStateException(
+              "The server rejected the saved download position; partial download removed",
+            )
+          }
           if (code !in intArrayOf(200, 206)) {
             throw IllegalStateException("HTTP $code from model host")
           }
 
           // A 200 means the server ignored our Range header: start over.
           val append = code == 206 && existing > 0
+          if (code == 206) {
+            // Trust but verify: a provider that resumes at a different offset would splice two
+            // different parts of the file together and the size check would still pass.
+            val serverStart = parseContentRangeStart(connection.getHeaderField("Content-Range"))
+            val expectedStart = if (append) existing else 0L
+            if (serverStart == null || serverStart != expectedStart) {
+              connection.disconnect()
+              partial.delete()
+              throw IllegalStateException(
+                "The server resumed at offset ${serverStart ?: "unknown"} instead of $expectedStart",
+              )
+            }
+          }
           var received = if (append) existing else 0L
           if (!append && partial.exists()) {
             partial.delete()
@@ -163,24 +215,32 @@ object ModelStore {
           _status.value = Status.Downloading(received = received, total = MODEL_TOTAL_BYTES)
 
           connection.inputStream.use { input ->
-            FileOutputStream(partial, append).use { output ->
-              val buffer = ByteArray(1 shl 20) // 1 MiB
-              var lastEmit = 0L
-              while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                output.write(buffer, 0, read)
-                received += read
-                val now = System.currentTimeMillis()
-                if (now - lastEmit > 100 || received >= MODEL_TOTAL_BYTES) {
-                  lastEmit = now
-                  _status.value =
-                    Status.Downloading(received = received, total = MODEL_TOTAL_BYTES)
+            try {
+              FileOutputStream(partial, append).use { output ->
+                val buffer = ByteArray(1 shl 20) // 1 MiB
+                var lastEmit = 0L
+                while (true) {
+                  val read = input.read(buffer)
+                  if (read < 0) break
+                  output.write(buffer, 0, read)
+                  received += read
+                  if (received > MODEL_TOTAL_BYTES) {
+                    throw IllegalStateException(
+                      "The model host sent more data than the expected $MODEL_TOTAL_BYTES bytes",
+                    )
+                  }
+                  val now = System.currentTimeMillis()
+                  if (now - lastEmit > 100 || received >= MODEL_TOTAL_BYTES) {
+                    lastEmit = now
+                    _status.value =
+                      Status.Downloading(received = received, total = MODEL_TOTAL_BYTES)
+                  }
                 }
               }
+            } finally {
+              connection.disconnect()
             }
           }
-          connection.disconnect()
 
           if (partial.length() != MODEL_TOTAL_BYTES) {
             throw IllegalStateException(
@@ -199,6 +259,17 @@ object ModelStore {
         }
       }
     }
+
+  /** Parses the first byte position out of a `Content-Range: bytes 123-456/789` header. */
+  private fun parseContentRangeStart(header: String?): Long? {
+    val value = header?.trim() ?: return null
+    if (!value.startsWith("bytes ", ignoreCase = true)) return null
+    return value
+      .substringAfter(' ')
+      .substringBefore('-')
+      .trim()
+      .toLongOrNull()
+  }
 
   /** Deletes the model and any partial download. */
   suspend fun delete() =

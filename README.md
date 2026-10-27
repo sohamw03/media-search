@@ -2,7 +2,7 @@
 
 A standalone Android app that turns your library into a semantic search index — entirely
 on-device. Type words, pick a similar photo, or point your camera at something, and Media Search
-finds matching photos, videos, and audio.
+finds matching photos, videos, audio, and documents.
 
 This app is extracted and adapted from the **Smart Album** feature of
 [Google AI Edge Gallery](https://github.com/google-ai-edge/gallery) (Apache License 2.0). The
@@ -19,6 +19,10 @@ repository; reused files in this project keep their original license headers.
 - **Audio files** — embedded from decoded audio (16 kHz PCM windows sampled across the track), so
   they show up in text search and find-similar alongside photos and videos, and play in the
   built-in viewer. Soundtracks inside videos are never indexed.
+- **Documents** — PDF, DOCX, XLSX, TXT, Markdown, and JSON sources feed the same index, so
+  documents appear in text search and obey the file-type filters. PDFs use the first ten pages
+  (scanned pages are indexed as page images, without OCR), and documents open in your device's
+  viewer.
 - **Importable index** — the app doesn't ship an index. If you already have a vector database
   generated with this exact model (e.g. moved over from another install), import it from the
   overflow menu or the Index history screen and those items are searchable immediately with no
@@ -53,7 +57,7 @@ repository; reused files in this project keep their original license headers.
 | Device photo library access (MediaStore, thumbnails, video keyframes) | `.../photolibrary/PhotoLibraryService.kt` |
 | Audio decoding (16 kHz mono PCM windows for embedding) | `.../photolibrary/AudioFileExtractor.kt` |
 | Background indexing (WorkManager foreground worker) | `.../indexing/MediaIndexingWorker.kt` |
-| Compose UI (library grid, search results, camera search, media viewer, index history, folder manager) | `.../ui/` |
+| Compose UI (library grid, search results, camera search, media viewer, index history, media sources) | `.../ui/` |
 
 Embeddings are 768-dimensional float vectors, L2-normalized, stored as MediaPipe records
 (`VF32` blob format) in `files/index/media_search_vectors.db`.
@@ -73,6 +77,21 @@ codespace over `gh codespace ssh`, runs Gradle there, and pulls the APK back to 
 ```powershell
 .\scripts\Build-Apk.ps1                 # debug APK
 .\scripts\Build-Apk.ps1 -Task ":app:assembleRelease" -Label "media-search-release"
+.\scripts\Build-Apk.ps1 -IncludeEmulatorAbis -Label "media-search-debug-x86"   # x86 emulator
+```
+
+Debug builds stay unminified for fast iteration. Release builds run R8 with code and resource
+shrinking, optimization, and obfuscation. Normal debug and release APKs are ARM-only
+(`arm64-v8a`, `armeabi-v7a`), which keeps them about 81 MB smaller. Add `-IncludeEmulatorAbis`
+(wrapping `-PmediaSearchIncludeEmulatorAbis=true`) to include `x86`/`x86_64` for an emulator demo.
+
+For a local Linux build without a Codespace, `scripts/Build-Apk-Wslc.ps1` builds in an Arch Linux
+container through WSLc. The first run creates a reusable builder image; later runs reuse it and a
+named Gradle cache volume, and the APK lands in `dist/` under the same labels:
+
+```powershell
+.\scripts\Build-Apk-Wslc.ps1
+.\scripts\Build-Apk-Wslc.ps1 -Task ":app:assembleRelease" -Label "media-search-release"
 ```
 
 ## The model

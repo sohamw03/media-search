@@ -7,6 +7,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.coroutines.coroutineContext
@@ -302,11 +303,8 @@ private constructor(
      * Opens the audio track of [asset], or returns null when the track cannot be opened (no
      * audio track, no usable decoder, or unreadable file).
      */
-    fun createOrNull(context: Context, asset: PhotoAsset): AudioFileExtractor? {
-      var extractor: MediaExtractor? = null
-      var codec: MediaCodec? = null
-      try {
-        val mediaExtractor = MediaExtractor()
+    fun createOrNull(context: Context, asset: PhotoAsset): AudioFileExtractor? =
+      createOrNull(asset.id) { mediaExtractor ->
         val uri = asset.contentUri
         when {
           uri.scheme == "content" -> mediaExtractor.setDataSource(context, uri, null)
@@ -315,12 +313,39 @@ private constructor(
           asset.filePath.isNotBlank() -> mediaExtractor.setDataSource(asset.filePath)
           else -> mediaExtractor.setDataSource(context, uri, null)
         }
+      }
+
+    /**
+     * Opens [file] under [label], used for containers that had to be rebuilt into a plain file in
+     * the cache before the platform extractor could read them.
+     */
+    fun createOrNull(file: File, label: String): AudioFileExtractor? =
+      createOrNull(label) { it.setDataSource(file.absolutePath) }
+
+    private inline fun createOrNull(
+      label: String,
+      open: (MediaExtractor) -> Unit,
+    ): AudioFileExtractor? {
+      var extractor: MediaExtractor? = null
+      var codec: MediaCodec? = null
+      try {
+        val mediaExtractor = MediaExtractor()
+        open(mediaExtractor)
         extractor = mediaExtractor
 
         var trackIndex = -1
         var trackMime = ""
         for (i in 0 until mediaExtractor.trackCount) {
-          val mime = mediaExtractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+          // A track whose sample entry the platform cannot describe (for example FLAC inside a
+          // fragmented MP4) throws here instead of reporting an unknown MIME type.
+          val format =
+            try {
+              mediaExtractor.getTrackFormat(i)
+            } catch (e: IllegalArgumentException) {
+              Log.w(TAG, "Track $i of $label has no readable format", e)
+              continue
+            }
+          val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
           if (mime.startsWith("audio/")) {
             trackIndex = i
             trackMime = mime
@@ -328,7 +353,7 @@ private constructor(
           }
         }
         if (trackIndex < 0) {
-          Log.i(TAG, "No audio track in ${asset.id}")
+          Log.i(TAG, "No audio track in $label")
           mediaExtractor.release()
           return null
         }
@@ -347,7 +372,7 @@ private constructor(
             0
           }
         if (sampleRate <= 0 || channels <= 0) {
-          Log.w(TAG, "Audio track of ${asset.id} declares no sample rate or channel count")
+          Log.w(TAG, "Audio track of $label declares no sample rate or channel count")
           mediaExtractor.release()
           return null
         }
@@ -359,7 +384,7 @@ private constructor(
         decoder.start()
         return AudioFileExtractor(mediaExtractor, decoder, sampleRate, channels)
       } catch (e: Exception) {
-        Log.w(TAG, "Failed to open the audio track of ${asset.id}", e)
+        Log.w(TAG, "Failed to open the audio track of $label", e)
         try {
           codec?.release()
         } catch (releaseError: Exception) {

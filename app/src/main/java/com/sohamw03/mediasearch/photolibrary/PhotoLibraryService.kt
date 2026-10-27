@@ -14,6 +14,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.util.LruCache
 import android.util.Size
+import com.sohamw03.mediasearch.common.ImageUtils
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -46,6 +47,10 @@ private const val MAX_VIDEO_KEYFRAMES = 14
  * tokens including its markers) is the longest window that reliably fits a single embedding call.
  */
 private const val AUDIO_WINDOW_MS = 8_000L
+
+/** Shown for audio the platform cannot decode, so the drawer can explain why retrying won't help. */
+private const val UNREADABLE_AUDIO_REASON =
+  "No readable audio track (the device decoder can't open this container)"
 /** Audio up to this length uses the covering plan instead of the sparser sampled one. */
 private const val AUDIO_FULL_COVERAGE_MAX_MS = 5 * 60_000L
 /**
@@ -79,12 +84,29 @@ data class PhotoAsset(
   val isVideo: Boolean = false,
   val isAudio: Boolean = false,
   val durationMs: Long? = null,
+  /** MediaStore DATE_MODIFIED, used with [sizeBytes] to detect in-place edits. */
+  val dateModified: Long = 0L,
   /** Absolute file path reported by MediaStore, when available. */
   val filePath: String = "",
-)
+) {
+  /** Cheap fingerprint for deciding whether an already-indexed asset needs re-embedding. */
+  val fingerprint: String
+    get() = "$dateModified:$sizeBytes"
+}
 
 /** One decoded slice of an audio file, plus where in the file it sits. */
 data class AudioWindow(val startMs: Long, val endMs: Long, val samples: ShortArray)
+
+/**
+ * The outcome of decoding an audio file.
+ *
+ * [failureReason] explains an empty [windows] list when the file itself is the problem, so the
+ * unreadable-items list can say more than "couldn't be read".
+ */
+data class AudioLoadResult(
+  val windows: List<AudioWindow> = emptyList(),
+  val failureReason: String? = null,
+)
 
 /** A device media folder (MediaStore "bucket") with its asset counts. */
 data class MediaBucket(
@@ -124,6 +146,17 @@ interface PhotoLibraryService {
     loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
 
   /**
+   * Encodes representative frames for indexing, releasing each video frame as soon as it is
+   * encoded.
+   *
+   * Encoding all keyframes while every bitmap is still alive doubled the peak memory of a long
+   * clip (one 1024 px bitmap plus a 32-bit TGA buffer per frame). Implementations that extract
+   * frames return buffers they own; the default only reads bitmaps.
+   */
+  suspend fun loadKeyframeImages(asset: PhotoAsset, targetDimension: Int = 1024): List<ByteArray> =
+    loadKeyframes(asset, targetDimension).map { ImageUtils.encodeTga(it) }
+
+  /**
    * Loads the audio windows to embed for [asset], as 16 kHz mono PCM.
    *
    * Tracks up to five minutes get their windows spread evenly with a budget of
@@ -132,7 +165,7 @@ interface PhotoLibraryService {
    * are dropped, so the result may be shorter than the plan and is empty when nothing audible
    * could be decoded.
    */
-  suspend fun loadAudioWindows(asset: PhotoAsset): List<AudioWindow> = emptyList()
+  suspend fun loadAudioWindows(asset: PhotoAsset): AudioLoadResult = AudioLoadResult()
 
   /** Fetches the total count of MediaStore assets on the device. */
   suspend fun fetchMediaStoreAssetCount(): Int
@@ -572,6 +605,7 @@ class DefaultPhotoLibraryService(
               arrayOf(
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.DATE_MODIFIED,
                 MediaStore.Images.Media.SIZE,
                 MediaStore.Images.Media.DISPLAY_NAME,
                 MediaStore.Images.Media.DATA,
@@ -610,6 +644,7 @@ class DefaultPhotoLibraryService(
               arrayOf(
                 MediaStore.Video.Media._ID,
                 MediaStore.Video.Media.DATE_TAKEN,
+                MediaStore.Video.Media.DATE_MODIFIED,
                 MediaStore.Video.Media.SIZE,
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.DURATION,
@@ -651,6 +686,7 @@ class DefaultPhotoLibraryService(
               arrayOf(
                 MediaStore.Audio.Media._ID,
                 MediaStore.Audio.Media.DATE_ADDED,
+                MediaStore.Audio.Media.DATE_MODIFIED,
                 MediaStore.Audio.Media.SIZE,
                 MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.DURATION,
@@ -726,6 +762,7 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.MEDIA_TYPE,
           MediaStore.Files.FileColumns.DATE_TAKEN,
           MediaStore.Files.FileColumns.DATE_ADDED,
+          MediaStore.Files.FileColumns.DATE_MODIFIED,
           MediaStore.Files.FileColumns.SIZE,
           MediaStore.Files.FileColumns.DISPLAY_NAME,
           MediaStore.Files.FileColumns.DURATION,
@@ -751,6 +788,7 @@ class DefaultPhotoLibraryService(
             val typeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
             val dateCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
             val dateAddedCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_ADDED)
+            val dateModifiedCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
             val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
             val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
             val durCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DURATION)
@@ -791,6 +829,8 @@ class DefaultPhotoLibraryService(
                 }
               val dateTaken = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
               val dateAdded = if (dateAddedCol >= 0) cursor.getLong(dateAddedCol) else 0L
+              val dateModified =
+                if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L
               val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
               val displayName =
                 if (nameCol >= 0) {
@@ -815,6 +855,7 @@ class DefaultPhotoLibraryService(
                   isVideo = isVideo,
                   isAudio = isAudio,
                   durationMs = durationMs,
+                  dateModified = dateModified,
                   filePath = filePath,
                 )
               assetCache[id] = asset
@@ -833,6 +874,7 @@ class DefaultPhotoLibraryService(
               arrayOf(
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.DATE_MODIFIED,
                 MediaStore.Images.Media.SIZE,
                 MediaStore.Images.Media.DISPLAY_NAME,
                 MediaStore.Images.Media.BUCKET_ID,
@@ -845,6 +887,7 @@ class DefaultPhotoLibraryService(
             ?.use { cursor ->
               val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
               val dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+              val dateModifiedCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
               val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
               val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
               val bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
@@ -871,6 +914,8 @@ class DefaultPhotoLibraryService(
                     displayName =
                       if (nameCol >= 0) cursor.getString(nameCol) ?: "Photo $id" else "Photo $id",
                     isVideo = false,
+                    dateModified =
+                      if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L,
                     filePath =
                       if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: ""
                       else "",
@@ -889,6 +934,7 @@ class DefaultPhotoLibraryService(
               arrayOf(
                 MediaStore.Video.Media._ID,
                 MediaStore.Video.Media.DATE_TAKEN,
+                MediaStore.Video.Media.DATE_MODIFIED,
                 MediaStore.Video.Media.SIZE,
                 MediaStore.Video.Media.DISPLAY_NAME,
                 MediaStore.Video.Media.DURATION,
@@ -902,6 +948,7 @@ class DefaultPhotoLibraryService(
             ?.use { cursor ->
               val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
               val dateCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
+              val dateModifiedCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
               val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
               val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
               val durCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
@@ -931,6 +978,8 @@ class DefaultPhotoLibraryService(
                     isVideo = true,
                     durationMs =
                       if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else null,
+                    dateModified =
+                      if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L,
                     filePath =
                       if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: ""
                       else "",
@@ -949,6 +998,7 @@ class DefaultPhotoLibraryService(
               arrayOf(
                 MediaStore.Audio.Media._ID,
                 MediaStore.Audio.Media.DATE_ADDED,
+                MediaStore.Audio.Media.DATE_MODIFIED,
                 MediaStore.Audio.Media.SIZE,
                 MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.DURATION,
@@ -962,6 +1012,7 @@ class DefaultPhotoLibraryService(
             ?.use { cursor ->
               val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
               val dateCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+              val dateModifiedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
               val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
               val nameCol = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
               val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
@@ -991,6 +1042,8 @@ class DefaultPhotoLibraryService(
                     isAudio = true,
                     durationMs =
                       if (durCol >= 0 && !cursor.isNull(durCol)) cursor.getLong(durCol) else null,
+                    dateModified =
+                      if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L,
                     filePath =
                       if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol) ?: ""
                       else "",
@@ -1017,9 +1070,32 @@ class DefaultPhotoLibraryService(
       }
     }
 
+  override suspend fun loadKeyframeImages(
+    asset: PhotoAsset,
+    targetDimension: Int,
+  ): List<ByteArray> =
+    withContext(ioDispatcher) {
+      if (!asset.isVideo) {
+        // A single photo: loadBitmap may return a shared cached bitmap, so never recycle it.
+        val bitmap = loadBitmap(asset, targetDimension) ?: return@withContext emptyList()
+        return@withContext listOf(ImageUtils.encodeTga(bitmap))
+      }
+      val frames = extractVideoKeyframes(asset, targetDimension, cacheFirstFrame = false)
+      val images = ArrayList<ByteArray>(frames.size)
+      for (frame in frames) {
+        try {
+          images += ImageUtils.encodeTga(frame)
+        } finally {
+          frame.recycle()
+        }
+      }
+      images
+    }
+
   private suspend fun extractVideoKeyframes(
     asset: PhotoAsset,
     targetDimension: Int = 1024,
+    cacheFirstFrame: Boolean = true,
   ): List<Bitmap> =
     withContext(ioDispatcher) {
       val retriever = MediaMetadataRetriever()
@@ -1053,7 +1129,7 @@ class DefaultPhotoLibraryService(
           }
           Log.d(TAG, "Extracted ${keyframes.size}/$frameCount keyframes for video ${asset.id}")
         }
-        if (targetDimension > 0) {
+        if (targetDimension > 0 && cacheFirstFrame) {
           keyframes.firstOrNull()?.let { bitmapLruCache.put("${asset.id}_$targetDimension", it) }
         }
         keyframes
@@ -1062,7 +1138,11 @@ class DefaultPhotoLibraryService(
           TAG,
           "Error extracting keyframes from video ${asset.id}: ${e.javaClass.simpleName}: ${e.message}",
         )
-        loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
+        val fallback = loadBitmap(asset, targetDimension) ?: return@withContext emptyList()
+        // loadBitmap caches what it decodes; when the caller recycles the frames it must get its
+        // own copy instead of the shared cache entry.
+        val owned = if (cacheFirstFrame) fallback else fallback.copy(Bitmap.Config.ARGB_8888, false)
+        owned?.let { listOf(it) } ?: emptyList()
       } finally {
         try {
           retriever.release()
@@ -1125,18 +1205,28 @@ class DefaultPhotoLibraryService(
       getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
     }
 
-  override suspend fun loadAudioWindows(asset: PhotoAsset): List<AudioWindow> =
+  override suspend fun loadAudioWindows(asset: PhotoAsset): AudioLoadResult =
     withContext(ioDispatcher) {
       // An unreadable duration is treated as a full-coverage plan: reads that reach past the real
       // end of the file simply come back empty.
       val durationMs =
         resolveAudioDurationMs(asset).takeIf { it > 0 } ?: AUDIO_FULL_COVERAGE_MAX_MS
       val plannedWindows = planAudioWindows(durationMs)
-      if (plannedWindows.isEmpty()) return@withContext emptyList()
-      val extractor = AudioFileExtractor.createOrNull(context, asset)
+      if (plannedWindows.isEmpty()) return@withContext AudioLoadResult()
+
+      // Some downloads are FLAC inside a fragmented MP4 that the platform extractor cannot even
+      // describe. Media3 parses those containers, so rebuild them as a plain .flac and retry.
+      var repairedFile: File? = null
+      val extractor =
+        AudioFileExtractor.createOrNull(context, asset)
+          ?: run {
+            repairedFile = FlacInMp4Repair.repairToCache(context, asset)
+            repairedFile?.let { AudioFileExtractor.createOrNull(it, asset.id) }
+          }
       if (extractor == null) {
         Log.w(TAG, "Could not open the audio track of ${asset.id}; no windows extracted")
-        return@withContext emptyList()
+        repairedFile?.delete()
+        return@withContext AudioLoadResult(failureReason = UNREADABLE_AUDIO_REASON)
       }
       try {
         val windows = mutableListOf<AudioWindow>()
@@ -1154,9 +1244,10 @@ class DefaultPhotoLibraryService(
           TAG,
           "Extracted ${windows.size}/${plannedWindows.size} audio windows for ${asset.id}$silentSuffix",
         )
-        windows
+        AudioLoadResult(windows = windows)
       } finally {
         extractor.close()
+        repairedFile?.delete()
       }
     }
 

@@ -40,7 +40,7 @@ object IndexExporter {
           SQLiteDatabase.openDatabase(live.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
         try {
           // A run may hold the write lock for a moment; wait rather than failing immediately.
-          db.execSQL("PRAGMA busy_timeout = 5000")
+          db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
           val escapedPath = temp.absolutePath.replace("'", "''")
           db.execSQL("VACUUM INTO '$escapedPath'")
         } finally {

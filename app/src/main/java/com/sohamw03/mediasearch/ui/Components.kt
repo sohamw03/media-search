@@ -27,9 +27,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Button
@@ -62,9 +66,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.sohamw03.mediasearch.documents.DocumentAsset
+import com.sohamw03.mediasearch.documents.DocumentKind
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
@@ -214,6 +222,115 @@ fun MediaGridTile(
           }
         }
       }
+    }
+
+    if (similarity != null) {
+      Text(
+        text = String.format(Locale.US, "%.2f", similarity),
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Bold,
+        color = Color.White,
+        fontSize = 11.sp,
+        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 4.dp),
+      )
+    }
+  }
+}
+
+/** A lazy, font-free document tile: type icon plus filename, never a thumbnail. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun DocumentGridTile(
+  document: DocumentAsset,
+  onClick: () -> Unit,
+  onLongClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  similarity: Float? = null,
+  isDimmed: Boolean = false,
+  isSelected: Boolean = false,
+) {
+  val icon =
+    when (document.kind) {
+      DocumentKind.PDF -> Icons.Default.PictureAsPdf
+      DocumentKind.XLSX -> Icons.Default.TableChart
+      DocumentKind.DOCX,
+      DocumentKind.TEXT,
+      DocumentKind.MARKDOWN,
+      DocumentKind.JSON -> Icons.Default.Description
+    }
+  Box(
+    modifier =
+      modifier
+        .aspectRatio(1f)
+        .clip(TILE_CORNER)
+        .then(
+          if (isSelected) {
+            Modifier.border(
+              width = 2.5.dp,
+              color = MaterialTheme.colorScheme.primary,
+              shape = TILE_CORNER,
+            )
+          } else {
+            Modifier
+          }
+        )
+        .background(MaterialTheme.colorScheme.surfaceVariant)
+        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+  ) {
+    Column(
+      modifier =
+        Modifier.fillMaxSize()
+          .padding(horizontal = 8.dp, vertical = 10.dp)
+          .then(if (isDimmed) Modifier.alpha(0.6f) else Modifier),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = document.kind.label,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(38.dp),
+      )
+      Spacer(modifier = Modifier.height(6.dp))
+      Text(
+        text = document.displayName,
+        style = MaterialTheme.typography.labelMedium,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+
+    if (isSelected) {
+      Box(
+        modifier =
+          Modifier.align(Alignment.TopStart)
+            .padding(6.dp)
+            .size(20.dp)
+            .background(MaterialTheme.colorScheme.primary, shape = CircleShape),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Check,
+          contentDescription = "Selected",
+          tint = MaterialTheme.colorScheme.onPrimary,
+          modifier = Modifier.size(14.dp),
+        )
+      }
+    }
+
+    Surface(
+      shape = RoundedCornerShape(4.dp),
+      color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f),
+      modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
+    ) {
+      Text(
+        text = document.subtitle,
+        style = MaterialTheme.typography.labelSmall,
+        color = Color.White,
+        fontSize = 10.sp,
+        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+      )
     }
 
     if (similarity != null) {
@@ -488,46 +605,52 @@ fun EmbeddingInfoDialog(
         val stats = remember(vector) { computeVectorStats(vector) }
 
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-          InfoRow("Record ID", record.id)
-          if (!mediaPath.isNullOrBlank()) {
-            InfoRow("Path", mediaPath)
-          }
-          if (similarity != null) {
-            InfoRow("Similarity", String.format(Locale.US, "%.4f", similarity))
-          }
-          InfoRow("Dimensions", "${vector.size}")
-          InfoRow("L2 norm", String.format(Locale.US, "%.5f", stats.norm))
-          InfoRow("Mean", String.format(Locale.US, "%.5f", stats.mean))
-          InfoRow("Std dev", String.format(Locale.US, "%.5f", stats.std))
-          InfoRow("Min", String.format(Locale.US, "%.5f", stats.min))
-          InfoRow("Max", String.format(Locale.US, "%.5f", stats.max))
+          // Everything in the sheet is selectable, so any value (record id, path, statistics,
+          // metadata) can be copied out without retyping it.
+          SelectionContainer {
+            Column {
+              InfoRow("Record ID", record.id)
+              if (!mediaPath.isNullOrBlank()) {
+                InfoRow("Path", mediaPath)
+              }
+              if (similarity != null) {
+                InfoRow("Similarity", String.format(Locale.US, "%.4f", similarity))
+              }
+              InfoRow("Dimensions", "${vector.size}")
+              InfoRow("L2 norm", String.format(Locale.US, "%.5f", stats.norm))
+              InfoRow("Mean", String.format(Locale.US, "%.5f", stats.mean))
+              InfoRow("Std dev", String.format(Locale.US, "%.5f", stats.std))
+              InfoRow("Min", String.format(Locale.US, "%.5f", stats.min))
+              InfoRow("Max", String.format(Locale.US, "%.5f", stats.max))
 
-          if (record.metadata.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-              text = "Metadata",
-              style = MaterialTheme.typography.labelLarge,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            for ((key, value) in record.metadata) {
-              InfoRow(key, value)
+              if (record.metadata.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                  text = "Metadata",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for ((key, value) in record.metadata) {
+                  InfoRow(key, value)
+                }
+              }
+
+              Spacer(modifier = Modifier.height(8.dp))
+              Text(
+                text = "First components",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text =
+                  vector.take(12).joinToString(prefix = "[", postfix = ", …]") {
+                    String.format(Locale.US, "%.4f", it)
+                  },
+                style = MaterialTheme.typography.bodySmall,
+              )
             }
           }
-
-          Spacer(modifier = Modifier.height(8.dp))
-          Text(
-            text = "First components",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          Spacer(modifier = Modifier.height(4.dp))
-          Text(
-            text =
-              vector.take(12).joinToString(prefix = "[", postfix = ", …]") {
-                String.format(Locale.US, "%.4f", it)
-              },
-            style = MaterialTheme.typography.bodySmall,
-          )
         }
 
         Spacer(modifier = Modifier.height(14.dp))

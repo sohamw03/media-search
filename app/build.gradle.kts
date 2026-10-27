@@ -1,5 +1,11 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
+// The phone build is ARM-only: x86/x86_64 native libraries never run there and add about 81 MB to
+// every APK. Pass -PmediaSearchIncludeEmulatorAbis=true (both build scripts expose it as
+// -IncludeEmulatorAbis) when an APK has to run on an x86 emulator, for example for a demo video.
+val includeEmulatorAbis =
+  providers.gradleProperty("mediaSearchIncludeEmulatorAbis").map { it.toBoolean() }.orElse(false)
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
@@ -15,11 +21,25 @@ android {
     targetSdk = 37
     versionCode = 1
     versionName = "0.1.0"
+    // x86/x86_64 native libraries (about 81 MB of the APK) can never run on the phones this app
+    // targets and only make every install and update slower.
+    ndk {
+      abiFilters +=
+        if (includeEmulatorAbis.get()) {
+          listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+        } else {
+          listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
   }
 
   buildTypes {
-    release {
+    debug {
       isMinifyEnabled = false
+    }
+    release {
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("debug")
     }

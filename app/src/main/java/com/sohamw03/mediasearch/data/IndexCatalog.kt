@@ -172,23 +172,83 @@ object IndexCatalog {
           try {
             deleteWithSidecars(tmp)
             src.copyTo(tmp, overwrite = true)
-            deleteWithSidecars(live)
-            if (!tmp.renameTo(live)) {
-              tmp.copyTo(live, overwrite = true)
-              tmp.delete()
+            if (tmp.length() != src.length()) {
+              Log.e(TAG, "The index copy is incomplete; keeping the current index")
+              false
+            } else {
+              deleteWithSidecars(live)
+              // Rename, never copy, over the live path: a partial copy looks like a valid
+              // database to the startup header check and would hide the parked snapshot.
+              tmp.renameTo(live)
             }
-            true
           } catch (t: Throwable) {
             Log.e(TAG, "Could not switch to the selected index", t)
-            deleteWithSidecars(tmp)
             false
           }
-        if (!installed) return@withLock false
+        if (!installed) {
+          deleteWithSidecars(tmp)
+          // The live file may already be gone. Put the snapshot of the previous index back now,
+          // rather than leaving the app to open an empty database until the next launch.
+          recoverInterruptedActivation(context)
+          return@withLock false
+        }
         deleteSidecars(live)
         writeLocked(context, catalog.copy(activeId = id))
         true
       }
     }
+
+  /**
+   * Restores the live database after an index switch was interrupted.
+   *
+   * [activate] snapshots the current index into the versions folder before replacing the live
+   * file, so that parked copy is complete. If the process died after the live file was removed,
+   * this puts the snapshot back before the vector store is opened. Call at startup, before any
+   * service reads the index.
+   */
+  fun recoverInterruptedActivation(context: Context) {
+    val live = liveFile(context)
+    val dir = live.parentFile ?: return
+    val tmp = File(dir, "${live.name}.activate")
+    val restore = File(dir, "${live.name}.restore")
+    deleteWithSidecars(restore)
+    if (looksLikeSqliteDatabase(live)) {
+      // The live file is complete; the temp copy belongs to a switch that never finished.
+      deleteWithSidecars(tmp)
+      return
+    }
+    val catalog =
+      try {
+        readLocked(context)
+      } catch (t: Throwable) {
+        Log.w(TAG, "Could not read the index catalog while recovering", t)
+        return
+      }
+    val activeId = catalog.activeId ?: return
+    val parked = versionFile(context, activeId)
+    if (!parked.exists()) {
+      deleteWithSidecars(tmp)
+      return
+    }
+    Log.w(TAG, "Restoring the active index after an interrupted switch")
+    deleteWithSidecars(live)
+    deleteWithSidecars(tmp)
+    try {
+      // Copy to a scratch name first: if the process dies mid-copy, live stays missing and the
+      // next launch simply tries again instead of opening a truncated database.
+      deleteWithSidecars(restore)
+      parked.copyTo(restore, overwrite = true)
+      if (restore.length() != parked.length() || !restore.renameTo(live)) {
+        Log.e(TAG, "Could not put the restored index in place")
+        deleteWithSidecars(restore)
+        return
+      }
+      deleteSidecars(live)
+    } catch (t: Throwable) {
+      Log.e(TAG, "Could not restore the active index", t)
+      deleteWithSidecars(restore)
+    }
+  }
 
   /** Records a freshly imported database as the new active index. */
   suspend fun registerImported(context: Context, recordCount: Int, sizeBytes: Long) {
@@ -414,8 +474,10 @@ object IndexCatalog {
       }
       val tmp = File(file.absolutePath + ".tmp")
       tmp.writeText(obj.toString())
-      if (file.exists()) file.delete()
+      // renameTo replaces the existing catalog atomically on Android's filesystems. Deleting the
+      // old file first left a window where a crash erased the list of parked indexes.
       if (!tmp.renameTo(file)) {
+        if (file.exists()) file.delete()
         tmp.copyTo(file, overwrite = true)
         tmp.delete()
       }

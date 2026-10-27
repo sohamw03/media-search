@@ -25,6 +25,80 @@ private const val DEFAULT_VISION_TOKEN_BUDGET_TOKENS = 70
 private const val SEQUENCE_OVERHEAD_TOKENS = 32
 
 /**
+ * ASCII characters per token assumed when budgeting text parts.
+ *
+ * Prose averages about four characters per token, but the dense text inside PDFs (dates, IDs,
+ * phone numbers, isolated glyphs) measured roughly 2.3 characters per token on device, and a
+ * 720-character page part was rejected as a 324-token sequence. Budgeting conservatively keeps
+ * document text inside the model's 256-token signature.
+ */
+private const val ASCII_CHARS_PER_TOKEN = 2.5
+
+/**
+ * Tokens assumed per non-ASCII BMP character.
+ *
+ * The sentence-piece tokenizer splits CJK, Hangul, kana, Cyrillic, Arabic, and similar scripts
+ * into far fewer characters per token than English; estimating them at the ASCII rate let a
+ * 720-character CJK page overflow the signature window it was supposedly budgeted for.
+ */
+private const val WIDE_CHAR_TOKENS = 1.25
+
+/** Emoji and other supplementary-plane code points usually cost two or more tokens each. */
+private const val ASTRAL_CHAR_TOKENS = 2.0
+
+/** Tokens reserved around each text part for its markers. */
+private const val TEXT_PART_OVERHEAD_TOKENS = 4
+
+/**
+ * Largest text part handed to a single inference call.
+ *
+ * Even at the densest measured tokenization this stays inside the signature window; longer text is
+ * split into several parts and the resulting embeddings are merged.
+ */
+private const val MAX_TEXT_PART_CHARS = 400
+
+/**
+ * Error text that means the model rejected the content itself.
+ *
+ * Rebuilding the engine on CPU re-runs the same tokenizer and fails identically, so these must
+ * not trigger the accelerator fallback. The message seen on device is
+ * "Input sequence length (324) exceeds maximum supported signature length (256)".
+ */
+private val INPUT_VALIDATION_MARKERS =
+  listOf(
+    "exceeds maximum supported signature length",
+    "maximum supported signature",
+    "input sequence length",
+    "sequence length",
+    "too many tokens",
+    "token limit",
+  )
+
+/**
+ * Error text that points at the engine or the selected delegate.
+ *
+ * Only these failures justify throwing away the working engine and rebuilding it on CPU; other
+ * exceptions (bad content, cancelled work) are reported without changing the accelerator.
+ */
+private val ACCELERATOR_FAILURE_MARKERS =
+  listOf(
+    "egl",
+    "opengl",
+    "gpu",
+    "npu",
+    "delegate",
+    "accelerator",
+    "tflite",
+    "litert",
+    "mediapipe",
+    "failed to run",
+    "failed to create",
+    "failed to initialize",
+    "initialization failed",
+    "graph",
+  )
+
+/**
  * Audio tokens the model consumes per second of 16 kHz mono audio, measured on device: a call
  * with three ten second windows was rejected as a 758 token sequence, i.e. about 250 tokens per
  * window. (The gallery's `AudioInterleaving` constant of 6.25 tokens/s belongs to a different
@@ -199,7 +273,6 @@ class UniversalOnDeviceEmbedder(
   private fun readModelLimits() {
     synchronized(lock) {
       if (hasReadModelLimits) return
-      hasReadModelLimits = true
       if (!File(modelPath).exists()) return
       try {
         ModelInfo.from(modelPath).use { modelInfo ->
@@ -218,6 +291,9 @@ class UniversalOnDeviceEmbedder(
           // stripped builds of an otherwise audio capable model ship to some hardware tiers.
           modelSupportsAudio = modelInfo.inputModalities().audio
         }
+        // Latch only after a successful parse. Setting this before the read meant one transient
+        // metadata failure disabled audio indexing and context clamping for the embedder's life.
+        hasReadModelLimits = true
       } catch (e: Exception) {
         Log.w(TAG, "Failed to read model info for validation", e)
       }
@@ -411,14 +487,64 @@ class UniversalOnDeviceEmbedder(
     }
   }
 
-  private fun recoverFromInferenceFailure() {
+  /**
+   * Whether [error] (or a cause) says the content itself was rejected.
+   *
+   * These failures are deterministic: the retry would tokenize the same text against the same
+   * signature and fail again, only after paying for a CPU engine rebuild.
+   */
+  private fun isInputValidationFailure(error: Throwable): Boolean =
+    errorChainMessages(error).any { message -> INPUT_VALIDATION_MARKERS.any { it in message } }
+
+  /** Whether [error] (or a cause) points at the engine or the selected delegate. */
+  private fun isAcceleratorFailure(error: Throwable): Boolean {
+    var current: Throwable? = error
+    while (current != null) {
+      if (current is UnsatisfiedLinkError || current is NoClassDefFoundError) return true
+      current = current.cause
+    }
+    return errorChainMessages(error).any { message ->
+      ACCELERATOR_FAILURE_MARKERS.any { it in message }
+    }
+  }
+
+  private fun errorChainMessages(error: Throwable): List<String> {
+    val messages = mutableListOf<String>()
+    var current: Throwable? = error
+    while (current != null) {
+      current.message?.lowercase()?.let { if (it.isNotBlank()) messages += it }
+      current = current.cause
+    }
+    return messages
+  }
+
+  /**
+   * Rebuilds the engine on CPU after an accelerator failure.
+   *
+   * @return true when a new CPU engine is ready, so the caller may retry the same input.
+   */
+  private fun recoverFromInferenceFailure(error: Throwable): Boolean {
+    if (isInputValidationFailure(error)) {
+      Log.w(
+        TAG,
+        "[UniversalOnDeviceEmbedder] Model rejected the input; a CPU retry would fail the same way",
+      )
+      return false
+    }
+    if (!isAcceleratorFailure(error)) {
+      Log.w(
+        TAG,
+        "[UniversalOnDeviceEmbedder] Inference failed for a non-delegate reason; keeping the engine",
+      )
+      return false
+    }
     synchronized(lock) {
       if (isCpuFallback) {
         Log.e(
           TAG,
           "[UniversalOnDeviceEmbedder] Inference failed on CPU fallback; cannot recover further",
         )
-        return
+        return false
       }
       Log.w(
         TAG,
@@ -430,10 +556,12 @@ class UniversalOnDeviceEmbedder(
         Log.w(TAG, "Error closing failing embedder: ${closeEx.message}")
       }
       universalEmbedder = null
-      try {
+      return try {
         fallbackToCpu()
+        universalEmbedder != null
       } catch (e: Throwable) {
         // Already logged in fallbackToCpu.
+        false
       }
     }
   }
@@ -509,8 +637,9 @@ class UniversalOnDeviceEmbedder(
    *
    * Part lists whose estimated token cost exceeds the input sequence length are embedded in
    * budget-sized chunks and merged, weighting each chunk by the estimated token cost of its parts
-   * so longer audio keeps its share of the vector. Audio records stitched from many eight second
-   * windows rely on this; a list that fits in one chunk behaves exactly like a single call.
+   * so longer audio keeps its share of the vector. Text parts are split to the script-aware token
+   * budget (and [MAX_TEXT_PART_CHARS]) before chunking, so a single dense document page cannot
+   * overflow the window on its own.
    *
    * Individual chunks that fail are dropped as long as at least one chunk succeeds, so one bad
    * window cannot take down a whole record that has plenty of good ones.
@@ -519,7 +648,11 @@ class UniversalOnDeviceEmbedder(
     if (isClosed || parts.isEmpty() || !isAvailable()) return null
     val chunks = chunkPartsByTokenBudget(parts)
     if (chunks.size == 1) {
-      return embedContentWithRecovery(parts.map { it.toEmbedderContent() }, modality = "multimodal")
+      // Use the chunk rather than the original parts: budgeting may have split a long text part.
+      return embedContentWithRecovery(
+        chunks.single().map { it.toEmbedderContent() },
+        modality = "multimodal",
+      )
     }
     val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
     var failedChunks = 0
@@ -548,17 +681,20 @@ class UniversalOnDeviceEmbedder(
    * length, keeping the parts' order.
    *
    * Costs are conservative estimates ([estimatedTokensFor]): an image spends its full vision token
-   * budget, audio scales with its duration, and text with its length. A single part that exceeds
-   * the budget on its own still becomes its own chunk, preserving the old single call behavior for
-   * oversized inputs.
+   * budget, audio scales with its duration, and text with its length and script. Text parts longer
+   * than the text budget are cut into pieces first, because a single long text part (a document
+   * page, especially in CJK) can exceed the window on its own; every other part is indivisible and
+   * still becomes its own chunk when oversized, preserving the old single call behavior for those
+   * inputs.
    */
   private fun chunkPartsByTokenBudget(parts: List<EmbedPart>): List<List<EmbedPart>> {
     val sequenceLength = effectiveMaxInputSequenceLength ?: DEFAULT_MAX_SEQUENCE_TOKENS
     val budget = maxOf(1, sequenceLength - SEQUENCE_OVERHEAD_TOKENS)
+    val textBudget = textTokenBudget()
     val chunks = mutableListOf<List<EmbedPart>>()
     var current = mutableListOf<EmbedPart>()
     var currentTokens = 0
-    for (part in parts) {
+    for (part in parts.flatMap { it.splitForBudget(textBudget) }) {
       val cost = estimatedTokensFor(part)
       if (current.isNotEmpty() && currentTokens + cost > budget) {
         chunks.add(current)
@@ -574,6 +710,45 @@ class UniversalOnDeviceEmbedder(
     return chunks
   }
 
+  /** Tokens available to the characters of one text part, after its own markers. */
+  private fun textTokenBudget(): Int {
+    val sequenceLength = effectiveMaxInputSequenceLength ?: DEFAULT_MAX_SEQUENCE_TOKENS
+    val budget = maxOf(1, sequenceLength - SEQUENCE_OVERHEAD_TOKENS)
+    return maxOf(1, budget - TEXT_PART_OVERHEAD_TOKENS)
+  }
+
+  /**
+   * Cuts a long text part into pieces that fit [maxTextTokens] and [MAX_TEXT_PART_CHARS]; other
+   * parts are returned unchanged, since only text can be shortened without changing the modality
+   * mix.
+   */
+  private fun EmbedPart.splitForBudget(maxTextTokens: Int): List<EmbedPart> {
+    if (this !is EmbedPart.Text || text.isEmpty()) return listOf(this)
+    val pieces = mutableListOf<EmbedPart>()
+    val piece = StringBuilder()
+    var pieceTokens = 0.0
+    var index = 0
+    while (index < text.length) {
+      val codePoint = text.codePointAt(index)
+      val width = Character.charCount(codePoint)
+      val cost = tokensForCodePoint(codePoint)
+      if (piece.isNotEmpty() &&
+        (pieceTokens + cost > maxTextTokens || piece.length + width > MAX_TEXT_PART_CHARS)
+      ) {
+        pieces += EmbedPart.Text(piece.toString())
+        piece.setLength(0)
+        pieceTokens = 0.0
+      }
+      piece.appendRange(text, index, index + width)
+      pieceTokens += cost
+      index += width
+    }
+    if (piece.isNotEmpty()) {
+      pieces += EmbedPart.Text(piece.toString())
+    }
+    return pieces.filter { it is EmbedPart.Text && it.text.isNotBlank() }
+  }
+
   /** Conservative token estimate for a single part, used for chunk budgeting and merge weights. */
   private fun estimatedTokensFor(part: EmbedPart): Int =
     when (part) {
@@ -581,7 +756,32 @@ class UniversalOnDeviceEmbedder(
       is EmbedPart.Audio ->
         ceil(part.pcm.size.toDouble() / part.sampleRateHz * AUDIO_TOKENS_PER_SECOND).toInt() +
           AUDIO_PART_OVERHEAD_TOKENS
-      is EmbedPart.Text -> part.text.length / 4 + 2
+      is EmbedPart.Text -> ceil(estimateTextTokens(part.text)).toInt() + TEXT_PART_OVERHEAD_TOKENS
+    }
+
+  /**
+   * Estimates text tokens from its script, not just its length.
+   *
+   * ASCII stays at [ASCII_CHARS_PER_TOKEN]; CJK and other non-Latin BMP scripts cost about one
+   * token per character, and emoji cost more still. This keeps a page of dense non-English text
+   * from being packed into a part that is over budget before it reaches the model.
+   */
+  private fun estimateTextTokens(text: String): Double {
+    var tokens = 0.0
+    var index = 0
+    while (index < text.length) {
+      val codePoint = text.codePointAt(index)
+      tokens += tokensForCodePoint(codePoint)
+      index += Character.charCount(codePoint)
+    }
+    return tokens
+  }
+
+  private fun tokensForCodePoint(codePoint: Int): Double =
+    when {
+      codePoint < 0x80 -> 1.0 / ASCII_CHARS_PER_TOKEN
+      codePoint < 0x10000 -> WIDE_CHAR_TOKENS
+      else -> ASTRAL_CHAR_TOKENS
     }
 
   /**
@@ -620,17 +820,15 @@ class UniversalOnDeviceEmbedder(
           "[UniversalOnDeviceEmbedder] $modality embedding inference failed; attempting recovery",
           e,
         )
-        recoverFromInferenceFailure()
-        val retryEmbedder = universalEmbedder
-        if (retryEmbedder != null) {
-          try {
-            val retryResult = retryEmbedder.embedContent(content)
-            retryResult.embeddings().firstOrNull()?.floatEmbedding()
-          } catch (retryEx: Throwable) {
-            Log.e(TAG, "[UniversalOnDeviceEmbedder] Recovery $modality inference failed", retryEx)
-            null
-          }
-        } else {
+        // Only retry when the engine was actually rebuilt. Retrying on the same delegate after an
+        // input-validation failure just repeats the failure and hides the real reason.
+        if (!recoverFromInferenceFailure(e)) return null
+        val retryEmbedder = universalEmbedder ?: return null
+        try {
+          val retryResult = retryEmbedder.embedContent(content)
+          retryResult.embeddings().firstOrNull()?.floatEmbedding()
+        } catch (retryEx: Throwable) {
+          Log.e(TAG, "[UniversalOnDeviceEmbedder] Recovery $modality inference failed", retryEx)
           null
         }
       }
@@ -638,28 +836,47 @@ class UniversalOnDeviceEmbedder(
   }
 
   override fun generateTextEmbedding(text: String): FloatArray? {
-    if (isClosed || !isAvailable()) return null
+    if (isClosed || text.isEmpty() || !isAvailable()) return null
+    // A query or short document is one call. Longer text is cut on the same script-aware budget
+    // as multimodal parts, then merged, so a CJK paragraph cannot overflow the signature window.
+    val pieces =
+      EmbedPart.Text(text).splitForBudget(textTokenBudget()).filterIsInstance<EmbedPart.Text>()
+    if (pieces.size <= 1) {
+      return embedTextWithRecovery(pieces.firstOrNull()?.text ?: text)
+    }
+    val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
+    var failedChunks = 0
+    for (piece in pieces) {
+      val embedding = embedTextWithRecovery(piece.text)
+      if (embedding == null) {
+        failedChunks++
+        continue
+      }
+      chunkEmbeddings.add(embedding to estimatedTokensFor(piece))
+    }
+    if (failedChunks > 0) {
+      Log.w(TAG, "Dropped $failedChunks of ${pieces.size} text chunks")
+    }
+    return if (chunkEmbeddings.isEmpty()) null else mergeEmbeddings(chunkEmbeddings)
+  }
+
+  /** Runs [UniversalEmbedder.embedText] with the same delegate-fallback policy as the other modes. */
+  private fun embedTextWithRecovery(text: String): FloatArray? {
     return synchronized(lock) {
       if (isClosed) return null
       ensureInitialized()
       val embedder = universalEmbedder ?: return null
       Log.d(TAG, "[UniversalOnDeviceEmbedder] Running text embedding inference on $modelPath...")
       try {
-        val result = embedder.embedText(text)
-        result.embeddings().firstOrNull()?.floatEmbedding()
+        embedder.embedText(text).embeddings().firstOrNull()?.floatEmbedding()
       } catch (e: Throwable) {
         Log.e(TAG, "[UniversalOnDeviceEmbedder] Text embedding inference failed; attempting recovery", e)
-        recoverFromInferenceFailure()
-        val retryEmbedder = universalEmbedder
-        if (retryEmbedder != null) {
-          try {
-            val retryResult = retryEmbedder.embedText(text)
-            retryResult.embeddings().firstOrNull()?.floatEmbedding()
-          } catch (retryEx: Throwable) {
-            Log.e(TAG, "[UniversalOnDeviceEmbedder] Recovery text inference failed", retryEx)
-            null
-          }
-        } else {
+        if (!recoverFromInferenceFailure(e)) return null
+        val retryEmbedder = universalEmbedder ?: return null
+        try {
+          retryEmbedder.embedText(text).embeddings().firstOrNull()?.floatEmbedding()
+        } catch (retryEx: Throwable) {
+          Log.e(TAG, "[UniversalOnDeviceEmbedder] Recovery text inference failed", retryEx)
           null
         }
       }

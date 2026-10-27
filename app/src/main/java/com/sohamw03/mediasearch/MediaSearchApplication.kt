@@ -17,11 +17,17 @@
 package com.sohamw03.mediasearch
 
 import android.app.Application
+import com.sohamw03.mediasearch.data.IndexCatalog
+import com.sohamw03.mediasearch.data.IndexImporter
 import com.sohamw03.mediasearch.data.ModelStore
 
 class MediaSearchApplication : Application() {
   override fun onCreate() {
     super.onCreate()
+    // Put back an index parked by an interrupted import or switch before anything opens the
+    // vector store. Both helpers only touch file metadata (header read, JSON catalog).
+    IndexImporter.recoverInterruptedImport(this)
+    IndexCatalog.recoverInterruptedActivation(this)
     ModelStore.init(this)
   }
 }

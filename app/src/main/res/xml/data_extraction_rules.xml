@@ -1,18 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   The vector index under files/index/ can be hundreds of megabytes and is rebuilt from the on-device
-  library, so it is kept out of cloud backups and device-to-device transfers. Small preferences and
-  bookkeeping files still transfer.
+  library, so it is kept out of cloud backups and device-to-device transfers.
+
+  The downloaded model under the app's external files directory is even larger (the shipped model is
+  several hundred megabytes) and is downloadable again, so backing it up wastes the user's quota and
+  makes restores fail. Device-specific bookkeeping is also excluded: document URIs and media-library
+  IDs are meaningless on another device (and their SAF grants do not transfer), so restoring them
+  would leave sources that look configured but can never be read.
 -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude
             domain="file"
             path="index/" />
+        <exclude
+            domain="external"
+            path="models/" />
+        <exclude
+            domain="sharedpref"
+            path="media_search_document_prefs.xml" />
+        <exclude
+            domain="sharedpref"
+            path="media_search_indexing_prefs.xml" />
+        <exclude
+            domain="sharedpref"
+            path="media_search_library_prefs.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude
             domain="file"
             path="index/" />
+        <exclude
+            domain="external"
+            path="models/" />
+        <exclude
+            domain="sharedpref"
+            path="media_search_document_prefs.xml" />
+        <exclude
+            domain="sharedpref"
+            path="media_search_indexing_prefs.xml" />
+        <exclude
+            domain="sharedpref"
+            path="media_search_library_prefs.xml" />
     </device-transfer>
 </data-extraction-rules>

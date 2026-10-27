@@ -1,10 +1,12 @@
 package com.sohamw03.mediasearch.ui
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
@@ -15,6 +17,12 @@ import com.sohamw03.mediasearch.data.IndexImporter
 import com.sohamw03.mediasearch.data.IndexVersion
 import com.sohamw03.mediasearch.data.AppPreferences
 import com.sohamw03.mediasearch.data.ModelStore
+import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
+import com.sohamw03.mediasearch.documents.DocumentAsset
+import com.sohamw03.mediasearch.documents.DocumentFormats
+import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
+import com.sohamw03.mediasearch.documents.DocumentLibraryService
+import com.sohamw03.mediasearch.documents.DocumentSource
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.MediaBucket
@@ -37,7 +45,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private const val TAG = "MediaSearchVM"
-private const val SEARCH_DEBOUNCE_MS = 150L
+private const val SEARCH_DEBOUNCE_MS = 300L
+
+/** Longest query text handed to the embedder; keeps CJK text inside the 256-token window. */
+private const val MAX_QUERY_CHARS = 256
+
+/** Minimum gap between automatic library re-reads; the bootstrap has two overlapping triggers. */
+private const val MIN_ASSET_REFRESH_GAP_MS = 1_000L
 
 /**
  * How often the main screen may re-read the whole index while the worker is running. Between full
@@ -48,6 +62,35 @@ private const val INDEX_SYNC_MIN_INTERVAL_MS = 5_000L
 /** One search hit: the device asset plus its cosine similarity to the query. */
 data class MatchedAssetResult(val asset: PhotoAsset, val similarity: Float? = null)
 
+/** One item in the unified library or text-search result grid. */
+sealed interface LibraryGridItem {
+  val id: String
+  val dateMillis: Long
+  val similarity: Float?
+}
+
+data class MediaGridItem(
+  val asset: PhotoAsset,
+  override val similarity: Float? = null,
+) : LibraryGridItem {
+  override val id: String
+    get() = asset.id
+
+  override val dateMillis: Long
+    get() = asset.dateTaken
+}
+
+data class DocumentGridItem(
+  val document: DocumentAsset,
+  override val similarity: Float? = null,
+) : LibraryGridItem {
+  override val id: String
+    get() = document.id
+
+  override val dateMillis: Long
+    get() = document.lastModified
+}
+
 /** UI state of the search results area. */
 sealed interface SearchUiState {
   /** Nothing searched yet; show the full library. */
@@ -57,7 +100,7 @@ sealed interface SearchUiState {
   data object Loading : SearchUiState
 
   /** Search completed with [matches] (possibly empty). */
-  data class Results(val matches: List<MatchedAssetResult>) : SearchUiState
+  data class Results(val matches: List<LibraryGridItem>) : SearchUiState
 }
 
 /**
@@ -92,6 +135,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun deleteModel() {
     // The app switches to the download screen; don't come back to a stale selection.
     exitSelectionMode()
+    val app = getApplication<Application>()
+    // Stop the run before the file disappears. Otherwise every remaining item fails the
+    // isAvailable() check and is persisted as a permanently unreadable file.
+    MediaIndexingWorker.cancel(app)
+    MediaIndexingWorker.bumpRunToken(app)
+    shutdownRetrievalService()
     viewModelScope.launch { ModelStore.delete() }
   }
 
@@ -105,7 +154,21 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isLoadingAssets = MutableStateFlow(false)
   val isLoadingAssets: StateFlow<Boolean> = _isLoadingAssets.asStateFlow()
 
+  @Volatile private var lastAssetRefreshAtMillis = 0L
+
+  /**
+   * Refreshes the library unless another trigger read it moments ago.
+   *
+   * Startup has two natural triggers (the bootstrap effect and the lifecycle's initial ON_START);
+   * without this the whole MediaStore was enumerated twice before the first frame settled.
+   */
+  fun refreshAssetsIfStale() {
+    if (SystemClock.elapsedRealtime() - lastAssetRefreshAtMillis < MIN_ASSET_REFRESH_GAP_MS) return
+    refreshAssets()
+  }
+
   fun refreshAssets() {
+    lastAssetRefreshAtMillis = SystemClock.elapsedRealtime()
     viewModelScope.launch {
       _isLoadingAssets.value = true
       try {
@@ -113,6 +176,179 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       } finally {
         _isLoadingAssets.value = false
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Document library
+  // ---------------------------------------------------------------------------------------------
+
+  val documentLibraryService = DocumentLibraryService(application)
+
+  private val _allDocuments = MutableStateFlow<List<DocumentAsset>>(emptyList())
+  val allDocuments: StateFlow<List<DocumentAsset>> = _allDocuments.asStateFlow()
+
+  private val _documentSources = MutableStateFlow<List<DocumentSource>>(emptyList())
+  val documentSources: StateFlow<List<DocumentSource>> = _documentSources.asStateFlow()
+
+  private val _isLoadingDocuments = MutableStateFlow(false)
+  val isLoadingDocuments: StateFlow<Boolean> = _isLoadingDocuments.asStateFlow()
+
+  /**
+   * Auto-indexing waits for this so a launch cannot treat "document sources haven't loaded yet" as
+   * "there are no documents to index".
+   */
+  private val _isDocumentLibraryLoaded = MutableStateFlow(false)
+  val isDocumentLibraryLoaded: StateFlow<Boolean> = _isDocumentLibraryLoaded.asStateFlow()
+
+  private val _documentSourceError = MutableStateFlow<String?>(null)
+  val documentSourceError: StateFlow<String?> = _documentSourceError.asStateFlow()
+
+  private var documentRefreshJob: Job? = null
+
+  /** Re-reads document sources and folder trees. Safe to call when the document screen opens. */
+  fun refreshDocumentLibrary() {
+    documentRefreshJob?.cancel()
+    documentRefreshJob =
+      viewModelScope.launch {
+        reloadDocumentLibrary()
+      }
+  }
+
+  private suspend fun reloadDocumentLibrary() {
+    _isLoadingDocuments.value = true
+    try {
+      val result = documentLibraryService.fetchDocuments()
+      _allDocuments.value = result.documents
+      _documentSources.value = documentLibraryService.fetchSources()
+      _documentSourceError.value = result.errors.firstOrNull()
+      _isDocumentLibraryLoaded.value = true
+      // A query that ran while the document map was still empty dropped every document hit.
+      // Re-map its raw results now that the library is available.
+      val query = _searchText.value.trim()
+      if (_searchedAsset.value == null &&
+        query.isNotEmpty() &&
+        query == lastTextQuery &&
+        lastTextQueryResults.isNotEmpty() &&
+        _searchState.value is SearchUiState.Results
+      ) {
+        updateSearchResults(lastTextQueryResults)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not load documents", e)
+      _documentSourceError.value = e.message ?: "Could not read document sources"
+      _isDocumentLibraryLoaded.value = true
+    } finally {
+      _isLoadingDocuments.value = false
+    }
+  }
+
+  fun clearDocumentSourceError() {
+    _documentSourceError.value = null
+  }
+
+  fun addDocumentFolder(uri: Uri) {
+    documentRefreshJob?.cancel()
+    viewModelScope.launch {
+      try {
+        documentLibraryService.addFolder(uri)
+        _documentSourceError.value = null
+        reloadDocumentLibrary()
+        startIndexing(trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not add document folder", e)
+        _documentSourceError.value = e.message ?: "Could not add that folder"
+      }
+    }
+  }
+
+  fun addDocumentFiles(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    documentRefreshJob?.cancel()
+    viewModelScope.launch {
+      try {
+        val added = documentLibraryService.addFiles(uris)
+        _documentSourceError.value =
+          if (added.isEmpty()) "No supported documents were found in that selection" else null
+        reloadDocumentLibrary()
+        if (added.isNotEmpty()) {
+          startIndexing(trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not add document files", e)
+        _documentSourceError.value = e.message ?: "Could not add those documents"
+      }
+    }
+  }
+
+  fun removeDocumentSource(sourceUri: String) {
+    documentRefreshJob?.cancel()
+    viewModelScope.launch {
+      try {
+        // Enumerate before removing the source: deriving IDs only from the in-memory list missed
+        // vectors whenever it was stale or a refresh was in flight, and those rows then stayed in
+        // the store forever.
+        val removedIds =
+          documentLibraryService
+            .fetchDocuments()
+            .documents
+            .asSequence()
+            .filter { it.sourceUri == sourceUri }
+            .map { it.id }
+            .toSet()
+        documentLibraryService.removeSource(sourceUri)
+        _allDocuments.update { documents -> documents.filterNot { it.sourceUri == sourceUri } }
+        _documentSources.value = documentLibraryService.fetchSources()
+        DocumentIndexMetaStore.remove(getApplication(), removedIds)
+        if (removedIds.isNotEmpty()) {
+          val service = awaitRetrievalService()
+          if (service != null) {
+            service.loadFromDatabase()
+            service.deleteRecordsForAssets(removedIds)
+          }
+          MediaIndexingWorker.forgetUnavailableIds(getApplication(), removedIds)
+          refreshUnavailableIds()
+          clearSearch()
+        }
+        // A run that started before the removal may still recreate the document records. Stop it
+        // and, unless the user paused indexing, let the next unique run index the remaining set.
+        MediaIndexingWorker.cancel(getApplication())
+        MediaIndexingWorker.bumpRunToken(getApplication())
+        startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not remove document source", e)
+        _documentSourceError.value = e.message ?: "Could not remove that source"
+      }
+    }
+  }
+
+  /** Opens a document in whichever viewer the system provides. */
+  fun openDocument(document: DocumentAsset) {
+    val mimeType =
+      document.mimeType.takeUnless { it.isBlank() || it == "application/octet-stream" }
+        ?: DocumentFormats.mimeTypeFor(document.kind)
+    val intent =
+      Intent(Intent.ACTION_VIEW)
+        .setDataAndType(document.uri, mimeType)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+      getApplication<Application>().startActivity(intent)
+    } catch (e: Exception) {
+      Log.w(TAG, "No viewer for ${document.displayName}", e)
+      Toast.makeText(
+          getApplication(),
+          "No app can open ${document.displayName}",
+          Toast.LENGTH_SHORT,
+        )
+        .show()
     }
   }
 
@@ -232,6 +468,23 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     lastIndexSyncAt = now
     syncIndex()
     refreshUnavailableIds()
+    if (force) refreshDocumentLibrary()
+  }
+
+  /**
+   * Called once when the unique work transitions from running to finished.
+   *
+   * The worker snapshots the library when it starts, so anything added while it ran (a document
+   * folder, for example) was not seen. Re-read the index and library, then start another run if
+   * items are still waiting.
+   */
+  fun onIndexingRunFinished() {
+    viewModelScope.launch {
+      retrievalService?.loadFromDatabase()
+      refreshUnavailableIds()
+      reloadDocumentLibrary()
+      startIndexingIfNeeded()
+    }
   }
 
   /** Folds IDs reported in the worker's progress into the index set without a full scan. */
@@ -296,7 +549,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   fun resumeIndexing() {
     setIndexingPaused(false)
-    startIndexing(trigger = MediaIndexingWorker.TRIGGER_RESUME)
+    // REPLACE, not KEEP: the background-pause cancel is asynchronous, and KEEP would drop this
+    // resume if the old run had not settled yet.
+    startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_RESUME)
   }
 
   /**
@@ -353,12 +608,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * record IDs, so "still loading" is never mistaken for "nothing indexed".
    */
   fun startIndexingIfNeeded() {
-    if (_indexingPaused.value || !_isIndexReady.value) return
+    if (_indexingPaused.value || !_isIndexReady.value || !_isDocumentLibraryLoaded.value) return
     val assets = _allAssets.value
-    if (assets.isEmpty()) return
+    val documents = _allDocuments.value
+    if (assets.isEmpty() && documents.isEmpty()) return
     val indexed = _indexedIds.value
     val unavailable = _unavailableIds.value
-    val pending = assets.count { it.id !in indexed && it.id !in unavailable }
+    val pending =
+      assets.count { it.id !in indexed && it.id !in unavailable } +
+        documents.count { it.id !in indexed && it.id !in unavailable }
     if (pending == 0) return
     startIndexing()
   }
@@ -382,11 +640,35 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** Brings back the media the user previously removed from the app, then re-indexes it. */
+  // ---------------------------------------------------------------------------------------------
+  // Hidden media and documents
+  // ---------------------------------------------------------------------------------------------
+
+  private val _hiddenIds = MutableStateFlow<Set<String>>(emptySet())
+
+  /**
+   * Media and document IDs the user hid from the app. The drawer's restore action is only offered
+   * while this is non-empty, so a library that never hid anything stays free of it.
+   */
+  val hiddenIds: StateFlow<Set<String>> = _hiddenIds.asStateFlow()
+
+  /** Re-reads the persisted hidden IDs for media and documents. */
+  fun refreshHiddenIds() {
+    viewModelScope.launch {
+      val media = photoLibraryService.getRemovedAssetIdentifiers()
+      val documents = documentLibraryService.excludedDocumentIds()
+      _hiddenIds.value = media + documents
+    }
+  }
+
+  /** Restores removed media and documents to the app, then re-indexes them. */
   fun indexRemovedMediaAgain() {
     viewModelScope.launch {
       photoLibraryService.clearRemovedAssets()
+      documentLibraryService.clearExcludedDocuments()
+      _hiddenIds.value = emptySet()
       refreshAssets()
+      reloadDocumentLibrary()
       startIndexing()
     }
   }
@@ -677,6 +959,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isApplyingFolderChanges = MutableStateFlow(false)
   val isApplyingFolderChanges: StateFlow<Boolean> = _isApplyingFolderChanges.asStateFlow()
 
+  /** Explains why the last folder Apply failed; null when there is no error. */
+  private val _folderApplyError = MutableStateFlow<String?>(null)
+  val folderApplyError: StateFlow<String?> = _folderApplyError.asStateFlow()
+
+  fun clearFolderApplyError() {
+    _folderApplyError.value = null
+  }
+
   /** Loads the device's media folders and the current exclusion set. */
   fun loadFolders() {
     viewModelScope.launch {
@@ -714,6 +1004,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (_isApplyingFolderChanges.value) return
     viewModelScope.launch {
       _isApplyingFolderChanges.value = true
+      _folderApplyError.value = null
       try {
         val previous = photoLibraryService.getExcludedBucketIds()
         val current = _excludedBucketIds.value
@@ -738,13 +1029,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
         clearSearch()
         refreshAssets()
+        _folderApplyError.value = null
+        // Only acknowledge after everything above succeeded. Running this in `finally` cleared
+        // "Unapplied changes" even when persistence or deletion threw.
+        onApplied()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Could not apply folder changes", e)
+        _folderApplyError.value = e.message ?: "Could not apply folder changes"
       } finally {
         _isApplyingFolderChanges.value = false
-        onApplied()
       }
     }
   }
@@ -777,19 +1072,47 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val searchMutex = Mutex()
   private var searchGeneration = 0
 
+  /** Raw hits of the last text query, kept so they can be re-mapped when documents finish loading. */
+  private var lastTextQuery: String = ""
+  private var lastTextQueryResults: List<SemanticRetrievalResult> = emptyList()
+
+  /**
+   * The embedder's input window is 256 tokens. A pasted paragraph used to exceed it, fail, and
+   * trip the accelerator fallback; cap the embedded text at a length that is safe even for CJK.
+   */
+  private fun cappedQuery(query: String): String =
+    if (query.length <= MAX_QUERY_CHARS) query
+    else query.take(MAX_QUERY_CHARS).also { Log.d(TAG, "Query truncated to $MAX_QUERY_CHARS characters") }
+
   fun onSearchTextChanged(newText: String, immediate: Boolean = false) {
     exitSelectionMode()
-    _searchText.value = newText
-    searchJob?.cancel()
-    val generation = ++searchGeneration
+    val normalizedQuery = newText.trim()
+    val previousQuery = _searchText.value.trim()
+    // Keep trailing spaces while typing so the next word still gets its separator, but never keep
+    // leading ones. A submitted (immediate) query always lands in the field trimmed.
+    _searchText.value = if (immediate) normalizedQuery else newText.trimStart()
 
-    if (newText.isBlank()) {
+    if (normalizedQuery.isEmpty()) {
+      searchJob?.cancel()
+      searchJob = null
+      ++searchGeneration
       _isSearching.value = false
       _searchedAsset.value = null
       _searchState.value = SearchUiState.Empty
       return
     }
 
+    // Adding or removing surrounding whitespace does not change the query. Leave the running or
+    // completed search alone instead of cancelling it and embedding the same text again.
+    if (!immediate &&
+      normalizedQuery == previousQuery &&
+      (_isSearching.value || _searchState.value is SearchUiState.Results)
+    ) {
+      return
+    }
+
+    searchJob?.cancel()
+    val generation = ++searchGeneration
     _searchedAsset.value = null
     if (_searchState.value !is SearchUiState.Results) {
       _searchState.value = SearchUiState.Loading
@@ -802,13 +1125,18 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             delay(SEARCH_DEBOUNCE_MS)
           }
           if (!isActive) return@launch
-          val service = awaitRetrievalService() ?: return@launch
+          val service = awaitRetrievalService()
+          if (service == null) {
+            Log.w(TAG, "Search model is unavailable")
+            _searchState.value = SearchUiState.Results(emptyList())
+            return@launch
+          }
           // The embed + store scan is blocking, so a cancelled search can't be interrupted.
           // Serialize queries and re-check the generation inside the lock: stale queries queued
           // behind a running one bail out instead of running one after another.
           searchMutex.withLock {
             if (generation != searchGeneration) return@launch
-            val results = service.retrieveEntities(newText.trim(), limit = 1000)
+            val results = service.retrieveEntities(cappedQuery(normalizedQuery), limit = 1000)
             if (generation != searchGeneration) return@launch
             updateSearchResults(results)
           }
@@ -845,10 +1173,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             return@launch
           }
           val imageData = ImageUtils.encodeTga(bitmap)
-          val service = awaitRetrievalService() ?: return@launch
+          val service = awaitRetrievalService()
+          if (service == null) {
+            Log.w(TAG, "Search model is unavailable")
+            _searchState.value = SearchUiState.Results(emptyList())
+            return@launch
+          }
           val results = service.retrieveEntities(imageData, seedId = asset.id, limit = 1000)
           if (generation != searchGeneration) return@launch
-          updateSearchResults(results)
+          updateSearchResults(results, includeDocuments = false)
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
@@ -889,29 +1222,65 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     return cachedAssetMap
   }
 
-  private suspend fun updateSearchResults(results: List<SemanticRetrievalResult>) {
+  private var cachedDocumentMapSource: List<DocumentAsset>? = null
+  private var cachedDocumentMap: Map<String, DocumentAsset> = emptyMap()
+
+  private fun currentDocumentMap(): Map<String, DocumentAsset> {
+    val source = _allDocuments.value
+    if (source !== cachedDocumentMapSource) {
+      cachedDocumentMap = source.associateBy { it.id }
+      cachedDocumentMapSource = source
+    }
+    return cachedDocumentMap
+  }
+
+  private suspend fun updateSearchResults(
+    results: List<SemanticRetrievalResult>,
+    includeDocuments: Boolean = true,
+  ) {
+    val generation = searchGeneration
     val assetMap = currentAssetMap()
+    val documentMap = if (includeDocuments) currentDocumentMap() else emptyMap()
     // Mapping hundreds of hits and sorting them off the main thread keeps typing smooth while
     // results land.
     val matched =
       withContext(Dispatchers.Default) {
         results
           .mapNotNull { result ->
+            if (includeDocuments) {
+              documentMap[result.id]?.let { document ->
+                return@mapNotNull DocumentGridItem(
+                  document = document,
+                  similarity = result.similarityScore ?: 0f,
+                )
+              }
+            }
+            if (result.id.startsWith(DOCUMENT_ID_PREFIX)) return@mapNotNull null
             val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
-            asset?.let { MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f) }
+            asset?.let { MediaGridItem(asset = it, similarity = result.similarityScore ?: 0f) }
           }
-          .distinctBy { it.asset.id }
+          .distinctBy { it.id }
           .sortedByDescending { it.similarity ?: 0f }
       }
+    // clearSearch() bumps the generation without taking the search mutex; without this check a
+    // mapping that was already underway could publish results after the field was cleared.
+    if (generation != searchGeneration) return
+    if (includeDocuments && _searchedAsset.value == null) {
+      lastTextQuery = _searchText.value.trim()
+      lastTextQueryResults = results
+    }
     _searchState.value = SearchUiState.Results(matched)
     _searchRevision.update { it + 1 }
   }
 
   fun clearSearch() {
     searchJob?.cancel()
+    ++searchGeneration
     _isSearching.value = false
     _searchText.value = ""
     _searchedAsset.value = null
+    lastTextQuery = ""
+    lastTextQueryResults = emptyList()
     _searchState.value = SearchUiState.Empty
     _searchRevision.update { it + 1 }
   }
@@ -1002,17 +1371,28 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _selectedIds = MutableStateFlow<Set<String>>(emptySet())
   val selectedIds: StateFlow<Set<String>> = _selectedIds.asStateFlow()
 
+  /**
+   * Whether [id] may join a selection.
+   *
+   * Every item in the grids is selectable now, media and documents alike. Search hits that are
+   * missing from `_allAssets` still resolve through [photoLibraryService.fetchAsset] when opened
+   * or shared, so requiring library membership would leave them silently unselectable.
+   */
+  private fun isSelectableItem(id: String): Boolean = id.isNotBlank()
+
   fun enterSelectionMode(assetId: String? = null) {
+    if (assetId != null && !isSelectableItem(assetId)) return
     val alreadyActive = _isSelectionModeActive.value
     _isSelectionModeActive.value = true
     // Only seed the selection on the first entry; long-pressing again inside selection mode must
-    // not throw away what is already picked (it just starts a new drag anchored on that photo).
+    // not throw away what is already picked (it just starts a new drag anchored on that item).
     if (assetId != null && (!alreadyActive || _selectedIds.value.isEmpty())) {
       _selectedIds.value = setOf(assetId)
     }
   }
 
-  fun togglePhotoSelection(assetId: String) {
+  fun toggleItemSelection(assetId: String) {
+    if (!isSelectableItem(assetId)) return
     _selectedIds.update { if (assetId in it) it - assetId else it + assetId }
     if (_selectedIds.value.isEmpty()) {
       _isSelectionModeActive.value = false
@@ -1022,14 +1402,16 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /**
    * Sets the selected state of [assetIds] in one go. Used by drag-to-select, which recomputes its
    * whole run every frame, so these calls are idempotent by design (unlike
-   * [togglePhotoSelection]). Only honoured while selection mode is on, so a drag that is still
-   * unwinding when the user backs out cannot resurrect a selection. Deselecting the last photo
+   * [toggleItemSelection]). Only honoured while selection mode is on, so a drag that is still
+   * unwinding when the user backs out cannot resurrect a selection. Deselecting the last item
    * leaves selection mode, exactly like tapping the last selected tile does.
    */
-  fun setPhotosSelected(assetIds: Collection<String>, selected: Boolean) {
+  fun setItemsSelected(assetIds: Collection<String>, selected: Boolean) {
     if (assetIds.isEmpty() || !_isSelectionModeActive.value) return
+    val filtered = assetIds.filter { isSelectableItem(it) }
+    if (filtered.isEmpty()) return
     _selectedIds.update { current ->
-      if (selected) current + assetIds else current - assetIds
+      if (selected) current + filtered else current - filtered
     }
     if (_selectedIds.value.isEmpty()) {
       _isSelectionModeActive.value = false
@@ -1041,6 +1423,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     _selectedIds.value = emptySet()
   }
 
+  /** Hides the current selection; see [hideIds]. */
+  fun removeSelectedItems() {
+    val ids = _selectedIds.value
+    if (ids.isEmpty()) return
+    exitSelectionMode()
+    clearSearch()
+    hideIds(ids)
+  }
+
   /**
    * Hides [ids] from this app (like Edge Gallery's "remove from album") and deletes their vector
    * records so they no longer appear in search. The device files are untouched.
@@ -1049,27 +1440,48 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * as a single action; the bookkeeping - the removed-ids preference and the bulk index deletion -
    * happens behind it without re-reading the library or flashing the indexing card.
    */
-  fun removeSelectedPhotos() {
-    val ids = _selectedIds.value
+  fun hideIds(ids: Set<String>) {
     if (ids.isEmpty()) return
+    val documents = _allDocuments.value.filter { it.id in ids }
+    val documentIds = documents.map { it.id }.toSet()
+    val mediaIds = ids.filterNot { it.startsWith(DOCUMENT_ID_PREFIX) }.toSet()
     _allAssets.update { assets -> assets.filterNot { it.id in ids } }
-    exitSelectionMode()
-    clearSearch()
+    _allDocuments.update { assets -> assets.filterNot { it.id in ids } }
+    _hiddenIds.update { it + ids }
     viewModelScope.launch {
       try {
-        photoLibraryService.removeAssets(ids)
+        val app = getApplication<Application>()
+        // Invalidate any active run before recording exclusions. The vector deletion below then
+        // wins even if the worker was in the middle of inserting one of these documents.
+        MediaIndexingWorker.cancel(app)
+        MediaIndexingWorker.bumpRunToken(app)
+        if (mediaIds.isNotEmpty()) photoLibraryService.removeAssets(mediaIds)
+        val excludedDocuments =
+          documents
+            .filter { it.sourceUri.isNotBlank() }
+            .associate { it.id to it.sourceUri }
+        documentLibraryService.excludeDocuments(excludedDocuments)
+        DocumentIndexMetaStore.remove(app, documentIds)
         // A library refresh that raced this removal could have put the items back in the grid;
         // drop them again, now that the removed-ids preference is on disk.
-        _allAssets.update { assets -> assets.filterNot { it.id in ids } }
-        retrievalService?.let { service ->
-          // Re-read the store first so rows added since the last sync are removed too.
-          service.loadFromDatabase()
-          service.deleteRecordsForAssets(ids)
+        _allAssets.update { assets -> assets.filterNot { it.id in mediaIds } }
+        _allDocuments.update { assets -> assets.filterNot { it.id in documentIds } }
+        val removedIds = mediaIds + documentIds
+        if (removedIds.isNotEmpty()) {
+          awaitRetrievalService()?.let { service ->
+            // Re-read the store first so rows added since the last sync are removed too.
+            service.loadFromDatabase()
+            service.deleteRecordsForAssets(removedIds)
+          }
+          MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
+          refreshUnavailableIds()
         }
+        reloadDocumentLibrary()
+        startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Failed to remove photos", e)
+        Log.e(TAG, "Failed to remove selected items", e)
       }
     }
   }
@@ -1077,6 +1489,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Loads the stored embedding for a record (for the vector details dialog). */
   suspend fun fetchRecordEmbedding(id: String): SemanticRetrievalResult? =
     awaitRetrievalService()?.fetchRecord(id)
+
+  override fun onCleared() {
+    // MakeService always creates a new instance, so finishing the activity used to leave one open
+    // database handle (and eventually a full in-memory index) behind per recreation.
+    retrievalService?.let { ModelProvider.releaseService(it) }
+    retrievalService = null
+    super.onCleared()
+  }
 }
 
 /** Outcome of an index file import, surfaced to the UI. */

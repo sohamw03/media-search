@@ -15,8 +15,14 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.sohamw03.mediasearch.R
-import com.sohamw03.mediasearch.common.ImageUtils
 import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
+import com.sohamw03.mediasearch.documents.DocumentAsset
+import com.sohamw03.mediasearch.documents.DocumentIndexMeta
+import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
+import com.sohamw03.mediasearch.documents.DocumentLibraryService
+import com.sohamw03.mediasearch.documents.DocumentLoadResult
+import com.sohamw03.mediasearch.documents.DocumentTextExtractor
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
@@ -63,6 +69,12 @@ constructor(
   private val runAttemptedIds = linkedSetOf<String>()
   private var runPreviouslyUnavailable: Set<String> = emptySet()
 
+  /**
+   * Identifies the enqueue this run belongs to. Retry/rebuild bump the persisted token; a
+   * cancelled older run must not write its failure list back after that clear.
+   */
+  private var runToken = 0L
+
   init {
     ensureNotificationChannels()
   }
@@ -92,6 +104,7 @@ constructor(
         Log.e(TAG, "Missing model path for MediaIndexingWorker")
         return@withContext Result.failure()
       }
+      runToken = inputData.getLong(KEY_RUN_TOKEN, 0L)
 
       val dbPath = ModelProvider.databasePath(applicationContext)
 
@@ -119,6 +132,10 @@ constructor(
 
       val photoService: PhotoLibraryService =
         DefaultPhotoLibraryService(applicationContext, ioDispatcher = ioDispatcher)
+      val documentLibraryService =
+        DocumentLibraryService(applicationContext, ioDispatcher = ioDispatcher)
+      val documentTextExtractor =
+        DocumentTextExtractor(applicationContext, ioDispatcher = ioDispatcher)
       val retrievalService =
         SemanticRetrievalService(
           context = applicationContext,
@@ -128,7 +145,13 @@ constructor(
         )
 
       try {
-        indexUserPhotos(photoService, retrievalService, embedder)
+        indexLibrary(
+          photoLibraryService = photoService,
+          documentLibraryService = documentLibraryService,
+          documentTextExtractor = documentTextExtractor,
+          semanticRetrievalService = retrievalService,
+          embedder = embedder,
+        )
         withContext(NonCancellable) { flushRunBookkeeping() }
         Result.success()
       } catch (e: CancellationException) {
@@ -147,23 +170,106 @@ constructor(
       }
     }
 
-  private suspend fun indexUserPhotos(
+  private suspend fun indexLibrary(
     photoLibraryService: PhotoLibraryService,
+    documentLibraryService: DocumentLibraryService,
+    documentTextExtractor: DocumentTextExtractor,
     semanticRetrievalService: SemanticRetrievalService,
     embedder: OnDeviceEmbedder,
   ): Int {
     // One MediaStore pass supplies both the IDs and the metadata the loop needs, instead of a
-    // fetchAsset() query per item.
-    val allAssets = photoLibraryService.fetchAllAssets()
+    // fetchAsset() query per item. A missing media permission must not prevent document indexing.
+    val allAssets =
+      try {
+        photoLibraryService.fetchAllAssets()
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        Log.w(TAG, "Could not read the media library: ${e.message}", e)
+        emptyList()
+      }
     val assetById = allAssets.associateBy { it.id }
-    val allIds = allAssets.map { it.id }
+    val documentLoad =
+      try {
+        documentLibraryService.fetchDocuments()
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        Log.w(TAG, "Could not enumerate document sources: ${e.message}", e)
+        DocumentLoadResult(
+          documents = emptyList(),
+          allSourcesReadable = false,
+          errors = listOf(e.message ?: "could not enumerate document sources"),
+        )
+      }
+    val allDocuments = documentLoad.documents
+    val documentById = allDocuments.associateBy { it.id }
+    val mediaIds = allAssets.map { it.id }
+    val documentIds = allDocuments.map { it.id }
+    val allIds = mediaIds + documentIds
     val indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
+    // ID membership alone treated an edited file as done forever. Compare the timestamp/size the
+    // file had when it was embedded against what the provider reports now (documents keep it in
+    // DocumentIndexMetaStore; media uses a compact TSV beside the index).
+    val documentMeta = DocumentIndexMetaStore.read(applicationContext)
+    // Documents indexed before edit detection existed have vectors but no fingerprint. Record
+    // their current metadata once so later edits are noticed; re-embedding all of them now would
+    // be a needless full pass.
+    val missingDocumentMeta = allDocuments.filter { it.id in indexedSet && it.id !in documentMeta }
+    if (missingDocumentMeta.isNotEmpty()) {
+      DocumentIndexMetaStore.writeAll(
+        applicationContext,
+        missingDocumentMeta.associate { document ->
+          document.id to
+            DocumentIndexMeta(
+              lastModified = document.lastModified,
+              sizeBytes = document.sizeBytes,
+            )
+        },
+      )
+    }
+    val changedDocumentIds =
+      allDocuments
+        .asSequence()
+        .filter { document ->
+          if (document.id !in indexedSet) return@filter false
+          val previous = documentMeta[document.id] ?: return@filter false
+          previous.lastModified != document.lastModified || previous.sizeBytes != document.sizeBytes
+        }
+        .map { it.id }
+        .toSet()
+    var mediaFingerprints = MediaFingerprintStore.read(applicationContext)
+    val missingMediaFingerprints =
+      allAssets.filter { it.id in indexedSet && it.id !in mediaFingerprints }
+    if (missingMediaFingerprints.isNotEmpty()) {
+      mediaFingerprints =
+        mediaFingerprints +
+          missingMediaFingerprints.associate { asset -> asset.id to asset.fingerprint }
+      MediaFingerprintStore.write(applicationContext, mediaFingerprints)
+    }
+    val changedMediaIds =
+      allAssets
+        .asSequence()
+        .filter { asset ->
+          if (asset.id !in indexedSet) return@filter false
+          val previous = mediaFingerprints[asset.id] ?: return@filter false
+          previous != asset.fingerprint
+        }
+        .map { it.id }
+        .toSet()
+    val changedIds = changedDocumentIds + changedMediaIds
+    if (changedIds.isNotEmpty()) {
+      // The store may append on insert; drop the old row first so an edited item cannot match
+      // through its stale embedding.
+      semanticRetrievalService.deleteRecordsForAssets(changedIds)
+      Log.d(TAG, "Re-indexing ${changedIds.size} edited item(s)")
+    }
     // Files that already failed are skipped until the user explicitly retries them. Otherwise a
     // handful of unreadable files would start a worker (and load the embedding model) on every
     // launch. An ID that has since become indexed is dropped from the failure list.
     runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - indexedSet
     val unindexedIds =
-      allIds.filter { !indexedSet.contains(it) && it !in runPreviouslyUnavailable }
+      allIds.filter {
+        (!indexedSet.contains(it) || it in changedIds) && it !in runPreviouslyUnavailable
+      }
     val totalCount = allIds.size
     var processedCount = allIds.size - unindexedIds.size
     var addedCount = 0
@@ -172,7 +278,7 @@ constructor(
     if (unindexedIds.isEmpty()) {
       Log.d(
         TAG,
-        "All readable media already indexed; skipping background worker " +
+        "All readable media and documents already indexed; skipping background worker " +
           "(${runPreviouslyUnavailable.size} unreadable file(s) left alone)",
       )
       setProgress(
@@ -246,6 +352,11 @@ constructor(
       )
     }
 
+    // Metadata for every document indexed in this run, written in one SharedPreferences edit at
+    // the end. Writing per document re-parsed and re-serialized the whole map each time, which is
+    // quadratic in the document count.
+    val documentMetaUpdates = LinkedHashMap<String, DocumentIndexMeta>()
+
     for (id in unindexedIds) {
       if (isStopped) {
         Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
@@ -259,59 +370,75 @@ constructor(
 
       try {
         runAttemptedIds.add(id)
-        val asset = assetById[id]
-        if (asset == null) {
-          Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
-          recordFailure(id, "No longer in the library (removed or excluded)")
-          processedCount++
-          publishProgress()
-          continue
-        }
-        if (asset.isAudio) {
-          if (!embedder.supportsAudio()) {
-            recordFailure(id, "The embedding model build on this device cannot embed audio")
+        if (id.startsWith(DOCUMENT_ID_PREFIX)) {
+          val document = documentById[id]
+          if (document == null) {
+            Log.d(TAG, "Skipping $id: document is no longer in the library")
+            recordFailure(id, "No longer in the library (removed or unreadable)")
             processedCount++
             publishProgress()
             continue
           }
-          val windows = photoLibraryService.loadAudioWindows(asset)
-          if (windows.isEmpty()) {
-            recordFailure(id, "No audible audio could be decoded")
-            processedCount++
-            publishProgress()
-            continue
-          }
-          semanticRetrievalService.addMultimodalRecord(
-            id = id,
-            parts = windows.map { EmbedPart.Audio(it.samples) },
-            metadata =
-              mapOf(
-                "displayName" to asset.displayName,
-                "locationName" to "",
-                "isVideo" to "false",
-                "isAudio" to "true",
-              ),
+          indexDocument(
+            document = document,
+            documentTextExtractor = documentTextExtractor,
+            semanticRetrievalService = semanticRetrievalService,
+            metaUpdates = documentMetaUpdates,
           )
         } else {
-          val keyframes = photoLibraryService.loadKeyframes(asset, targetDimension = 1024)
-          if (keyframes.isEmpty()) {
-            recordFailure(id, "No readable frames could be extracted")
+          val asset = assetById[id]
+          if (asset == null) {
+            Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
+            recordFailure(id, "No longer in the library (removed or excluded)")
             processedCount++
             publishProgress()
             continue
           }
-          val imageDataList = keyframes.map { ImageUtils.encodeTga(it) }
+          if (asset.isAudio) {
+            if (!embedder.supportsAudio()) {
+              recordFailure(id, "The embedding model build on this device cannot embed audio")
+              processedCount++
+              publishProgress()
+              continue
+            }
+            val audio = photoLibraryService.loadAudioWindows(asset)
+            if (audio.windows.isEmpty()) {
+              recordFailure(id, audio.failureReason ?: "No audible audio could be decoded")
+              processedCount++
+              publishProgress()
+              continue
+            }
+            semanticRetrievalService.addMultimodalRecord(
+              id = id,
+              parts = audio.windows.map { EmbedPart.Audio(it.samples) },
+              metadata =
+                mapOf(
+                  "displayName" to asset.displayName,
+                  "locationName" to "",
+                  "isVideo" to "false",
+                  "isAudio" to "true",
+                ),
+            )
+          } else {
+            val imageDataList = photoLibraryService.loadKeyframeImages(asset, targetDimension = 1024)
+            if (imageDataList.isEmpty()) {
+              recordFailure(id, "No readable frames could be extracted")
+              processedCount++
+              publishProgress()
+              continue
+            }
 
-          semanticRetrievalService.addRecord(
-            id = id,
-            imageDataList = imageDataList,
-            metadata =
-              mapOf(
-                "displayName" to asset.displayName,
-                "locationName" to "",
-                "isVideo" to asset.isVideo.toString(),
-              ),
-          )
+            semanticRetrievalService.addRecord(
+              id = id,
+              imageDataList = imageDataList,
+              metadata =
+                mapOf(
+                  "displayName" to asset.displayName,
+                  "locationName" to "",
+                  "isVideo" to asset.isVideo.toString(),
+                ),
+            )
+          }
         }
 
         processedCount++
@@ -324,7 +451,7 @@ constructor(
       } catch (e: Exception) {
         if (e is CancellationException) throw e
         val reason = "${e.javaClass.simpleName}: ${e.message}"
-        Log.w(TAG, "*** Failed to index photo $id: $reason", e)
+        Log.w(TAG, "*** Failed to index $id: $reason", e)
         recordFailure(id, reason)
         processedCount++
         publishProgress()
@@ -338,12 +465,78 @@ constructor(
         else BACKGROUND_ITEM_DELAY_MS
       )
     }
+    // Record what this run actually saw, so a later edit can be detected. Failures are left out:
+    // they must keep being retried rather than look like an indexed, unchanged file.
+    DocumentIndexMetaStore.writeAll(applicationContext, documentMetaUpdates)
+    val fingerprints =
+      buildMap {
+        for (asset in allAssets) {
+          if (asset.id in runFailedIds) continue
+          if (asset.id in runPreviouslyUnavailable && asset.id !in runAttemptedIds) continue
+          put(asset.id, asset.fingerprint)
+        }
+      }
+    MediaFingerprintStore.write(applicationContext, fingerprints)
     return addedCount
+  }
+
+  /**
+   * Extracts one document and stores exactly one vector for it. The extractor merges page/section
+   * embeddings inside [SemanticRetrievalService.addMultimodalRecord].
+   */
+  private suspend fun indexDocument(
+    document: DocumentAsset,
+    documentTextExtractor: DocumentTextExtractor,
+    semanticRetrievalService: SemanticRetrievalService,
+    metaUpdates: MutableMap<String, DocumentIndexMeta>,
+  ) {
+    val extraction = documentTextExtractor.extract(document)
+    if (extraction.textChars == 0 && extraction.parts.none { it is EmbedPart.Image }) {
+      throw IllegalStateException("No readable content was found")
+    }
+    val metadata =
+      buildMap {
+        put("displayName", document.displayName)
+        put("uri", document.uri.toString())
+        put("mimeType", document.mimeType)
+        put("sourceUri", document.sourceUri)
+        put("lastModified", document.lastModified.toString())
+        put("sizeBytes", document.sizeBytes.toString())
+        put("documentKind", document.kind.name.lowercase())
+        put("isDocument", "true")
+        put("isVideo", "false")
+        put("isAudio", "false")
+        put("scanned", extraction.scanned.toString())
+        put("truncated", extraction.truncated.toString())
+        put("textChars", extraction.textChars.toString())
+        extraction.pageCount?.let { put("pageCount", it.toString()) }
+        if (extraction.snippet.isNotBlank()) put("snippet", extraction.snippet)
+      }
+    semanticRetrievalService.addMultimodalRecord(
+      id = document.id,
+      parts = extraction.parts,
+      metadata = metadata,
+    )
+    metaUpdates[document.id] =
+      DocumentIndexMeta(
+        scanned = extraction.scanned,
+        truncated = extraction.truncated,
+        pageCount = extraction.pageCount,
+        snippet = extraction.snippet,
+        lastModified = document.lastModified,
+        sizeBytes = document.sizeBytes,
+      )
   }
 
   /** Persists the ids that could not be indexed during this run, along with why. */
   private suspend fun flushRunBookkeeping() {
     if (!runReachedLibrary) return
+    // A Retry/Rebuild bumps the persisted token before enqueueing. If it no longer matches, this
+    // run was superseded and must not write its failure snapshot back over the cleared list.
+    if (currentRunToken(applicationContext) != runToken) {
+      Log.d(TAG, "Skipping bookkeeping flush from a superseded indexing run")
+      return
+    }
     // Read the current list rather than reusing the start-of-run snapshot: a Retry clears the
     // preferences while the old worker is being cancelled, and writing the snapshot back here
     // would resurrect the skipped failures and defeat the retry. Keep anything still present,
@@ -426,12 +619,14 @@ constructor(
     const val KEY_MAX_INPUT_SEQUENCE_LENGTH = "key_media_indexing_max_input_sequence_length"
     const val KEY_VISION_TOKEN_BUDGET = "key_media_indexing_vision_token_budget"
     const val KEY_TRIGGER = "key_media_indexing_trigger"
+    const val KEY_RUN_TOKEN = "key_media_indexing_run_token"
 
     /** Trigger labels attached to enqueued runs. */
     const val TRIGGER_AUTO = "auto"
     const val TRIGGER_REBUILD = "rebuild"
     const val TRIGGER_RESUME = "resume"
     const val TRIGGER_FOLDERS = "folders"
+    const val TRIGGER_DOCUMENTS = "documents"
     const val TRIGGER_RETRY = "retry"
 
     /** Per-item pacing while the app is visible: fast enough to finish, slow enough to stay cool. */
@@ -443,6 +638,7 @@ constructor(
     private const val PREFS_NAME = "media_search_indexing_prefs"
     private const val KEY_UNAVAILABLE_IDS = "unavailable_asset_ids"
     private const val KEY_UNAVAILABLE_REASONS = "unavailable_asset_reasons"
+    private const val KEY_CURRENT_RUN_TOKEN = "current_run_token"
 
     /** Longest failure reason kept per asset, so one bad message cannot bloat the prefs. */
     private const val MAX_FAILURE_REASON_CHARS = 200
@@ -466,6 +662,15 @@ constructor(
         .remove(KEY_UNAVAILABLE_IDS)
         .remove(KEY_UNAVAILABLE_REASONS)
         .apply()
+    }
+
+    /** Drops [ids] from the failure list, e.g. after the document source that owned them was removed. */
+    fun forgetUnavailableIds(context: Context, ids: Set<String>) {
+      if (ids.isEmpty()) return
+      val current = unavailableAssetIds(context)
+      if (current.none { it in ids }) return
+      val reasons = unavailableAssetReasons(context).filterKeys { it !in ids }
+      persistUnavailableIds(context, current - ids, reasons)
     }
 
     /**
@@ -524,6 +729,9 @@ constructor(
         add(KEY_MAX_INPUT_SEQUENCE_LENGTH to maxInputSequenceLength)
         add(KEY_VISION_TOKEN_BUDGET to visionTokenBudget)
         add(KEY_TRIGGER to trigger)
+        // A run that replaces the unique work is a fresh start: bump the token so a cancelled
+        // older worker cannot flush its failure list over the state this run is about to rebuild.
+        add(KEY_RUN_TOKEN to if (forceRestart) bumpRunToken(context) else currentRunToken(context))
       }
       val workRequest =
         OneTimeWorkRequestBuilder<MediaIndexingWorker>()
@@ -531,12 +739,30 @@ constructor(
           .addTag(UNIQUE_WORK_NAME)
           .build()
 
-      WorkManager.getInstance(context)
-        .enqueueUniqueWork(
-          UNIQUE_WORK_NAME,
-          if (forceRestart) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
-          workRequest,
-        )
+      val policy =
+        when {
+          forceRestart -> ExistingWorkPolicy.REPLACE
+          // A document/folder added while a run is active used to be discarded by KEEP: the
+          // running worker had already snapshotted the library. Queue a follow-up run instead.
+          trigger == TRIGGER_DOCUMENTS || trigger == TRIGGER_FOLDERS ->
+            ExistingWorkPolicy.APPEND_OR_REPLACE
+          else -> ExistingWorkPolicy.KEEP
+        }
+      WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, workRequest)
+    }
+
+    /** The token the next non-replacing enqueue should carry. */
+    fun currentRunToken(context: Context): Long =
+      context
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getLong(KEY_CURRENT_RUN_TOKEN, 0L)
+
+    /** Invalidates the bookkeeping of any run that is still winding down. */
+    fun bumpRunToken(context: Context): Long {
+      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val next = prefs.getLong(KEY_CURRENT_RUN_TOKEN, 0L) + 1L
+      prefs.edit().putLong(KEY_CURRENT_RUN_TOKEN, next).apply()
+      return next
     }
 
     fun cancel(context: Context) {

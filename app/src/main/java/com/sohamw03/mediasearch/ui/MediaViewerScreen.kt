@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
@@ -276,6 +277,9 @@ private fun ViewerTopChrome(
       IconButton(onClick = { ShareUtils.shareAsset(context, asset) }) {
         Icon(Icons.Default.Share, contentDescription = "Share", tint = Color.White)
       }
+      IconButton(onClick = { ShareUtils.openWith(context, asset) }) {
+        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open with", tint = Color.White)
+      }
     }
     if (onShowInfo != null) {
       IconButton(onClick = onShowInfo) {
@@ -308,12 +312,14 @@ private fun ViewerBottomChrome(
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
-      if (asset.filePath.isNotBlank()) {
+      // The file name is already above, so only the folder is worth showing here.
+      val directory = remember(asset.filePath) { asset.filePath.substringBeforeLast('/', "") }
+      if (directory.isNotBlank()) {
         Text(
-          text = asset.filePath,
+          text = directory,
           color = Color.White.copy(alpha = 0.6f),
           style = MaterialTheme.typography.labelSmall,
-          maxLines = 2,
+          maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
       }

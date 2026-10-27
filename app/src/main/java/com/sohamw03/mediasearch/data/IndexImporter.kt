@@ -32,6 +32,61 @@ object IndexImporter {
   }
 
   /**
+   * Finishes or undoes an import that was interrupted by process death.
+   *
+   * Import parks the current database at `<name>.previous` while the selected file is installed.
+   * If the process died in that window the live path is missing (or holds a partial copy) and the
+   * parked file is the only complete index. This must run before anything opens the vector store;
+   * otherwise the next import would sweep the parked file and the user's index would be gone.
+   *
+   * @return true when a database was restored from the parked copy.
+   */
+  fun recoverInterruptedImport(context: Context): Boolean {
+    val target = File(ModelProvider.databasePath(context))
+    val dir = target.parentFile ?: return false
+    val tmp = File(dir, "${target.name}.import")
+    val backup = File(dir, "${target.name}.previous")
+    // A partially copied import is never usable.
+    deleteWithSidecars(tmp)
+    if (!backup.exists()) return false
+
+    if (!looksLikeSqliteDatabase(target)) {
+      Log.w(TAG, "Restoring ${target.name} from an interrupted import")
+      deleteWithSidecars(target)
+      val restored =
+        backup.renameTo(target) ||
+          runCatching {
+            backup.copyTo(target, overwrite = true)
+            // A short copy still starts with the SQLite header, so compare the full length.
+            target.length() == backup.length()
+          }.getOrDefault(false)
+      if (!restored) {
+        Log.e(TAG, "Could not restore the parked index at ${backup.absolutePath}")
+        // Never leave a half-written live file next to the only good copy: the next launch
+        // would treat it as intact and delete the parked database.
+        deleteWithSidecars(target)
+        return false
+      }
+      // The parked WAL/journal belongs to the restored database.
+      for (suffix in SQLITE_SIDECAR_SUFFIXES) {
+        val parked = File(dir, backup.name + suffix)
+        val live = File(dir, target.name + suffix)
+        live.delete()
+        if (parked.exists() && !parked.renameTo(live)) parked.delete()
+      }
+      if (backup.exists()) deleteWithSidecars(backup)
+      return true
+    }
+
+    // The live database is intact, so the parked rollback is stale.
+    deleteWithSidecars(backup)
+    for (suffix in SQLITE_SIDECAR_SUFFIXES) {
+      File(dir, backup.name + suffix).delete()
+    }
+    return false
+  }
+
+  /**
    * Copies the database at [uri] over the app's vector store, after validating it.
    *
    * The current database is kept aside as a rollback until the new file is in place, so a failed
@@ -46,11 +101,14 @@ object IndexImporter {
       }
       dir.mkdirs()
 
+      // Settle any earlier interrupted import before looking at the scratch files, so a stale
+      // `.previous` is either restored or removed deliberately rather than swept.
+      recoverInterruptedImport(context)
+
       val tmp = File(dir, "${target.name}.import")
       val backup = File(dir, "${target.name}.previous")
-      // Sweep scratch files (and their SQLite sidecars) from previous attempts.
+      // Sweep the scratch file and its sidecars from previous attempts.
       deleteWithSidecars(tmp)
-      deleteWithSidecars(backup)
 
       try {
         val input = context.contentResolver.openInputStream(uri)
@@ -95,16 +153,18 @@ object IndexImporter {
         }
 
         deleteSidecars(tmp)
-        var installed = tmp.renameTo(target)
+        // Rename rather than copy over the live file: a copy interrupted by process death would
+        // leave a truncated database whose SQLite header still looks valid, and startup recovery
+        // would then discard the parked rollback.
+        val installed = tmp.renameTo(target)
         if (!installed) {
-          installed = runCatching { tmp.copyTo(target, overwrite = true) }.isSuccess
           deleteWithSidecars(tmp)
-        }
-        if (!installed) {
           // Put the previous database back, sidecars and all.
-          target.delete()
-          if (backup.exists()) backup.renameTo(target)
-          for ((from, to) in parkedSidecars) if (to.exists()) to.renameTo(from)
+          if (backup.exists()) {
+            target.delete()
+            backup.renameTo(target)
+            for ((from, to) in parkedSidecars) if (to.exists()) to.renameTo(from)
+          }
           return@withContext ImportResult.Failure("Couldn't write the index into app storage.")
         }
         backup.delete()
