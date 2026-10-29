@@ -3,26 +3,35 @@ package com.sohamw03.mediasearch.ui
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,8 +39,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -42,6 +53,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -49,6 +61,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -56,6 +70,8 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.PhotoCamera
@@ -93,12 +109,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -107,18 +126,35 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -127,13 +163,19 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.WorkManager
 import com.sohamw03.mediasearch.data.ModelStore
+import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
+import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
+import com.sohamw03.mediasearch.search.SearchAttachment
+import com.sohamw03.mediasearch.search.SearchAttachmentKind
+import com.sohamw03.mediasearch.search.SearchAttachmentPreviews
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** How long the completed home-header status stays before fading away (it reappears when needed). */
@@ -304,6 +346,18 @@ fun MediaSearchApp(viewModel: MediaSearchViewModel = viewModel()) {
 fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val context = LocalContext.current
 
+  var hasRecordAudioPermission by
+    remember {
+      mutableStateOf(
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+          PackageManager.PERMISSION_GRANTED
+      )
+    }
+  val recordAudioPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      hasRecordAudioPermission = granted
+    }
+
   // -------------------------------------------------------------------------------------------
   // Media access
   // -------------------------------------------------------------------------------------------
@@ -329,11 +383,9 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
-  val pickImageLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-      if (uri != null) {
-        viewModel.searchSimilarFromUri(uri)
-      }
+  val pickSearchFilesLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+      viewModel.addSearchAttachments(uris)
     }
 
   // -------------------------------------------------------------------------------------------
@@ -348,7 +400,9 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val searchText by viewModel.searchText.collectAsState()
   val searchState by viewModel.searchState.collectAsState()
   val isSearching by viewModel.isSearching.collectAsState()
-  val searchedAsset by viewModel.searchedAsset.collectAsState()
+  val searchAttachments by viewModel.searchAttachments.collectAsState()
+  val isRecording by viewModel.isRecording.collectAsState()
+  val recordingElapsedMs by viewModel.recordingElapsedMs.collectAsState()
   val selectedIds by viewModel.selectedIds.collectAsState()
   val isSelectionMode by viewModel.isSelectionModeActive.collectAsState()
   val isCameraActive by viewModel.isLiveCameraSearchActive.collectAsState()
@@ -415,9 +469,17 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   // Back steps back through the gallery before it closes the app: first leave selection mode,
   // then clear the active search. Fullscreen overlays are composed later, so they take back
   // first (each with a predictive-back peek).
-  BackHandler(enabled = isSelectionMode || searchText.isNotEmpty()) {
+  BackHandler(
+    enabled =
+      isSelectionMode ||
+        searchText.isNotEmpty() ||
+        searchAttachments.isNotEmpty() ||
+        isRecording
+  ) {
     if (isSelectionMode) {
       viewModel.exitSelectionMode()
+    } else if (isRecording) {
+      viewModel.cancelVoiceSearch()
     } else {
       viewModel.clearSearch()
     }
@@ -565,6 +627,13 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       showHeaderStatus = true
     }
   }
+  // Fade in place so the status keeps its baseline with the title while it disappears.
+  val headerStatusAlpha by
+    animateFloatAsState(
+      targetValue = if (showHeaderStatus) 1f else 0f,
+      animationSpec = tween(durationMillis = 240),
+      label = "headerStatusAlpha",
+    )
   // The drawer card is the home for indexing progress. It also stays for unreadable files, which
   // are otherwise invisible now that automatic runs skip them.
   val showIndexingCard =
@@ -589,6 +658,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     remember(libraryItems, selectedFilters) {
       libraryItems.filter { selectedFilters.matches(it) }
     }
+  // Slide-select needs the full ordered id list, not just the visible tiles: auto-scrolling moves
+  // tiles off-screen and the run must keep covering them.
+  val visibleResultKeys = remember(visibleResults) { visibleResults.orEmpty().map { it.id } }
+  val visibleItemKeys = remember(visibleItems) { visibleItems.map { it.id } }
   val viewerAssets =
     remember(currentResults, visibleResults, visibleItems) {
       val source = if (currentResults != null) visibleResults.orEmpty() else visibleItems
@@ -674,7 +747,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             showAiModel = true
           }
 
-          Spacer(modifier = Modifier.height(4.dp))
+          Spacer(modifier = Modifier.height(8.dp))
           HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
           Spacer(modifier = Modifier.height(8.dp))
 
@@ -689,7 +762,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           )
 
           if (hiddenIds.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
             Spacer(modifier = Modifier.height(8.dp))
 
@@ -718,25 +791,23 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             }
           },
           title = {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text("Media Search", fontWeight = FontWeight.Bold)
+            Row(modifier = Modifier.fillMaxWidth()) {
+              Text(
+                "Media Search",
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.alignByBaseline(),
+              )
               Spacer(modifier = Modifier.weight(1f))
-              AnimatedVisibility(
-                visible = showHeaderStatus,
-                enter = fadeIn(),
-                exit = fadeOut(),
-              ) {
-                Text(
-                  text = headerStatusSummary,
-                  modifier = Modifier.padding(start = 12.dp, end = HEADER_STATUS_END_GAP),
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  textAlign = TextAlign.End,
-                )
-              }
+              Text(
+                text = headerStatusSummary,
+                modifier =
+                  Modifier.alignByBaseline()
+                    .padding(start = 12.dp, end = HEADER_STATUS_END_GAP)
+                    .graphicsLayer { alpha = headerStatusAlpha },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.End,
+              )
             }
           },
         )
@@ -764,25 +835,36 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           !canReadMedia && allDocuments.isEmpty() -> PermissionRequestContent(onGrant = requestAccess)
 
           searchState is SearchUiState.Loading -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+              modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
+              contentAlignment = Alignment.Center,
+            ) {
               CircularProgressIndicator()
             }
           }
 
           currentResults != null -> {
             val shownResults = visibleResults.orEmpty()
+            val seedAttachment = searchAttachments.firstOrNull { it.seedAssetId != null }
             Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+              modifier =
+                Modifier.fillMaxWidth()
+                  .padding(horizontal = 16.dp, vertical = 4.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
                 text =
-                  if (searchedAsset != null) {
-                    "Similar to \"${searchedAsset?.displayName}\""
-                  } else {
-                    "${shownResults.size} results for \"${searchText.trim()}\""
+                  when {
+                    seedAttachment != null && searchText.isBlank() -> "Similar to"
+                    seedAttachment != null -> "Similar to · \"${searchText.trim()}\""
+                    searchText.isBlank() ->
+                      if (shownResults.size == 1) "1 result" else "${shownResults.size} results"
+                    else ->
+                      "${shownResults.size} results for \"${searchText.trim()}\""
                   },
                 style = MaterialTheme.typography.labelLarge,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
               )
               if (isSearching) {
@@ -792,18 +874,13 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               TextButton(onClick = viewModel::clearSearch) { Text("Clear") }
             }
 
-            if (currentResults.isEmpty() && !isSearching) {
-              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (shownResults.isEmpty() && !isSearching) {
+              Box(
+                modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
+                contentAlignment = Alignment.Center,
+              ) {
                 Text(
                   text = "No matches. Try different words.",
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  textAlign = TextAlign.Center,
-                )
-              }
-            } else if (shownResults.isEmpty() && !isSearching) {
-              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                  text = filterEmptyMessage,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,
                 )
@@ -821,6 +898,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       gridState = gridState,
                       selectionMode = isSelectionMode,
                       selectedIds = selectedIds,
+                      itemKeys = visibleResultKeys,
                       onSetSelected = viewModel::setItemsSelected,
                     ),
               ) {
@@ -832,7 +910,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                         asset = asset,
                         photoLibraryService = viewModel.photoLibraryService,
                         isSelected = asset.id in selectedIds,
-                        isSelectionMode = isSelectionMode,
                         similarity = item.similarity,
                         onClick = {
                           if (isSelectionMode) {
@@ -876,13 +953,19 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           }
 
           (isLoadingAssets || isLoadingDocuments) && libraryItems.isEmpty() -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+              modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
+              contentAlignment = Alignment.Center,
+            ) {
               CircularProgressIndicator()
             }
           }
 
           libraryItems.isEmpty() -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+              modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
+              contentAlignment = Alignment.Center,
+            ) {
               Text(
                 text = "No photos, videos, audio, or documents found on this device.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -915,6 +998,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     gridState = gridState,
                     selectionMode = isSelectionMode,
                     selectedIds = selectedIds,
+                    itemKeys = visibleItemKeys,
                     onSetSelected = viewModel::setItemsSelected,
                   ),
             ) {
@@ -926,7 +1010,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                       asset = asset,
                       photoLibraryService = viewModel.photoLibraryService,
                       isSelected = asset.id in selectedIds,
-                      isSelectionMode = isSelectionMode,
                       isDimmed =
                         pendingCount > 0 && asset.id !in indexedIds && asset.id !in unavailableIds,
                       onClick = {
@@ -996,20 +1079,32 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         ) {
           FloatingSearchBar(
             searchText = searchText,
+            searchAttachments = searchAttachments,
+            isRecording = isRecording,
+            recordingElapsedMs = recordingElapsedMs,
             canReadMedia = canReadMedia || allDocuments.isNotEmpty(),
             canSearchMedia = canReadMedia,
             onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
+            onRemoveSearchAttachment = viewModel::removeSearchAttachment,
             onClearSearch = viewModel::clearSearch,
             onCameraSearch = {
               focusManager.clearFocus()
               viewModel.openLiveCameraSearch()
             },
-            onPickImage = {
+            onPickFiles = {
               focusManager.clearFocus()
-              pickImageLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-              )
+              pickSearchFilesLauncher.launch(arrayOf("*/*"))
             },
+            onStartVoiceSearch = {
+              if (!hasRecordAudioPermission) {
+                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                false
+              } else {
+                viewModel.startVoiceSearch()
+              }
+            },
+            onStopVoiceSearch = viewModel::stopVoiceSearchAndSearch,
+            onCancelVoiceSearch = viewModel::cancelVoiceSearch,
             onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
           )
         }
@@ -1174,23 +1269,27 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
           buildList {
             allAssets
               .filter { it.id !in indexedIds && it.id in unavailableIds }
-              .forEach {
+              .forEach { asset ->
                 add(
                   UnavailableItem(
-                    it.id,
-                    it.displayName.ifBlank { "Item ${it.id}" },
-                    unavailableReasons[it.id],
+                    id = asset.id,
+                    name = asset.displayName.ifBlank { "Item ${asset.id}" },
+                    reason = unavailableReasons[asset.id],
+                    location = asset.filePath.ifBlank { asset.contentUri.toString() },
+                    asset = asset,
                   )
                 )
               }
             allDocuments
               .filter { it.id !in indexedIds && it.id in unavailableIds }
-              .forEach {
+              .forEach { document ->
                 add(
                   UnavailableItem(
-                    it.id,
-                    it.displayName.ifBlank { "Item ${it.id}" },
-                    unavailableReasons[it.id],
+                    id = document.id,
+                    name = document.displayName.ifBlank { "Item ${document.id}" },
+                    reason = unavailableReasons[document.id],
+                    location = document.uri.toString(),
+                    document = document,
                   )
                 )
               }
@@ -1213,8 +1312,26 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               Text("Everything readable is indexed.", style = MaterialTheme.typography.bodyMedium)
             }
             for (item in failures) {
-              Spacer(modifier = Modifier.height(12.dp))
-              Row(verticalAlignment = Alignment.CenterVertically) {
+              Spacer(modifier = Modifier.height(4.dp))
+              Row(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .clip(MaterialTheme.shapes.medium)
+                    .clickable {
+                      val asset = item.asset
+                      val document = item.document
+                      try {
+                        when {
+                          asset != null -> ShareUtils.openWith(context, asset)
+                          document != null -> viewModel.openDocument(document)
+                        }
+                      } catch (e: Exception) {
+                        Toast.makeText(context, "Could not open file", Toast.LENGTH_SHORT).show()
+                      }
+                    }
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
                 Column(modifier = Modifier.weight(1f)) {
                   Text(
                     item.name,
@@ -1226,7 +1343,26 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )
+                  if (item.location.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    // The file's actual location, so tapping it open (or failing to) still tells
+                    // the user where the unreadable item lives.
+                    Text(
+                      item.location,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
                 }
+                Icon(
+                  imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 TextButton(onClick = { viewModel.hideIds(setOf(item.id)) }) { Text("Hide") }
               }
             }
@@ -1253,8 +1389,15 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   }
 }
 
-/** One row of the "couldn't be read" list: the item's id, its name, and the stored reason. */
-private data class UnavailableItem(val id: String, val name: String, val reason: String?)
+/** One row of the "couldn't be read" list: the item, its name, reason, and where it lives. */
+private data class UnavailableItem(
+  val id: String,
+  val name: String,
+  val reason: String?,
+  val location: String,
+  val asset: PhotoAsset? = null,
+  val document: DocumentAsset? = null,
+)
 
 @Composable
 private fun DrawerItem(
@@ -1506,12 +1649,19 @@ private fun SelectionBottomBar(
 @Composable
 private fun FloatingSearchBar(
   searchText: String,
+  searchAttachments: List<SearchAttachment>,
+  isRecording: Boolean,
+  recordingElapsedMs: Long,
   canReadMedia: Boolean,
   canSearchMedia: Boolean = canReadMedia,
   onSearchTextChanged: (String) -> Unit,
+  onRemoveSearchAttachment: (Long) -> Unit,
   onClearSearch: () -> Unit,
   onCameraSearch: () -> Unit,
-  onPickImage: () -> Unit,
+  onPickFiles: () -> Unit,
+  onStartVoiceSearch: () -> Boolean,
+  onStopVoiceSearch: () -> Unit,
+  onCancelVoiceSearch: () -> Unit,
   onSearchNow: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -1519,18 +1669,18 @@ private fun FloatingSearchBar(
   val focusRequester = remember { FocusRequester() }
   val interactionSource = remember { MutableInteractionSource() }
 
-  // M3 Expressive: the contained search bar sits at 24 dp margins unfocused and grows to 12 dp
-  // when focused.
+  // M3 Expressive: the contained search bar sits at 16 dp margins unfocused and grows to 10 dp
+  // when focused, giving it a broader, more confident presence.
   val sideMargin by
     animateDpAsState(
-      targetValue = if (focused) 12.dp else 24.dp,
+      targetValue = if (focused) 10.dp else 16.dp,
       label = "searchBarSideMargin",
     )
 
   Surface(
     shape = RoundedCornerShape(32.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    shadowElevation = 4.dp,
+    shadowElevation = 6.dp,
     modifier =
       modifier
         .padding(horizontal = sideMargin)
@@ -1541,65 +1691,550 @@ private fun FloatingSearchBar(
           enabled = canReadMedia,
         ) { focusRequester.requestFocus() },
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth().height(64.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    Column(
+      modifier =
+        Modifier.fillMaxWidth()
+          .padding(
+            top = if (searchAttachments.isNotEmpty()) 8.dp else if (isRecording) 6.dp else 0.dp,
+            bottom = if (searchAttachments.isNotEmpty()) 4.dp else if (isRecording) 2.dp else 0.dp,
+          )
     ) {
-      Spacer(modifier = Modifier.width(20.dp))
-      Icon(
-        imageVector = Icons.Default.Search,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.size(24.dp),
-      )
-      Spacer(modifier = Modifier.width(16.dp))
-      BasicTextField(
-        value = searchText,
-        onValueChange = onSearchTextChanged,
+      if (isRecording) {
+        val elapsedSeconds = recordingElapsedMs / 1_000L
+        Text(
+          text =
+            "Recording audio · " +
+              String.format(
+                Locale.US,
+                "%d:%02d",
+                elapsedSeconds / 60,
+                elapsedSeconds % 60,
+              ) +
+              " · release to search",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.error,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          // 1ch indent (20 dp = standard 16 dp + 4 dp character width) for breathing room from the rounded cap.
+          modifier = Modifier.padding(start = 20.dp, top = 6.dp, end = 16.dp, bottom = 0.dp),
+        )
+      }
+      if (searchAttachments.isNotEmpty()) {
+        SearchAttachmentRow(
+          attachments = searchAttachments,
+          onRemove = onRemoveSearchAttachment,
+          modifier = Modifier.padding(horizontal = 14.dp),
+        )
+      }
+      Row(
         modifier =
-          Modifier.weight(1f)
-            .focusRequester(focusRequester)
-            .onFocusChanged { focused = it.isFocused },
-        enabled = canReadMedia,
-        singleLine = true,
-        textStyle =
-          MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
-        decorationBox = { innerTextField ->
-          Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-            if (searchText.isEmpty()) {
-              Text(
-                text = if (canReadMedia) "Search your library" else "No media access",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+          Modifier.fillMaxWidth().height(if (searchAttachments.isNotEmpty()) 44.dp else 56.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Spacer(modifier = Modifier.width(6.dp))
+        Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Default.Search,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(24.dp),
+          )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        BasicTextField(
+          value = searchText,
+          onValueChange = onSearchTextChanged,
+          modifier =
+            Modifier.weight(1f)
+              .focusRequester(focusRequester)
+              .onFocusChanged { focused = it.isFocused },
+          enabled = canReadMedia && !isRecording,
+          singleLine = true,
+          textStyle =
+            MaterialTheme.typography.titleMedium.copy(
+              color = MaterialTheme.colorScheme.onSurface,
+              fontWeight = FontWeight.Normal,
+            ),
+          cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+          keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
+          decorationBox = { innerTextField ->
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+              if (searchText.isEmpty()) {
+                Text(
+                  text =
+                    when {
+                      !canReadMedia -> "No media access"
+                      isRecording -> "Recording"
+                      searchAttachments.isNotEmpty() -> "Add words"
+                      else -> "Search your library"
+                    },
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              innerTextField()
+            }
+          },
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+          if (searchText.isNotEmpty() || isRecording) {
+            SearchBarIconButton(
+              icon = Icons.Default.Close,
+              contentDescription = "Clear search",
+              onClick = onClearSearch,
+            )
+          }
+          SearchBarIconButton(
+            icon = Icons.Default.PhotoCamera,
+            contentDescription = "Search with camera",
+            onClick = onCameraSearch,
+            enabled = canSearchMedia && !isRecording,
+            flair = true,
+          )
+          SearchBarIconButton(
+            icon = Icons.Default.AttachFile,
+            contentDescription = "Attach files to search",
+            onClick = onPickFiles,
+            enabled = canReadMedia && !isRecording && searchAttachments.size < MAX_SEARCH_ATTACHMENTS,
+          )
+          HoldToRecordButton(
+            isRecording = isRecording,
+            enabled = canReadMedia,
+            onStart = onStartVoiceSearch,
+            onStop = onStopVoiceSearch,
+            onCancel = onCancelVoiceSearch,
+          )
+        }
+        // 8 dp end inset aligns mic center (8 + 20 = 28 dp) with the search bar's 28 dp pill cap radius.
+        Spacer(modifier = Modifier.width(8.dp))
+      }
+    }
+  }
+}
+
+/** An M3 search-bar action: a 24 dp glyph in an accessible 40 dp target. */
+@Composable
+private fun SearchBarIconButton(
+  icon: ImageVector,
+  contentDescription: String,
+  onClick: () -> Unit,
+  enabled: Boolean = true,
+  flair: Boolean = false,
+) {
+  val interactionSource = remember { MutableInteractionSource() }
+  val indication = remember { ripple(bounded = false, radius = 20.dp) }
+  val tint =
+    if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+  Box(
+    modifier =
+      Modifier.size(40.dp)
+        .clip(CircleShape)
+        .clickable(
+          interactionSource = interactionSource,
+          indication = indication,
+          enabled = enabled,
+          role = Role.Button,
+          onClick = onClick,
+        ),
+    contentAlignment = Alignment.Center,
+  ) {
+    Box(modifier = Modifier.size(24.dp)) {
+      Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = tint,
+        modifier = Modifier.fillMaxSize(),
+      )
+      if (flair) {
+        // A tiny sparkle badge marks this as the live camera action without a second button.
+        Icon(
+          imageVector = Icons.Default.AutoAwesome,
+          contentDescription = null,
+          tint = if (enabled) MaterialTheme.colorScheme.primary else tint,
+          modifier =
+            Modifier.align(Alignment.TopEnd)
+              .offset(x = 2.dp, y = (-2).dp)
+              .size(10.dp),
+        )
+      }
+    }
+  }
+}
+
+/** Horizontally scrolling attachment strip; four chips fit, then the fifth peeks in with an edge fade. */
+@Composable
+private fun SearchAttachmentRow(
+  attachments: List<SearchAttachment>,
+  onRemove: (Long) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val scrollState = rememberScrollState()
+  val textMeasurer = rememberTextMeasurer()
+  val labelStyle = MaterialTheme.typography.labelSmall
+  val density = LocalDensity.current
+  var previousCount by remember { mutableStateOf(attachments.size) }
+
+  LaunchedEffect(attachments.size) {
+    if (attachments.size > previousCount && attachments.size > MAX_VISIBLE_ATTACHMENTS) {
+      snapshotFlow { scrollState.maxValue }.first { it > 0 }
+      scrollState.animateScrollTo(scrollState.maxValue)
+    } else if (attachments.size <= MAX_VISIBLE_ATTACHMENTS && scrollState.value > 0) {
+      scrollState.animateScrollTo(0)
+    }
+    previousCount = attachments.size
+  }
+
+  BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+    val contentWidth = maxWidth
+    val overflowing = attachments.size > MAX_VISIBLE_ATTACHMENTS
+    val slotWidth =
+      if (overflowing) {
+        // Four full chips plus a sliver of the next one, so the row reads as scrollable.
+        ((contentWidth - ATTACHMENT_CHIP_GAP * (MAX_VISIBLE_ATTACHMENTS - 1)) /
+          (MAX_VISIBLE_ATTACHMENTS + ATTACHMENT_CHIP_PEEK))
+          .coerceAtLeast(ATTACHMENT_CHIP_MIN_WIDTH)
+      } else {
+        val count = attachments.size.coerceAtLeast(1)
+        ((contentWidth - ATTACHMENT_CHIP_GAP * (count - 1)) / count)
+          .coerceAtLeast(ATTACHMENT_CHIP_MIN_WIDTH)
+      }
+
+    val fadeWidth = 24.dp
+    val fadeWidthPx = with(density) { fadeWidth.toPx() }
+    val startFadeAlpha by
+      animateFloatAsState(
+        targetValue = if (scrollState.canScrollBackward) 1f else 0f,
+        animationSpec = tween(durationMillis = 150),
+        label = "chipStartFade",
+      )
+    val endFadeAlpha by
+      animateFloatAsState(
+        targetValue = if (scrollState.canScrollForward) 1f else 0f,
+        animationSpec = tween(durationMillis = 150),
+        label = "chipEndFade",
+      )
+
+    Box(
+      modifier =
+        Modifier.fillMaxWidth()
+          .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+          .drawWithContent {
+            drawContent()
+            if ((startFadeAlpha > 0f || endFadeAlpha > 0f) && size.width > 0f) {
+              val startStop = (fadeWidthPx / size.width).coerceIn(0f, 0.45f)
+              val endStop = (1f - fadeWidthPx / size.width).coerceIn(0.55f, 1f)
+              drawRect(
+                brush =
+                  Brush.horizontalGradient(
+                    colorStops =
+                      arrayOf(
+                        0f to Color.Black.copy(alpha = 1f - startFadeAlpha),
+                        startStop to Color.Black,
+                        endStop to Color.Black,
+                        1f to Color.Black.copy(alpha = 1f - endFadeAlpha),
+                      ),
+                    startX = 0f,
+                    endX = size.width,
+                  ),
+                blendMode = BlendMode.DstIn,
               )
             }
-            innerTextField()
           }
-        },
-      )
-      Spacer(modifier = Modifier.width(8.dp))
+    ) {
       Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(top = 2.dp, bottom = 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(ATTACHMENT_CHIP_GAP),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
       ) {
-        if (searchText.isNotEmpty()) {
-          IconButton(onClick = onClearSearch) {
-            Icon(Icons.Default.Close, contentDescription = "Clear search")
+        attachments.forEach { attachment ->
+          val targetWidth =
+            if (overflowing) {
+              slotWidth
+            } else {
+              val labelWidth =
+                with(density) {
+                  textMeasurer
+                    .measure(
+                      text = attachment.shortLabel,
+                      style = labelStyle,
+                      maxLines = 1,
+                      softWrap = false,
+                    )
+                    .size.width.toDp()
+                }
+              (ATTACHMENT_CHIP_BASE_WIDTH + labelWidth)
+                .coerceAtMost(ATTACHMENT_CHIP_MAX_WIDTH)
+                .coerceAtMost(slotWidth)
+                .coerceAtLeast(ATTACHMENT_CHIP_MIN_WIDTH)
+            }
+          key(attachment.id) {
+            SearchAttachmentChip(
+              attachment = attachment,
+              targetWidth = targetWidth,
+              onRemove = { onRemove(attachment.id) },
+            )
           }
-        }
-        IconButton(onClick = onCameraSearch, enabled = canSearchMedia) {
-          Icon(Icons.Default.PhotoCamera, contentDescription = "Search with camera")
-        }
-        IconButton(onClick = onPickImage, enabled = canSearchMedia) {
-          Icon(Icons.Default.ImageSearch, contentDescription = "Search with a photo")
         }
       }
-      Spacer(modifier = Modifier.width(8.dp))
+    }
+  }
+}
+
+private val ATTACHMENT_CHIP_GAP = 4.dp
+private val ATTACHMENT_CHIP_MIN_WIDTH = 66.dp
+private val ATTACHMENT_CHIP_MAX_WIDTH = 200.dp
+private const val MAX_VISIBLE_ATTACHMENTS = 4
+
+/** Extra chip width shown past the fourth, so a fifth attachment peeks in from the edge. */
+private const val ATTACHMENT_CHIP_PEEK = 0.30f
+
+/** Leading inset, preview, label gap, remove gap, and remove target. */
+private val ATTACHMENT_CHIP_BASE_WIDTH = 66.dp
+
+/** Below this width a filename is too cramped to read, so the chip shows only its preview. */
+private val ATTACHMENT_CHIP_LABEL_MIN_WIDTH = 68.dp
+
+private val ATTACHMENT_CHIP_HEIGHT = 36.dp
+private val ATTACHMENT_PREVIEW_SIZE = 22.dp
+
+/** File chip that animates between its natural width and the slot width when space runs out. */
+@Composable
+private fun SearchAttachmentChip(
+  attachment: SearchAttachment,
+  targetWidth: Dp,
+  onRemove: () -> Unit,
+) {
+  val width by
+    animateDpAsState(
+      targetValue = targetWidth,
+      animationSpec = tween(durationMillis = 220),
+      label = "searchAttachmentWidth",
+    )
+  val showLabel = targetWidth >= ATTACHMENT_CHIP_LABEL_MIN_WIDTH
+  val removeInteraction = remember { MutableInteractionSource() }
+  val removeIndication = remember { ripple(bounded = false, radius = 12.dp) }
+  Surface(
+    shape = RoundedCornerShape(50),
+    color = MaterialTheme.colorScheme.secondaryContainer,
+    modifier = Modifier.width(width).height(ATTACHMENT_CHIP_HEIGHT),
+  ) {
+    Row(
+      modifier =
+        Modifier.fillMaxHeight()
+          // The X target is inset from the end exactly like the preview is from the start, so
+          // the button no longer sits flush against the chip's rounded cap.
+          .padding(start = 6.dp, end = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      AttachmentPreview(attachment)
+      if (showLabel) {
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+          text = attachment.shortLabel,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          // Fills the slot so the remove button always stays flush with the chip's end.
+          modifier = Modifier.weight(1f),
+        )
+      } else {
+        Spacer(modifier = Modifier.weight(1f))
+      }
+      Spacer(modifier = Modifier.width(2.dp))
+      Box(
+        modifier =
+          Modifier.size(24.dp)
+            .clip(CircleShape)
+            .clickable(
+              interactionSource = removeInteraction,
+              indication = removeIndication,
+              onClick = onRemove,
+            ),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Default.Close,
+          contentDescription = "Remove ${attachment.displayName} from search",
+          tint = MaterialTheme.colorScheme.onSecondaryContainer,
+          modifier = Modifier.size(20.dp),
+        )
+      }
+    }
+  }
+}
+
+/** Media thumbnail for a chip; files without a visual fall back to their kind icon. */
+@Composable
+private fun AttachmentPreview(attachment: SearchAttachment) {
+  val context = LocalContext.current
+  val preview by
+    produceState<Bitmap?>(
+      null,
+      attachment.id,
+      attachment.sourceUri,
+      attachment.kind,
+    ) {
+      value = SearchAttachmentPreviews.load(context, attachment)
+    }
+  val bitmap = preview
+  Box(
+    modifier =
+      Modifier.size(ATTACHMENT_PREVIEW_SIZE)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.12f)),
+    contentAlignment = Alignment.Center,
+  ) {
+    if (bitmap != null) {
+      Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+      if (attachment.kind == SearchAttachmentKind.Video) {
+        Box(
+          modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f)),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Default.PlayArrow,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(13.dp),
+          )
+        }
+      }
+    } else {
+      Icon(
+        imageVector =
+          when (attachment.kind) {
+            SearchAttachmentKind.Image -> Icons.Default.Photo
+            SearchAttachmentKind.Video -> Icons.Default.PlayCircle
+            SearchAttachmentKind.Audio -> Icons.Rounded.MusicNote
+            SearchAttachmentKind.Text -> Icons.Default.Description
+          },
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.size(14.dp),
+      )
+    }
+  }
+}
+
+/**
+ * Hold-to-record mic button with M3 Expressive treatment.
+ *
+ * Idle: transparent/borderless, onSurfaceVariant icon.
+ * Recording: smooth circular container in errorContainer red with onErrorContainer icon.
+ * When held, a generous circular threshold (72 dp radius from center) ensures thumb movement
+ * does not accidentally cancel the recording unless the user deliberately drags away.
+ */
+@Composable
+private fun HoldToRecordButton(
+  isRecording: Boolean,
+  enabled: Boolean,
+  onStart: () -> Boolean,
+  onStop: () -> Unit,
+  onCancel: () -> Unit,
+) {
+  val latestOnStart by rememberUpdatedState(onStart)
+  val latestOnStop by rememberUpdatedState(onStop)
+  val latestOnCancel by rememberUpdatedState(onCancel)
+  val haptics = LocalHapticFeedback.current
+
+  val buttonScale by
+    animateFloatAsState(
+      targetValue = if (isRecording) 1.08f else 1f,
+      animationSpec = tween(durationMillis = 180),
+      label = "voiceButtonScale",
+    )
+  val contentColor by
+    animateColorAsState(
+      targetValue =
+        when {
+          !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+          isRecording -> MaterialTheme.colorScheme.onErrorContainer
+          else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+      label = "voiceButtonContent",
+    )
+  val bgColor by
+    animateColorAsState(
+      targetValue = if (isRecording) MaterialTheme.colorScheme.errorContainer else Color.Transparent,
+      animationSpec = tween(durationMillis = 180),
+      label = "voiceButtonBg",
+    )
+
+  val density = LocalDensity.current
+  // Once the user starts holding, allow a generous circular threshold around the button (72 dp radius)
+  // so thumb movement does not immediately cancel, but sliding away cancels.
+  val holdThresholdPx = with(density) { 72.dp.toPx() }
+
+  Box(
+    modifier =
+      Modifier.size(40.dp)
+        .pointerInput(enabled) {
+          if (!enabled) return@pointerInput
+          awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val center = Offset(size.width / 2f, size.height / 2f)
+            if (!latestOnStart()) return@awaitEachGesture
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            down.consume()
+            var cancelled = false
+            while (true) {
+              val event = awaitPointerEvent()
+              val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+              if (!pointer.pressed) {
+                pointer.consume()
+                if (cancelled) latestOnCancel() else latestOnStop()
+                break
+              }
+              val distance = (pointer.position - center).getDistance()
+              if (distance > holdThresholdPx) {
+                if (!cancelled) {
+                  cancelled = true
+                  haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+              } else {
+                cancelled = false
+              }
+              pointer.consume()
+            }
+          }
+        },
+    contentAlignment = Alignment.Center,
+  ) {
+    Box(
+      modifier =
+        Modifier.size(40.dp)
+          .graphicsLayer {
+            scaleX = buttonScale
+            scaleY = buttonScale
+          }
+          .clip(CircleShape)
+          .background(bgColor),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = Icons.Default.Mic,
+        contentDescription =
+          if (isRecording) "Recording audio; release to search" else "Hold to search by audio",
+        tint = contentColor,
+        modifier = Modifier.size(24.dp),
+      )
     }
   }
 }

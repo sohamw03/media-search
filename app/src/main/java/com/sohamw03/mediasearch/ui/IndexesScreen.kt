@@ -64,7 +64,6 @@ import java.util.Locale
 /** Maintenance actions that need a confirmation before running. */
 private enum class IndexMaintenanceAction {
   REBUILD,
-  IMPORT,
   DELETE_DATA,
 }
 
@@ -123,6 +122,7 @@ fun IndexesScreen(
         MaintenanceActions(
           isBusy = isBusy,
           onAction = { pendingAction = it },
+          onImport = { importLauncher.launch(arrayOf("*/*")) },
           onExport = onExport,
         )
       }
@@ -170,13 +170,6 @@ fun IndexesScreen(
               "while on large libraries.",
             "Rebuild",
           )
-        IndexMaintenanceAction.IMPORT ->
-          Triple(
-            "Import an index file?",
-            "Pick a Media Search index database (.db). It becomes a new index on this list; the " +
-              "one you're using now is kept, so you can always switch back.",
-            "Choose file",
-          )
         IndexMaintenanceAction.DELETE_DATA ->
           Triple(
             "Delete the active index?",
@@ -196,7 +189,6 @@ fun IndexesScreen(
             pendingAction = null
             when (action) {
               IndexMaintenanceAction.REBUILD -> viewModel.clearAndRestartIndexing()
-              IndexMaintenanceAction.IMPORT -> importLauncher.launch(arrayOf("*/*"))
               IndexMaintenanceAction.DELETE_DATA -> viewModel.deleteIndexData()
             }
           }
@@ -266,6 +258,7 @@ fun IndexesScreen(
 private fun MaintenanceActions(
   isBusy: Boolean,
   onAction: (IndexMaintenanceAction) -> Unit,
+  onImport: () -> Unit,
   onExport: () -> Unit,
 ) {
   Surface(
@@ -306,7 +299,7 @@ private fun MaintenanceActions(
         title = "Import index",
         supporting = "Add a .db from another device",
         actionLabel = "Import",
-        onClick = { onAction(IndexMaintenanceAction.IMPORT) },
+        onClick = onImport,
         iconContainer = MaterialTheme.colorScheme.primaryContainer,
         iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
         buttonContainer = MaterialTheme.colorScheme.primary,

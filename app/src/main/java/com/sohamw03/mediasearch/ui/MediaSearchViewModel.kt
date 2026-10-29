@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.util.Log
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
@@ -23,6 +24,8 @@ import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.DocumentSource
+import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
+import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.MediaBucket
@@ -30,6 +33,16 @@ import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
+import com.sohamw03.mediasearch.search.AudioClipRecorder
+import com.sohamw03.mediasearch.search.MAX_ATTACHMENT_TEXT_CHARS
+import com.sohamw03.mediasearch.search.MAX_RECORDING_MS
+import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
+import com.sohamw03.mediasearch.search.SearchAttachment
+import com.sohamw03.mediasearch.search.SearchAttachmentKind
+import com.sohamw03.mediasearch.search.SearchAttachmentLoader
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,8 +60,16 @@ import kotlinx.coroutines.withContext
 private const val TAG = "MediaSearchVM"
 private const val SEARCH_DEBOUNCE_MS = 300L
 
-/** Longest query text handed to the embedder; keeps CJK text inside the 256-token window. */
+/** Longest typed query text; attached document text is split by the multimodal embedder. */
 private const val MAX_QUERY_CHARS = 256
+
+/** Common extensions used only when a document provider does not return a useful MIME type. */
+private val IMAGE_EXTENSIONS =
+  setOf("avif", "bmp", "gif", "heic", "heif", "jpeg", "jpg", "png", "webp")
+private val VIDEO_EXTENSIONS =
+  setOf("3gp", "avi", "mkv", "mov", "mp4", "mpeg", "mpg", "ts", "webm")
+private val AUDIO_EXTENSIONS =
+  setOf("aac", "amr", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma")
 
 /** Minimum gap between automatic library re-reads; the bootstrap has two overlapping triggers. */
 private const val MIN_ASSET_REFRESH_GAP_MS = 1_000L
@@ -226,7 +247,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       // A query that ran while the document map was still empty dropped every document hit.
       // Re-map its raw results now that the library is available.
       val query = _searchText.value.trim()
-      if (_searchedAsset.value == null &&
+      if (_searchAttachments.value.isEmpty() &&
         query.isNotEmpty() &&
         query == lastTextQuery &&
         lastTextQueryResults.isNotEmpty() &&
@@ -1064,9 +1085,35 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isSearching = MutableStateFlow(false)
   val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
 
-  /** The asset the current results are "similar to", when searching by image. */
-  private val _searchedAsset = MutableStateFlow<PhotoAsset?>(null)
-  val searchedAsset: StateFlow<PhotoAsset?> = _searchedAsset.asStateFlow()
+  /** Files attached to the current search, shown as chips above the input. */
+  private val _searchAttachments = MutableStateFlow<List<SearchAttachment>>(emptyList())
+  val searchAttachments: StateFlow<List<SearchAttachment>> = _searchAttachments.asStateFlow()
+
+  private val attachmentLoader = SearchAttachmentLoader(application)
+
+  /**
+   * Encoded parts for each attachment. Built on first use and reused while the attachment stays
+   * attached, so typing never re-encodes a photo, re-decodes audio, or re-parses a document.
+   */
+  private val attachmentParts = ConcurrentHashMap<Long, List<EmbedPart>>()
+
+  private val nextAttachmentId = AtomicLong(1L)
+
+  // ---------------------------------------------------------------------------------------------
+  // Hold-to-record audio search
+  // ---------------------------------------------------------------------------------------------
+
+  private val audioClipRecorder = AudioClipRecorder(application)
+
+  private val _isRecording = MutableStateFlow(false)
+  val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
+
+  private val _recordingElapsedMs = MutableStateFlow(0L)
+  val recordingElapsedMs: StateFlow<Long> = _recordingElapsedMs.asStateFlow()
+
+  private var recordingTicker: Job? = null
+  private var recordingCompletionJob: Job? = null
+  private var voiceSearchGeneration = 0
 
   private var searchJob: Job? = null
   private val searchMutex = Mutex()
@@ -1092,12 +1139,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     // leading ones. A submitted (immediate) query always lands in the field trimmed.
     _searchText.value = if (immediate) normalizedQuery else newText.trimStart()
 
-    if (normalizedQuery.isEmpty()) {
+    val hasAttachments = _searchAttachments.value.isNotEmpty()
+    if (normalizedQuery.isEmpty() && !hasAttachments) {
       searchJob?.cancel()
       searchJob = null
       ++searchGeneration
       _isSearching.value = false
-      _searchedAsset.value = null
       _searchState.value = SearchUiState.Empty
       return
     }
@@ -1111,13 +1158,197 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       return
     }
 
+    // Clearing the text while files are attached is a discrete change (back to the attachments
+    // alone), so it skips the typing debounce.
+    launchSearch(immediate = immediate || normalizedQuery.isEmpty())
+  }
+
+  /** Removes one attached file and re-runs the query with whatever is left. */
+  fun removeSearchAttachment(id: Long) {
+    val current = _searchAttachments.value
+    if (current.none { it.id == id }) return
+    _searchAttachments.value = current.filterNot { it.id == id }
+    attachmentParts.remove(id)
+    if (_searchAttachments.value.isEmpty() && _searchText.value.isBlank()) {
+      searchJob?.cancel()
+      searchJob = null
+      ++searchGeneration
+      _isSearching.value = false
+      _searchState.value = SearchUiState.Empty
+    } else {
+      launchSearch(immediate = true)
+    }
+  }
+
+  /**
+   * Starts a search from one library item ("find similar").
+   *
+   * This replaces any files attached earlier: it is a fresh query from the item, and keeping a
+   * previous attachment would silently change what the user asked for.
+   */
+  fun searchSimilarImages(asset: PhotoAsset) {
+    exitSelectionMode()
+    // A fresh item query: old text would silently change what the user selected.
+    _searchText.value = ""
+    val kind = if (asset.isVideo) SearchAttachmentKind.Video else SearchAttachmentKind.Image
+    val attachment =
+      SearchAttachment(
+        id = nextAttachmentId.getAndIncrement(),
+        displayName = asset.displayName.ifBlank { if (asset.isVideo) "Video" else "Photo" },
+        mimeType = if (asset.isVideo) "video/*" else "image/*",
+        kind = kind,
+        sourceUri = asset.contentUri,
+        seedAssetId = asset.id,
+      )
+    _searchAttachments.value.toList().forEach { attachmentParts.remove(it.id) }
+    _searchAttachments.value = listOf(attachment)
+    launchSearch(immediate = true)
+  }
+
+  /**
+   * Attaches files picked through the system picker.
+   *
+   * Each supported file gets a chip; media files are embedded as image/audio parts and document
+   * text is folded into the text query. Unsupported files are reported instead of being attached.
+   */
+  fun addSearchAttachments(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    exitSelectionMode()
+    viewModelScope.launch {
+      try {
+        val knownUris = _searchAttachments.value.mapNotNull { it.sourceUri?.toString() }.toSet()
+        val candidates = uris.distinctBy { it.toString() }.filterNot { it.toString() in knownUris }
+        if (candidates.isEmpty()) {
+          Toast.makeText(getApplication(), "Those files are already attached", Toast.LENGTH_SHORT)
+            .show()
+          return@launch
+        }
+        val resolved =
+          withContext(Dispatchers.IO) {
+            candidates.mapNotNull { uri ->
+              try {
+                describeAttachment(uri)
+              } catch (e: Exception) {
+                Log.w(TAG, "Could not inspect selected file $uri", e)
+                null
+              }
+            }
+          }
+        val current = _searchAttachments.value
+        val currentUris = current.mapNotNull { it.sourceUri?.toString() }.toSet()
+        val notAlreadyAttached =
+          resolved.filterNot { it.sourceUri?.toString()?.let(currentUris::contains) == true }
+        val room = (MAX_SEARCH_ATTACHMENTS - current.size).coerceAtLeast(0)
+        val accepted = notAlreadyAttached.take(room)
+        val skipped = candidates.size - accepted.size
+        if (resolved.isEmpty()) {
+          Toast.makeText(
+              getApplication(),
+              "Can't search with those files. Attach a photo, video, audio, or supported document.",
+              Toast.LENGTH_SHORT,
+            )
+            .show()
+          return@launch
+        }
+        if (accepted.isEmpty()) {
+          val message =
+            if (room == 0) "Up to $MAX_SEARCH_ATTACHMENTS files can be attached"
+            else "Those files are already attached"
+          Toast.makeText(getApplication(), message, Toast.LENGTH_SHORT).show()
+          return@launch
+        }
+        if (skipped > 0) {
+          Toast.makeText(
+              getApplication(),
+              "Attached ${accepted.size}; skipped $skipped unsupported, duplicate, or excess file(s)",
+              Toast.LENGTH_SHORT,
+            )
+            .show()
+        }
+        _searchAttachments.value = current + accepted
+        launchSearch(immediate = true)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not attach files", e)
+        Toast.makeText(getApplication(), "Could not read the selected files", Toast.LENGTH_SHORT)
+          .show()
+      }
+    }
+  }
+
+  /** Reads the provider metadata of one picked file and classifies what it can contribute. */
+  private fun describeAttachment(uri: Uri): SearchAttachment? {
+    val resolver = getApplication<Application>().contentResolver
+    var displayName = ""
+    try {
+      resolver
+        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0) displayName = cursor.getString(index).orEmpty()
+          }
+        }
+    } catch (e: Exception) {
+      Log.w(TAG, "Could not read the name of $uri", e)
+    }
+    if (displayName.isBlank()) {
+      displayName = uri.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "File" }
+    }
+    val mimeType =
+      try {
+        resolver.getType(uri).orEmpty().substringBefore(';').trim().lowercase()
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not read the MIME type of $uri", e)
+        ""
+      }
+    val extension = displayName.substringAfterLast('.', "").lowercase()
+    val kind =
+      when {
+        mimeType.startsWith("image/") || extension in IMAGE_EXTENSIONS ->
+          SearchAttachmentKind.Image
+        mimeType.startsWith("video/") || extension in VIDEO_EXTENSIONS ->
+          SearchAttachmentKind.Video
+        mimeType.startsWith("audio/") || extension in AUDIO_EXTENSIONS ->
+          SearchAttachmentKind.Audio
+        DocumentFormats.kindOf(displayName, mimeType) != null -> SearchAttachmentKind.Text
+        else -> return null
+      }
+    return SearchAttachment(
+      id = nextAttachmentId.getAndIncrement(),
+      displayName = displayName,
+      mimeType = mimeType,
+      kind = kind,
+      sourceUri = uri,
+    )
+  }
+
+  /** Drops the current recording without searching. */
+  fun cancelVoiceSearch() {
+    finishVoiceSearch(completed = false)
+  }
+
+  /**
+   * Runs the one search that matches the current field state: text only, attachments only, or the
+   * two combined into one multimodal embedding.
+   *
+   * Attachment payloads are encoded once and cached, so typing only rebuilds the request.
+   */
+  private fun launchSearch(immediate: Boolean) {
     searchJob?.cancel()
     val generation = ++searchGeneration
-    _searchedAsset.value = null
+    val query = _searchText.value.trim()
+    val attachments = _searchAttachments.value
+    // Search runs across the whole library; search with all media types so results are not hidden.
+    if (_mediaTypeFilters.value.isNotEmpty()) {
+      _mediaTypeFilters.value = emptySet()
+    }
     if (_searchState.value !is SearchUiState.Results) {
       _searchState.value = SearchUiState.Loading
     }
     _isSearching.value = true
+
     searchJob =
       viewModelScope.launch {
         try {
@@ -1128,23 +1359,43 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           val service = awaitRetrievalService()
           if (service == null) {
             Log.w(TAG, "Search model is unavailable")
-            _searchState.value = SearchUiState.Results(emptyList())
+            if (generation == searchGeneration) {
+              _searchState.value = SearchUiState.Results(emptyList())
+            }
             return@launch
           }
+          val input = buildQueryInput(query, attachments)
+          if (generation != searchGeneration) return@launch
           // The embed + store scan is blocking, so a cancelled search can't be interrupted.
           // Serialize queries and re-check the generation inside the lock: stale queries queued
           // behind a running one bail out instead of running one after another.
           searchMutex.withLock {
             if (generation != searchGeneration) return@launch
-            val results = service.retrieveEntities(cappedQuery(normalizedQuery), limit = 1000)
+            val textParts =
+              buildList {
+                if (input.typedText.isNotEmpty()) add(EmbedPart.Text(input.typedText))
+                if (input.attachedText.isNotEmpty()) add(EmbedPart.Text(input.attachedText))
+              }
+            val results =
+              when {
+                textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
+                input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
+                  service.retrieveEntities(input.typedText, limit = 1000)
+                else ->
+                  service.retrieveEntities(
+                    parts = textParts + input.mediaParts,
+                    excludeIds = input.seedIds,
+                    limit = 1000,
+                  )
+              }
             if (generation != searchGeneration) return@launch
             updateSearchResults(results)
           }
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
-          Log.e(TAG, "Text search failed", e)
-          if (_searchState.value !is SearchUiState.Results) {
+          Log.e(TAG, "Search failed", e)
+          if (generation == searchGeneration && _searchState.value !is SearchUiState.Results) {
             _searchState.value = SearchUiState.Results(emptyList())
           }
         } finally {
@@ -1153,60 +1404,158 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       }
   }
 
-  fun searchSimilarImages(asset: PhotoAsset) {
-    exitSelectionMode()
-    _searchText.value = ""
-    _searchedAsset.value = asset
-    searchJob?.cancel()
-    val generation = ++searchGeneration
-    if (_searchState.value !is SearchUiState.Results) {
-      _searchState.value = SearchUiState.Loading
-    }
-    _isSearching.value = true
+  /** One search request: text, attached media parts, and the library items to exclude. */
+  private data class QueryInput(
+    val typedText: String,
+    val attachedText: String,
+    val mediaParts: List<EmbedPart>,
+    val seedIds: Set<String>,
+  )
 
-    searchJob =
+  /** Uses the library's representative bitmap for Find Similar, including audio cover art. */
+  private suspend fun partsForAttachment(attachment: SearchAttachment): List<EmbedPart> {
+    val seedId = attachment.seedAssetId ?: return attachmentLoader.partsFor(attachment)
+    val asset = currentAssetMap()[seedId] ?: photoLibraryService.fetchAsset(seedId) ?: return emptyList()
+    val bitmap = photoLibraryService.loadBitmap(asset, targetDimension = 1024) ?: return emptyList()
+    // PhotoLibraryService owns and caches this bitmap; do not recycle it after encoding.
+    return listOf(EmbedPart.Image(ImageUtils.encodeTga(bitmap)))
+  }
+
+  /**
+   * Builds the request for [attachments], reusing each attachment's cached parts.
+   *
+   * Document attachments contribute text (bounded so one large PDF cannot turn a search into
+   * dozens of embedding calls); image, video, and audio attachments contribute model parts.
+   */
+  private suspend fun buildQueryInput(
+    typedQuery: String,
+    attachments: List<SearchAttachment>,
+  ): QueryInput {
+    val attachedText = StringBuilder()
+    var attachedTextChars = 0
+    val mediaParts = mutableListOf<EmbedPart>()
+    val seedIds = mutableSetOf<String>()
+    for (attachment in attachments) {
+      attachment.seedAssetId?.let { seedIds += it }
+      val parts =
+        attachmentParts[attachment.id]
+          ?: partsForAttachment(attachment).also { attachmentParts[attachment.id] = it }
+      for (part in parts) {
+        if (part !is EmbedPart.Text) {
+          mediaParts += part
+          continue
+        }
+        val remaining = MAX_ATTACHMENT_TEXT_CHARS - attachedTextChars
+        if (remaining <= 0) continue
+        val piece = part.text.take(remaining)
+        if (piece.isBlank()) continue
+        if (attachedText.isNotEmpty()) attachedText.append('\n')
+        attachedText.append(piece)
+        attachedTextChars += piece.length
+      }
+    }
+    return QueryInput(
+      typedText = cappedQuery(typedQuery),
+      attachedText = attachedText.toString().trim(),
+      mediaParts = mediaParts,
+      seedIds = seedIds,
+    )
+  }
+
+  /** Starts a hold-to-record audio query. Returns false when the microphone cannot be used. */
+  fun startVoiceSearch(): Boolean {
+    exitSelectionMode()
+    if (_isRecording.value) return true
+    if (recordingCompletionJob?.isActive == true) {
+      Toast.makeText(getApplication(), "Finishing the previous recording", Toast.LENGTH_SHORT)
+        .show()
+      return false
+    }
+    if (_searchAttachments.value.size >= MAX_SEARCH_ATTACHMENTS) {
+      Toast.makeText(
+          getApplication(),
+          "Remove a file before recording; up to $MAX_SEARCH_ATTACHMENTS files can be attached",
+          Toast.LENGTH_SHORT,
+        )
+        .show()
+      return false
+    }
+    if (!audioClipRecorder.hasPermission()) return false
+    if (!audioClipRecorder.start()) {
+      Toast.makeText(getApplication(), "Could not open the microphone", Toast.LENGTH_SHORT).show()
+      return false
+    }
+    _isRecording.value = true
+    _recordingElapsedMs.value = 0L
+    recordingTicker?.cancel()
+    recordingTicker =
+      viewModelScope.launch {
+        while (isActive && _isRecording.value) {
+          delay(100L)
+          val elapsed = audioClipRecorder.elapsedMs()
+          _recordingElapsedMs.value = elapsed
+          if (elapsed >= MAX_RECORDING_MS) {
+            stopVoiceSearchAndSearch()
+            break
+          }
+        }
+      }
+    return true
+  }
+
+  /** Ends the hold and searches with the recorded clip. */
+  fun stopVoiceSearchAndSearch() {
+    finishVoiceSearch(completed = true)
+  }
+
+  private fun finishVoiceSearch(completed: Boolean) {
+    if (!_isRecording.value) return
+    _isRecording.value = false
+    recordingTicker?.cancel()
+    recordingTicker = null
+    _recordingElapsedMs.value = 0L
+    if (!completed) {
+      ++voiceSearchGeneration
+      audioClipRecorder.cancel()
+      return
+    }
+    val generation = ++voiceSearchGeneration
+    recordingCompletionJob =
       viewModelScope.launch {
         try {
-          val bitmap = photoLibraryService.loadBitmap(asset, targetDimension = 1024)
-          if (bitmap == null) {
-            _searchState.value = SearchUiState.Results(emptyList())
+          val pcm = withContext(Dispatchers.IO) { audioClipRecorder.stop() }
+          if (generation != voiceSearchGeneration) return@launch
+          if (pcm == null) {
+            Toast.makeText(getApplication(), "Hold the mic a little longer", Toast.LENGTH_SHORT)
+              .show()
             return@launch
           }
-          val imageData = ImageUtils.encodeTga(bitmap)
-          val service = awaitRetrievalService()
-          if (service == null) {
-            Log.w(TAG, "Search model is unavailable")
-            _searchState.value = SearchUiState.Results(emptyList())
+          if (_searchAttachments.value.size >= MAX_SEARCH_ATTACHMENTS) {
+            Toast.makeText(
+                getApplication(),
+                "Recording discarded; up to $MAX_SEARCH_ATTACHMENTS files can be attached",
+                Toast.LENGTH_SHORT,
+              )
+              .show()
             return@launch
           }
-          val results = service.retrieveEntities(imageData, seedId = asset.id, limit = 1000)
-          if (generation != searchGeneration) return@launch
-          updateSearchResults(results, includeDocuments = false)
-        } catch (e: CancellationException) {
-          throw e
-        } catch (e: Exception) {
-          Log.e(TAG, "Similar-image search failed", e)
-          if (_searchState.value !is SearchUiState.Results) {
-            _searchState.value = SearchUiState.Results(emptyList())
-          }
+          val seconds = pcm.size / AUDIO_SAMPLE_RATE_HZ
+          val label = String.format(Locale.US, "Recording %d:%02d", seconds / 60, seconds % 60)
+          val attachment =
+            SearchAttachment(
+              id = nextAttachmentId.getAndIncrement(),
+              displayName = label,
+              mimeType = "audio/x-wav",
+              kind = SearchAttachmentKind.Audio,
+              durationMs = pcm.size * 1000L / AUDIO_SAMPLE_RATE_HZ,
+            )
+          attachmentParts[attachment.id] = listOf(EmbedPart.Audio(pcm, AUDIO_SAMPLE_RATE_HZ))
+          _searchAttachments.update { it + attachment }
+          launchSearch(immediate = true)
         } finally {
-          if (generation == searchGeneration) _isSearching.value = false
+          recordingCompletionJob = null
         }
       }
-  }
-
-  /** Searches using an image picked from the system photo picker. */
-  fun searchSimilarFromUri(uri: Uri) {
-    viewModelScope.launch {
-      try {
-        val asset = photoLibraryService.createAssetFromUri(uri)
-        searchSimilarImages(asset)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.e(TAG, "Could not load picked image", e)
-      }
-    }
   }
 
   private var cachedAssetMapSource: List<PhotoAsset>? = null
@@ -1234,26 +1583,30 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     return cachedDocumentMap
   }
 
-  private suspend fun updateSearchResults(
-    results: List<SemanticRetrievalResult>,
-    includeDocuments: Boolean = true,
-  ) {
+  /**
+   * Maps retrieval hits of every kind into grid items.
+   *
+   * Search runs over one shared multimodal index, so a text query, an image, a document, or an
+   * audio clip is scored against every record the same way. Documents are never dropped here:
+   * an image query can legitimately match the text embedded from a PDF, and a document query can
+   * match photos and audio. Type filters are a browsing choice applied later by the UI, not a
+   * retrieval restriction.
+   */
+  private suspend fun updateSearchResults(results: List<SemanticRetrievalResult>) {
     val generation = searchGeneration
     val assetMap = currentAssetMap()
-    val documentMap = if (includeDocuments) currentDocumentMap() else emptyMap()
+    val documentMap = currentDocumentMap()
     // Mapping hundreds of hits and sorting them off the main thread keeps typing smooth while
     // results land.
     val matched =
       withContext(Dispatchers.Default) {
         results
           .mapNotNull { result ->
-            if (includeDocuments) {
-              documentMap[result.id]?.let { document ->
-                return@mapNotNull DocumentGridItem(
-                  document = document,
-                  similarity = result.similarityScore ?: 0f,
-                )
-              }
+            documentMap[result.id]?.let { document ->
+              return@mapNotNull DocumentGridItem(
+                document = document,
+                similarity = result.similarityScore ?: 0f,
+              )
             }
             if (result.id.startsWith(DOCUMENT_ID_PREFIX)) return@mapNotNull null
             val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
@@ -1265,7 +1618,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     // clearSearch() bumps the generation without taking the search mutex; without this check a
     // mapping that was already underway could publish results after the field was cleared.
     if (generation != searchGeneration) return
-    if (includeDocuments && _searchedAsset.value == null) {
+    if (_searchAttachments.value.isEmpty()) {
       lastTextQuery = _searchText.value.trim()
       lastTextQueryResults = results
     }
@@ -1276,9 +1629,16 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun clearSearch() {
     searchJob?.cancel()
     ++searchGeneration
+    ++voiceSearchGeneration
+    audioClipRecorder.cancel()
     _isSearching.value = false
     _searchText.value = ""
-    _searchedAsset.value = null
+    _searchAttachments.value = emptyList()
+    attachmentParts.clear()
+    _isRecording.value = false
+    recordingTicker?.cancel()
+    recordingTicker = null
+    _recordingElapsedMs.value = 0L
     lastTextQuery = ""
     lastTextQueryResults = emptyList()
     _searchState.value = SearchUiState.Empty
@@ -1491,6 +1851,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     awaitRetrievalService()?.fetchRecord(id)
 
   override fun onCleared() {
+    ++voiceSearchGeneration
+    recordingCompletionJob?.cancel()
+    audioClipRecorder.cancel()
     // MakeService always creates a new instance, so finishing the activity used to leave one open
     // database handle (and eventually a full in-memory index) behind per recreation.
     retrievalService?.let { ModelProvider.releaseService(it) }

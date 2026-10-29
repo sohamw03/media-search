@@ -797,6 +797,62 @@ open class SemanticRetrievalService(
     return if (seedId != null) results.filter { it.id != seedId }.take(limit) else results
   }
 
+  /**
+   * Retrieves entities for a text query combined with a seed image.
+   *
+   * Both parts go into one multimodal embedding request so the model sees the words and the image
+   * together (the text narrows what to look for in the picture) instead of scoring two unrelated
+   * query vectors against each other.
+   */
+  open suspend fun retrieveEntities(
+    queryText: String,
+    imageData: ByteArray,
+    seedId: String? = null,
+    limit: Int = 1000,
+  ): List<SemanticRetrievalResult> {
+    val normalizedQuery = queryText.trim()
+    if (normalizedQuery.isEmpty()) return retrieveEntities(imageData, seedId, limit)
+    val queryVec =
+      withContext(ioDispatcher) {
+        generateEmbeddingForParts(
+          listOf(EmbedPart.Text(normalizedQuery), EmbedPart.Image(imageData))
+        )
+      }
+    val results = searchMemory(queryVec, if (seedId != null) limit + 1 else limit)
+    return if (seedId != null) results.filter { it.id != seedId }.take(limit) else results
+  }
+
+  /**
+   * Retrieves entities for one ordered multimodal query and omits any attached library seeds.
+   *
+   * The extra candidates account for excluded records so callers still receive [limit] hits when
+   * the index contains enough other records. Search remains over the in-memory cosine index.
+   */
+  open suspend fun retrieveEntities(
+    parts: List<EmbedPart>,
+    excludeIds: Set<String> = emptySet(),
+    limit: Int = 1000,
+  ): List<SemanticRetrievalResult> {
+    if (limit <= 0) return emptyList()
+    val queryParts =
+      parts.mapNotNull { part ->
+        if (part is EmbedPart.Text) {
+          part.text.trim().takeIf { it.isNotEmpty() }?.let { EmbedPart.Text(it) }
+        } else {
+          part
+        }
+      }
+    if (queryParts.isEmpty()) return emptyList()
+    val queryVec = withContext(ioDispatcher) { generateEmbeddingForParts(queryParts) }
+    val candidatesToFetch =
+      (limit.toLong() + excludeIds.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    return searchMemory(queryVec, candidatesToFetch)
+      .asSequence()
+      .filterNot { it.id in excludeIds }
+      .take(limit)
+      .toList()
+  }
+
   private fun generateEmbeddingForImage(imageData: ByteArray): FloatArray {
     return generateEmbeddingForImages(listOf(imageData))
   }

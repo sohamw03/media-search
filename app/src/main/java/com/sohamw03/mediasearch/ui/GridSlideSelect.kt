@@ -23,21 +23,25 @@ import androidx.compose.ui.unit.dp
 /**
  * Google-Photos-style drag-to-select for the media grids.
  *
- * Once selection mode is on, dragging across the grid selects the run of photos from the tile the
- * drag started on to the tile under the finger; dragging back trims the run again. Starting on an
- * already-selected photo removes the run instead. The long-press that enters selection mode can
- * flow straight into the drag without lifting the finger, and the grid auto-scrolls while the
- * finger hovers near an edge. Taps and normal scrolling are untouched while selection mode is off.
+ * Matching the stock gallery: a plain swipe always scrolls, even while items are selected. Only a
+ * long press starts a slide - the pressed tile becomes selected (whether it already was or not),
+ * and dragging from there extends the selected run to the tile under the finger. Dragging back
+ * trims the items this gesture added, so a slide never clears a selection that was already there.
+ * The long press used to enter selection mode can flow straight into the drag without lifting the
+ * finger, and the grid auto-scrolls while the finger hovers near an edge.
  *
- * Every frame recomputes the run as `base +/- range`, from a snapshot of the selection taken when
- * the drag began, and only applies the ids that entered or left the run since the previous frame.
- * That keeps the gesture idempotent and self-correcting, and lets it stay robust while the list
- * changes under it (indexing updates, auto-scroll). The session lives exactly as long as the
- * gesture and is dropped the moment the gesture ends or selection mode turns off, so nothing can
- * keep steering the selection after the finger lifts or the user backs out.
+ * The run is computed from the full ordered key list given to `items(...)`, not from the items that
+ * happen to be on screen. That matters while auto-scrolling: tiles leave the viewport, and a
+ * visible-only run would silently deselect them (including the anchor) as they scroll away.
+ *
+ * A new tile is accepted only after the finger is a few dp inside it. The inset keeps a finger
+ * resting on a tile boundary from flipping the run back and forth, and a finger in the spacing
+ * between tiles keeps the previous tile instead of finding a "nearest" one. The run is recomputed
+ * only when the focused tile actually changes, so an idle frame costs nothing.
  *
  * @param selectionMode whether the screen is currently in selection mode
- * @param selectedIds the current selection; each drag anchors on a snapshot of it
+ * @param selectedIds the current selection; each slide anchors on a snapshot of it
+ * @param itemKeys the ids of every item in the grid, in the same order as the `items(...)` call
  * @param onSetSelected batch-applies ids in one of the two states; must be idempotent
  */
 @Composable
@@ -45,19 +49,22 @@ fun Modifier.gridSlideSelect(
   gridState: LazyGridState,
   selectionMode: Boolean,
   selectedIds: Set<String>,
+  itemKeys: List<String>,
   onSetSelected: (Collection<String>, Boolean) -> Unit,
 ): Modifier {
   val latestSelectionMode by rememberUpdatedState(selectionMode)
   val latestSelectedIds by rememberUpdatedState(selectedIds)
+  val latestItemKeys by rememberUpdatedState(itemKeys)
   val latestOnSetSelected by rememberUpdatedState(onSetSelected)
   val density = LocalDensity.current
   val edgeZonePx = with(density) { EdgeZone.toPx() }
   val maxStepPx = with(density) { MaxScrollStep.toPx() }
+  val entryInsetPx = with(density) { TileEntryInset.toPx() }
 
   var session by remember { mutableStateOf<SlideSelectSession?>(null) }
 
   // While a slide is in progress, keep the selected run in step with the finger, auto-scrolling
-  // when the finger hovers near an edge (the run is re-picked as the grid moves under it).
+  // when the finger has moved towards an edge (the run is re-picked as the grid moves under it).
   LaunchedEffect(session != null) {
     if (session == null) return@LaunchedEffect
     while (true) {
@@ -68,19 +75,23 @@ fun Modifier.gridSlideSelect(
         break
       }
       val viewportHeight = gridState.layoutInfo.viewportSize.height.toFloat()
-      if (viewportHeight > 0f) {
-        val overshoot =
-          when {
-            active.position.y < edgeZonePx -> active.position.y - edgeZonePx
-            active.position.y > viewportHeight - edgeZonePx ->
-              active.position.y - (viewportHeight - edgeZonePx)
-            else -> 0f
-          }
-        if (overshoot != 0f) {
+      if (viewportHeight > 0f && active.dragging) {
+        val position = active.position
+        // Only scroll when the finger moved towards that edge after the long press. Otherwise a
+        // hold on a bottom-row tile (already inside the edge zone) would scroll on any drift.
+        val towardsEdge =
+          (position.y < edgeZonePx && position.y < active.startPosition.y) ||
+            (position.y > viewportHeight - edgeZonePx && position.y > active.startPosition.y)
+        if (towardsEdge) {
+          val overshoot =
+            when {
+              position.y < edgeZonePx -> position.y - edgeZonePx
+              else -> position.y - (viewportHeight - edgeZonePx)
+            }
           gridState.scrollBy(maxStepPx * (overshoot / edgeZonePx).coerceIn(-1f, 1f))
         }
       }
-      applySlideRange(gridState, active, latestOnSetSelected)
+      applySlideRange(gridState, active, latestItemKeys, entryInsetPx, latestOnSetSelected)
       withFrameNanos {}
     }
   }
@@ -93,7 +104,10 @@ fun Modifier.gridSlideSelect(
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val start = gridState.itemAt(down.position) ?: return@awaitEachGesture
         val startId = start.key as? String ?: return@awaitEachGesture
-        val selecting = startId !in latestSelectedIds
+        // Snapshot before the long press selects anything: only ids added by this gesture are
+        // trimmed when the finger drags back.
+        val base = latestSelectedIds
+        var longPressReached = false
 
         while (true) {
           val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -104,16 +118,37 @@ fun Modifier.gridSlideSelect(
           }
           val active = session
           if (active == null) {
-            val isDrag =
-              (change.position - down.position).getDistance() > viewConfiguration.touchSlop
-            if (isDrag && latestSelectionMode) {
+            val moved = (change.position - down.position).getDistance()
+            if (!longPressReached) {
+              if (moved > viewConfiguration.touchSlop) {
+                // A normal swipe. Leave the events alone so the grid scrolls, and stop watching:
+                // sliding requires a long press, never a bare drag.
+                break
+              }
+              if (change.uptimeMillis - down.uptimeMillis >=
+                viewConfiguration.longPressTimeoutMillis
+              ) {
+                longPressReached = true
+              }
+            }
+            if (longPressReached) {
+              if (!latestSelectionMode) {
+                // The tile's own long press is turning selection mode on; pick the slide up on
+                // the next event so the anchor is already selected.
+                continue
+              }
+              // Long press inside selection mode: the pressed tile joins the selection, and the
+              // drag from here extends the run. Idempotent, so a tile that was already selected
+              // is left alone.
+              latestOnSetSelected(listOf(startId), true)
               session =
                 SlideSelectSession(
-                  selecting = selecting,
                   position = change.position,
+                  startPosition = change.position,
                   anchorIndex = start.index,
                   anchorKey = start.key,
-                  base = latestSelectedIds,
+                  focusIndex = start.index,
+                  base = base,
                 )
               change.consume()
             }
@@ -124,13 +159,22 @@ fun Modifier.gridSlideSelect(
               break
             }
             active.position = change.position
+            if (!active.dragging &&
+              (change.position - active.startPosition).getDistance() > viewConfiguration.touchSlop
+            ) {
+              // Actual movement after the hold enables edge auto-scroll, but the selection run
+              // itself advances only when a different tile is under the finger.
+              active.dragging = true
+            }
             change.consume()
           }
         }
 
         // The gesture is over: settle the final run, then drop the session. awaitEachGesture()
         // keeps looping for the next gesture, so this cleanup must happen here, once per gesture.
-        session?.let { applySlideRange(gridState, it, latestOnSetSelected) }
+        session?.let {
+          applySlideRange(gridState, it, latestItemKeys, entryInsetPx, latestOnSetSelected)
+        }
         session = null
       }
     } finally {
@@ -141,46 +185,109 @@ fun Modifier.gridSlideSelect(
 
 /** One drag-to-select gesture. Lives only while the finger is down. */
 private class SlideSelectSession(
-  val selecting: Boolean,
   var position: Offset,
+  val startPosition: Offset,
   var anchorIndex: Int,
   val anchorKey: Any,
+  var focusIndex: Int,
   val base: Set<String>,
 ) {
-  /** Ids currently force-selected (or force-cleared) by the slide, excluding [base]. */
+  /** True once the finger has actually moved after the long press (enables auto-scroll). */
+  var dragging = false
+
+  /** Ids selected by this slide, excluding [base]. */
   val applied = mutableSetOf<String>()
+
+  /** The focus and anchor the current [applied] set was built for. */
+  var appliedFocusIndex = -1
+  var appliedAnchorIndex = -1
 }
 
 /**
- * Applies the run between the session's anchor and the photo under the finger. Only the ids that
+ * Applies the run between the session's anchor and the tile under the finger. Only the ids that
  * entered or left the run since the previous call are touched, so calling this on every frame (and
- * once more when the gesture ends) is cheap and idempotent.
+ * once more when the gesture ends) is cheap and idempotent. The run only ever adds: items that were
+ * already selected when the finger went down are never cleared by a slide.
  */
 private fun applySlideRange(
   gridState: LazyGridState,
   session: SlideSelectSession,
+  itemKeys: List<String>,
+  entryInsetPx: Float,
   onSetSelected: (Collection<String>, Boolean) -> Unit,
 ) {
-  val items = gridState.layoutInfo.visibleItemsInfo
-  if (items.isEmpty()) return
+  if (itemKeys.isEmpty()) return
 
-  // Item indices are stable within one list; refresh the anchor's index if it is visible.
-  items.firstOrNull { it.key == session.anchorKey }?.let { session.anchorIndex = it.index }
-  val current =
-    gridState.itemAt(session.position) ?: items.minByOrNull { it.distanceSquaredTo(session.position) }
-  if (current == null) return
+  // Item keys are stable, but their positions shift if the list changes under the gesture.
+  if (itemKeys.getOrNull(session.anchorIndex) != session.anchorKey) {
+    val movedAnchor = itemKeys.indexOfFirst { it == session.anchorKey }
+    if (movedAnchor < 0) return
+    session.anchorIndex = movedAnchor
+  }
 
-  val first = minOf(session.anchorIndex, current.index)
-  val last = maxOf(session.anchorIndex, current.index)
-  val range = items.filter { it.index in first..last }.mapNotNull { it.key as? String }.toSet()
-  // Only ids that actually change state are tracked; the rest of the run matches [base] already.
-  val relevant = if (session.selecting) range - session.base else range.intersect(session.base)
+  val focus =
+    resolveFocusIndex(gridState, session.position, session.focusIndex, entryInsetPx) ?: return
+  session.focusIndex = focus
+  if (focus == session.appliedFocusIndex && session.anchorIndex == session.appliedAnchorIndex) {
+    return
+  }
+
+  val anchor = session.anchorIndex.coerceIn(0, itemKeys.lastIndex)
+  val current = focus.coerceIn(0, itemKeys.lastIndex)
+  val first = minOf(anchor, current)
+  val last = maxOf(anchor, current)
+  // Ids that already matched [base] need no work; only the ones this slide changes are tracked.
+  val relevant = HashSet<String>(last - first + 1)
+  for (index in first..last) {
+    val key = itemKeys[index]
+    if (key !in session.base) relevant.add(key)
+  }
   val entering = relevant - session.applied
   val leaving = session.applied - relevant
-  if (entering.isNotEmpty()) onSetSelected(entering, session.selecting)
-  if (leaving.isNotEmpty()) onSetSelected(leaving, !session.selecting)
+  if (entering.isNotEmpty()) onSetSelected(entering, true)
+  if (leaving.isNotEmpty()) onSetSelected(leaving, false)
   session.applied.clear()
   session.applied.addAll(relevant)
+  session.appliedFocusIndex = focus
+  session.appliedAnchorIndex = session.anchorIndex
+}
+
+/**
+ * Index of the tile the run should reach for [position].
+ *
+ * A tile different from [previousIndex] is accepted only once the finger is [entryInsetPx] inside
+ * it; before that the previous tile is kept. A finger in the spacing between tiles also keeps the
+ * previous tile. Above or below the rows (the grid's content padding) it clamps to the first or last
+ * visible row so edge auto-scroll cannot freeze the run while no tile is under the finger.
+ */
+private fun resolveFocusIndex(
+  gridState: LazyGridState,
+  position: Offset,
+  previousIndex: Int,
+  entryInsetPx: Float,
+): Int? {
+  val items = gridState.layoutInfo.visibleItemsInfo
+  if (items.isEmpty()) return null
+
+  val hit = gridState.itemAt(position)
+  if (hit != null) {
+    if (hit.index == previousIndex || previousIndex < 0) return hit.index
+    val insetX = minOf(entryInsetPx, hit.size.width / 3f)
+    val insetY = minOf(entryInsetPx, hit.size.height / 3f)
+    val inside =
+      position.x >= hit.offset.x + insetX &&
+        position.x < hit.offset.x + hit.size.width - insetX &&
+        position.y >= hit.offset.y + insetY &&
+        position.y < hit.offset.y + hit.size.height - insetY
+    return if (inside) hit.index else previousIndex
+  }
+
+  val first = items.first()
+  if (position.y < first.offset.y) return first.index
+  val last = items.last()
+  if (position.y >= last.offset.y + last.size.height) return last.index
+  // Side padding or the gap between rows: keep the tile the finger was last inside.
+  return previousIndex.takeIf { it >= 0 }
 }
 
 /** Visible item whose bounds contain [position], or null when the finger is in a gap. */
@@ -195,11 +302,8 @@ private fun LazyGridState.itemAt(position: Offset): LazyGridItemInfo? {
   }
 }
 
-private fun LazyGridItemInfo.distanceSquaredTo(position: Offset): Float {
-  val dx = position.x - (offset.x + size.width / 2f)
-  val dy = position.y - (offset.y + size.height / 2f)
-  return dx * dx + dy * dy
-}
-
 private val EdgeZone = 72.dp
 private val MaxScrollStep = 12.dp
+
+/** How far the finger must be inside a new tile before the run follows it. */
+private val TileEntryInset = 4.dp

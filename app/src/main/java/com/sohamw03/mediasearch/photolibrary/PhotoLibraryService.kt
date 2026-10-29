@@ -9,6 +9,8 @@ import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -24,11 +26,17 @@ import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 private const val TAG = "PhotoLibraryService"
+/** Thumbnail decodes allowed to run at once. */
+private const val MAX_CONCURRENT_THUMBNAIL_DECODES = 4
 private const val PREFS_NAME = "media_search_library_prefs"
 private const val KEY_REMOVED_ASSET_IDS = "removed_asset_ids"
 private const val KEY_EXCLUDED_BUCKET_IDS = "excluded_bucket_ids"
@@ -214,11 +222,31 @@ class DefaultPhotoLibraryService(
           return bitmap.byteCount / 1024
         }
       }
-    private val FALLBACK_DIMENSIONS = listOf(1024, 512, 256)
+    // Ascending: for a small request, reuse the cheapest cached size that is still big enough.
+    private val FALLBACK_DIMENSIONS = listOf(256, 512, 1024)
+
+    /** Audio files that have neither a MediaStore thumbnail nor embedded art; don't retry them. */
+    private val assetsWithoutAudioArtwork = ConcurrentHashMap.newKeySet<String>()
 
     // Shared across service instances so background workers and UI view models share
     // in-memory asset metadata without redundant disk/MediaStore queries.
     private val assetCache = ConcurrentHashMap<String, PhotoAsset>()
+  }
+
+  /** In-flight thumbnail decodes are capped; a fling must not saturate the IO pool or binder. */
+  private val thumbnailPermits = Semaphore(MAX_CONCURRENT_THUMBNAIL_DECODES)
+
+  override fun getCachedBitmap(asset: PhotoAsset, targetDimension: Int): Bitmap? =
+    cachedBitmap("${asset.id}_$targetDimension")
+
+  /** Cached bitmap for [key], dropping entries that no longer point at a usable bitmap. */
+  private fun cachedBitmap(key: String): Bitmap? {
+    val cached = bitmapLruCache.get(key) ?: return null
+    if (cached.isRecycled) {
+      bitmapLruCache.remove(key)
+      return null
+    }
+    return cached
   }
 
   private fun extractMediaStoreId(uri: Uri): String? {
@@ -1324,14 +1352,23 @@ class DefaultPhotoLibraryService(
   }
 
   /** Best-effort album artwork for an audio asset: MediaStore's thumbnail, then embedded art. */
-  private fun loadAudioArtwork(asset: PhotoAsset, targetDimension: Int): Bitmap? {
+  private fun loadAudioArtwork(
+    asset: PhotoAsset,
+    targetDimension: Int,
+    signal: CancellationSignal,
+  ): Bitmap? {
+    // Most audio files have no artwork at all. Without this, every scroll pass retries both the
+    // MediaStore lookup and the metadata read for each of them.
+    if (asset.id in assetsWithoutAudioArtwork) return null
     if (asset.contentUri.scheme == "content") {
       try {
         return context.contentResolver.loadThumbnail(
           asset.contentUri,
           Size(maxOf(1, targetDimension), maxOf(1, targetDimension)),
-          null,
+          signal,
         )
+      } catch (e: OperationCanceledException) {
+        throw e
       } catch (e: Exception) {
         // Fall through to the embedded picture.
       }
@@ -1346,28 +1383,35 @@ class DefaultPhotoLibraryService(
         retriever.setDataSource(context, asset.contentUri)
       }
       val picture = retriever.embeddedPicture
-      val decoded =
-        if (picture == null || picture.isEmpty()) {
-          null
-        } else {
-          BitmapFactory.decodeByteArray(picture, 0, picture.size)
-        }
-      if (decoded == null || targetDimension <= 0) {
-        decoded
-      } else {
-        val maxDim = maxOf(decoded.width, decoded.height)
-        if (maxDim > targetDimension) {
-          val scale = targetDimension.toFloat() / maxDim
-          Bitmap.createScaledBitmap(
-            decoded,
-            maxOf(1, (decoded.width * scale).toInt()),
-            maxOf(1, (decoded.height * scale).toInt()),
-            true,
-          )
-        } else {
-          decoded
-        }
+      if (picture == null || picture.isEmpty()) {
+        assetsWithoutAudioArtwork.add(asset.id)
+        return null
       }
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(picture, 0, picture.size, bounds)
+      val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+      val sampleSize =
+        if (targetDimension > 0 && maxDim > targetDimension) {
+          maxOf(1, maxDim / targetDimension)
+        } else {
+          1
+        }
+      val decoded =
+        BitmapFactory.decodeByteArray(
+          picture,
+          0,
+          picture.size,
+          BitmapFactory.Options().apply { inSampleSize = sampleSize },
+        )
+      if (decoded == null) {
+        assetsWithoutAudioArtwork.add(asset.id)
+        return null
+      }
+      val scaled = decoded.scaleDownTo(targetDimension)
+      if (scaled !== decoded) decoded.recycle()
+      scaled
+    } catch (e: OperationCanceledException) {
+      throw e
     } catch (e: Exception) {
       null
     } finally {
@@ -1381,121 +1425,183 @@ class DefaultPhotoLibraryService(
 
   override suspend fun loadBitmap(asset: PhotoAsset, targetDimension: Int): Bitmap? {
     val cacheKey = "${asset.id}_$targetDimension"
-    bitmapLruCache.get(cacheKey)?.let {
-      return it
-    }
+    cachedBitmap(cacheKey)?.let { return it }
     if (targetDimension > 0) {
       for (dim in FALLBACK_DIMENSIONS) {
-        if (dim >= targetDimension) {
-          val fallbackCached = bitmapLruCache.get("${asset.id}_$dim")
-          if (fallbackCached != null) {
-            return fallbackCached
+        if (dim < targetDimension) continue
+        val fallbackCached = cachedBitmap("${asset.id}_$dim") ?: continue
+        val scaled =
+          if (maxOf(fallbackCached.width, fallbackCached.height) > targetDimension) {
+            withContext(ioDispatcher) { fallbackCached.scaleDownTo(targetDimension) }
+          } else {
+            fallbackCached
           }
+        if (scaled !== fallbackCached) {
+          bitmapLruCache.put(cacheKey, scaled)
         }
+        return scaled
       }
     }
 
-    val bitmap =
-      withContext(ioDispatcher) {
-        if (asset.isAudio) {
-          return@withContext loadAudioArtwork(asset, targetDimension)
-        }
-
-        if (asset.isVideo) {
-          if (asset.contentUri.scheme == "content") {
-            try {
-              return@withContext context.contentResolver.loadThumbnail(
-                asset.contentUri,
-                Size(targetDimension, targetDimension),
-                null,
-              )
-            } catch (e: Exception) {
-              // Fall back to MediaMetadataRetriever
-            }
-          }
-          val retriever = MediaMetadataRetriever()
-          return@withContext try {
-            if (
-              asset.contentUri.scheme == "file" ||
-                asset.contentUri.toString().startsWith("file://")
-            ) {
-              val filePath = asset.contentUri.path ?: asset.contentUri.schemeSpecificPart
-              retriever.setDataSource(filePath)
-            } else {
-              retriever.setDataSource(context, asset.contentUri)
-            }
-            if (targetDimension > 0) {
-              retriever.getScaledFrameAtTime(
-                0L,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                targetDimension,
-                targetDimension,
-              ) ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            } else {
-              retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
-          } catch (e: Exception) {
-            Log.e(TAG, "Error loading video thumbnail: ${asset.id}, ${e.message}")
-            null
-          } finally {
-            try {
-              retriever.release()
-            } catch (e: Exception) {
-              // Ignored
-            }
-          }
-        }
-
-        if (
-          asset.contentUri.scheme == "file" || asset.contentUri.toString().startsWith("file://")
-        ) {
-          val filePath = asset.contentUri.path ?: asset.contentUri.schemeSpecificPart
-          return@withContext try {
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(filePath, options)
-            val maxDim = maxOf(options.outWidth, options.outHeight)
-            var sampleSize = 1
-            if (maxDim > targetDimension && targetDimension > 0) {
-              sampleSize = maxOf(1, maxDim / targetDimension)
-            }
-            val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            BitmapFactory.decodeFile(filePath, decodeOptions)
-          } catch (e: Exception) {
-            Log.e(TAG, "Error loading file bitmap: $filePath, ${e.message}")
-            null
-          }
-        }
-
-        try {
-          val source = ImageDecoder.createSource(context.contentResolver, asset.contentUri)
-          ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            val size = info.size
-            val maxDim = maxOf(size.width, size.height)
-            if (maxDim > targetDimension) {
-              val scale = targetDimension.toFloat() / maxDim
-              decoder.setTargetSize(
-                maxOf(1, (size.width * scale).toInt()),
-                maxOf(1, (size.height * scale).toInt()),
-              )
-            }
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-          }
-        } catch (e: Exception) {
+    val decodedBitmap =
+      try {
+        withContext(ioDispatcher) {
+          val signal = CancellationSignal()
+          val handle = coroutineContext.job.invokeOnCompletion { signal.cancel() }
           try {
-            context.contentResolver.loadThumbnail(
-              asset.contentUri,
-              Size(targetDimension, targetDimension),
-              null,
-            )
-          } catch (e2: Exception) {
-            null
+            thumbnailPermits.withPermit { decodeBitmapBlocking(asset, targetDimension, signal) }
+          } finally {
+            handle.dispose()
+            signal.cancel()
           }
         }
+      } catch (e: OperationCanceledException) {
+        // The tile left the viewport and its cancellation signal stopped the binder call.
+        null
+      }
+    val bitmap =
+      if (decodedBitmap != null && targetDimension > 0 &&
+        maxOf(decodedBitmap.width, decodedBitmap.height) > targetDimension
+      ) {
+        withContext(ioDispatcher) {
+          decodedBitmap.scaleDownTo(targetDimension).also { scaled ->
+            if (scaled !== decodedBitmap) decodedBitmap.recycle()
+          }
+        }
+      } else {
+        decodedBitmap
       }
     if (bitmap != null) {
       bitmapLruCache.put(cacheKey, bitmap)
     }
     return bitmap
+  }
+
+  /**
+   * The blocking part of [loadBitmap]: audio art, a video frame, a local file, or a content image.
+   *
+   * Runs on the IO dispatcher under the shared thumbnail semaphore; [signal] cancels the binder
+   * call when the requesting coroutine is cancelled (a tile that flew past during a fling).
+   */
+  private fun decodeBitmapBlocking(
+    asset: PhotoAsset,
+    targetDimension: Int,
+    signal: CancellationSignal,
+  ): Bitmap? {
+    if (asset.isAudio) {
+      return loadAudioArtwork(asset, targetDimension, signal)
+    }
+
+    if (asset.isVideo) {
+      if (asset.contentUri.scheme == "content") {
+        try {
+          return context.contentResolver.loadThumbnail(
+            asset.contentUri,
+            Size(maxOf(1, targetDimension), maxOf(1, targetDimension)),
+            signal,
+          )
+        } catch (e: OperationCanceledException) {
+          throw e
+        } catch (e: Exception) {
+          // Fall back to MediaMetadataRetriever
+        }
+      }
+      val retriever = MediaMetadataRetriever()
+      return try {
+        if (
+          asset.contentUri.scheme == "file" ||
+            asset.contentUri.toString().startsWith("file://")
+        ) {
+          val filePath = asset.contentUri.path ?: asset.contentUri.schemeSpecificPart
+          retriever.setDataSource(filePath)
+        } else {
+          retriever.setDataSource(context, asset.contentUri)
+        }
+        if (targetDimension > 0) {
+          retriever.getScaledFrameAtTime(
+            0L,
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+            targetDimension,
+            targetDimension,
+          ) ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } else {
+          retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }
+      } catch (e: Exception) {
+        Log.e(TAG, "Error loading video thumbnail: ${asset.id}, ${e.message}")
+        null
+      } finally {
+        try {
+          retriever.release()
+        } catch (e: Exception) {
+          // Ignored
+        }
+      }
+    }
+
+    if (asset.contentUri.scheme == "file" || asset.contentUri.toString().startsWith("file://")) {
+      val filePath = asset.contentUri.path ?: asset.contentUri.schemeSpecificPart
+      return try {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(filePath, options)
+        val maxDim = maxOf(options.outWidth, options.outHeight)
+        var sampleSize = 1
+        if (maxDim > targetDimension && targetDimension > 0) {
+          sampleSize = maxOf(1, maxDim / targetDimension)
+        }
+        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        BitmapFactory.decodeFile(filePath, decodeOptions)
+      } catch (e: Exception) {
+        Log.e(TAG, "Error loading file bitmap: $filePath, ${e.message}")
+        null
+      }
+    }
+
+    return try {
+      val source = ImageDecoder.createSource(context.contentResolver, asset.contentUri)
+      ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+        val size = info.size
+        val maxDim = maxOf(size.width, size.height)
+        if (targetDimension > 0 && maxDim > targetDimension) {
+          val scale = targetDimension.toFloat() / maxDim
+          decoder.setTargetSize(
+            maxOf(1, (size.width * scale).toInt()),
+            maxOf(1, (size.height * scale).toInt()),
+          )
+        }
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+      }
+    } catch (e: Exception) {
+      try {
+        context.contentResolver.loadThumbnail(
+          asset.contentUri,
+          Size(maxOf(1, targetDimension), maxOf(1, targetDimension)),
+          signal,
+        )
+      } catch (e2: OperationCanceledException) {
+        throw e2
+      } catch (e2: Exception) {
+        null
+      }
+    }
+  }
+
+  /** Keeps cached media frames close to their displayed size instead of uploading oversized ones. */
+  private fun Bitmap.scaleDownTo(targetDimension: Int): Bitmap {
+    if (targetDimension <= 0 || maxOf(width, height) <= targetDimension) return this
+    val scale = targetDimension.toFloat() / maxOf(width, height)
+    return try {
+      Bitmap.createScaledBitmap(
+        this,
+        maxOf(1, (width * scale).toInt()),
+        maxOf(1, (height * scale).toInt()),
+        true,
+      )
+    } catch (e: IllegalArgumentException) {
+      // Some providers may return a hardware bitmap that cannot be scaled by the platform API.
+      Log.w(TAG, "Could not scale cached bitmap: ${e.message}")
+      this
+    }
   }
 
   override suspend fun createAssetFromUri(uri: Uri): PhotoAsset =

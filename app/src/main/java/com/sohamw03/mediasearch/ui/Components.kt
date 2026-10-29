@@ -107,7 +107,6 @@ fun MediaGridTile(
   asset: PhotoAsset,
   photoLibraryService: PhotoLibraryService,
   isSelected: Boolean,
-  isSelectionMode: Boolean,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
