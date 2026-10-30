@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -29,6 +30,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -169,6 +171,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -200,10 +204,19 @@ private const val HEADER_STATUS_LINGER_MS = 5_000L
 private val HEADER_STATUS_END_GAP = 6.dp
 
 /**
- * Search-bar action target. Slightly under the 48 dp standard so the camera, attach and mic
- * glyphs sit closer together; the bar's 56 dp row still gives each one a comfortable target.
+ * Search-bar action target. Back to the platform's 48 dp minimum so the ripple and hit area
+ * match the glyph weight; zero gap keeps the cluster tight.
  */
-private val SEARCH_BAR_ACTION_SIZE = 44.dp
+private val SEARCH_BAR_ACTION_SIZE = 48.dp
+
+/** Glyph size for the search, camera, attach and mic actions inside the 64 dp bar. */
+private val SEARCH_BAR_ICON_SIZE = 26.dp
+
+/**
+ * Nominal portrait keyboard height used to ease the floating search bar's bottom gap from 32 dp
+ * at rest to 8 dp above the IME. The value only shapes the transition; both endpoints clamp.
+ */
+private val NOMINAL_KEYBOARD_HEIGHT = 300.dp
 
 /** File-type filters shown as chips above the grids; the selection is persisted across launches. */
 enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
@@ -1098,15 +1111,16 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       }
 
       // Bottom-hovered control: the search pill floats over the grid (Edge Gallery style). It
-      // slides away while selecting and rides above the keyboard. The 32 dp breathing gap above
-      // the navigation bar would float it too far above the keyboard, so it shrinks to 8 dp
-      // while the IME is up.
-      val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-      val searchBarBottomGap by
-        animateDpAsState(
-          targetValue = if (keyboardVisible) 8.dp else 32.dp,
-          label = "searchBarBottomGap",
-        )
+      // slides away while selecting and rides above the keyboard. The gap is derived from the IME
+      // inset itself, not from an is-keyboard-visible flag: the flag only flips after the keyboard
+      // has finished closing, so the bar used to drop to the bottom and then hop back up 24 dp.
+      // Mapping the inset through a nominal keyboard height keeps 32 dp at rest and 8 dp once the
+      // keyboard is fully up, with a single monotonic motion in between.
+      val density = LocalDensity.current
+      val imeFraction =
+        (WindowInsets.ime.getBottom(density) / with(density) { NOMINAL_KEYBOARD_HEIGHT.toPx() })
+          .coerceIn(0f, 1f)
+      val searchBarBottomGap = lerp(32.dp, 8.dp, imeFraction)
       AnimatedVisibility(
         visible = !isSelectionMode,
         enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -1684,9 +1698,9 @@ private fun SelectionBottomBar(
 /**
  * Floating search pill that hovers over the library grid.
  *
- * Spacing follows the Material 3 search bar anatomy: a 24 dp leading/search icon, a 16 dp gap to
- * the input, 24 dp trailing icons on 48 dp touch targets, and 20 dp container padding. The extra
- * height and even icon gaps keep the bar readable while it floats over the grid. As in M3
+ * Spacing follows the Material 3 search bar anatomy: a 26 dp leading/search icon, a 16 dp gap to
+ * the input, 26 dp trailing icons on 48 dp touch targets, and 20 dp container padding. A 64 dp
+ * row and even icon gaps keep the bar readable while it floats over the grid. As in M3
  * Expressive, the side margins widen from 12 dp to 24 dp while the field is unfocused and snap in
  * when it gains focus.
  */
@@ -1712,9 +1726,11 @@ private fun FloatingSearchBar(
   var focused by remember { mutableStateOf(false) }
   val focusRequester = remember { FocusRequester() }
   val interactionSource = remember { MutableInteractionSource() }
+  // A touch larger than bodyLarge so the 64 dp bar does not dwarf the query text.
+  val inputStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp)
 
   // M3 Expressive: the contained search bar sits at 24 dp margins unfocused and grows to 12 dp
-  // when focused. The 56 dp row stays at the standard size in both states.
+  // when focused. The 64 dp row stays at the standard size in both states.
   val sideMargin by
     animateDpAsState(
       targetValue = if (focused) 12.dp else 24.dp,
@@ -1816,17 +1832,17 @@ private fun FloatingSearchBar(
         )
       }
       Row(
-        modifier = Modifier.fillMaxWidth().height(56.dp),
+        modifier = Modifier.fillMaxWidth().height(64.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        // M3 search: a 24 dp glyph inside a 48 dp target, 4 dp from the bar's end.
+        // M3 search: a 26 dp glyph inside a 48 dp target, 4 dp from the bar's end.
         Spacer(modifier = Modifier.width(4.dp))
         Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
           Icon(
             imageVector = Icons.Default.Search,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(24.dp),
+            modifier = Modifier.size(SEARCH_BAR_ICON_SIZE),
           )
         }
         Spacer(modifier = Modifier.width(4.dp))
@@ -1839,8 +1855,7 @@ private fun FloatingSearchBar(
               .onFocusChanged { focused = it.isFocused },
           enabled = canReadMedia && !isRecording,
           singleLine = true,
-          textStyle =
-            MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+          textStyle = inputStyle.copy(color = MaterialTheme.colorScheme.onSurface),
           cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
           keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
           keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
@@ -1855,7 +1870,7 @@ private fun FloatingSearchBar(
                       searchAttachments.isNotEmpty() -> "Add a description"
                       else -> "Search your library"
                     },
-                  style = MaterialTheme.typography.bodyLarge,
+                  style = inputStyle,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
@@ -1877,25 +1892,47 @@ private fun FloatingSearchBar(
               onClick = onClearSearch,
             )
           }
-          SearchBarIconButton(
-            icon = Icons.Default.CenterFocusStrong,
-            contentDescription = "Search with camera",
-            onClick = onCameraSearch,
-            enabled = canSearchMedia && !isRecording,
-          )
-          SearchBarIconButton(
-            icon = Icons.Default.Add,
-            contentDescription = "Attach files to search",
-            onClick = onPickFiles,
-            enabled = canReadMedia && !isRecording && searchAttachments.size < MAX_SEARCH_ATTACHMENTS,
-          )
-          HoldToRecordButton(
-            isRecording = isRecording,
-            enabled = canReadMedia,
-            onStart = onStartVoiceSearch,
-            onStop = onStopVoiceSearch,
-            onCancel = onCancelVoiceSearch,
-          )
+          // While the field is active, camera/attach/mic collapse away so the query gets the
+          // whole bar instead of being ellipsized. Recording keeps them out (the mic owns the
+          // wave), so the group stays visible then.
+          AnimatedVisibility(
+            visible = !focused || isRecording,
+            enter =
+              fadeIn(animationSpec = tween(durationMillis = 120)) +
+                expandHorizontally(
+                  expandFrom = Alignment.End,
+                  animationSpec = tween(durationMillis = 180),
+                ),
+            exit =
+              fadeOut(animationSpec = tween(durationMillis = 90)) +
+                shrinkHorizontally(
+                  shrinkTowards = Alignment.End,
+                  animationSpec = tween(durationMillis = 180),
+                ),
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              SearchBarIconButton(
+                icon = Icons.Default.CenterFocusStrong,
+                contentDescription = "Search with camera",
+                onClick = onCameraSearch,
+                enabled = canSearchMedia && !isRecording,
+              )
+              SearchBarIconButton(
+                icon = Icons.Default.Add,
+                contentDescription = "Attach files to search",
+                onClick = onPickFiles,
+                enabled =
+                  canReadMedia && !isRecording && searchAttachments.size < MAX_SEARCH_ATTACHMENTS,
+              )
+              HoldToRecordButton(
+                isRecording = isRecording,
+                enabled = canReadMedia,
+                onStart = onStartVoiceSearch,
+                onStop = onStopVoiceSearch,
+                onCancel = onCancelVoiceSearch,
+              )
+            }
+          }
         }
         // 8 dp end inset breaks the mic's circle away from the bar's cap instead of reading as
         // a 4 dp ring around it.
@@ -1905,7 +1942,7 @@ private fun FloatingSearchBar(
   }
 }
 
-/** An M3 search-bar action: a 24 dp glyph in the standard 48 dp target. */
+/** An M3 search-bar action: a 26 dp glyph in a full 48 dp target. */
 @Composable
 private fun SearchBarIconButton(
   icon: ImageVector,
@@ -1914,14 +1951,14 @@ private fun SearchBarIconButton(
   enabled: Boolean = true,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
-  val indication = remember { ripple(bounded = false, radius = 24.dp) }
+  // Big, soft ripple: it spills past the 48 dp target instead of being clipped to a tight circle.
+  val indication = remember { ripple(bounded = false, radius = 32.dp) }
   val tint =
     if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
     else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
   Box(
     modifier =
       Modifier.size(SEARCH_BAR_ACTION_SIZE)
-        .clip(CircleShape)
         .clickable(
           interactionSource = interactionSource,
           indication = indication,
@@ -1935,7 +1972,7 @@ private fun SearchBarIconButton(
       imageVector = icon,
       contentDescription = contentDescription,
       tint = tint,
-      modifier = Modifier.size(24.dp),
+      modifier = Modifier.size(SEARCH_BAR_ICON_SIZE),
     )
   }
 }
@@ -2304,7 +2341,7 @@ private fun HoldToRecordButton(
         ) + fadeIn(animationSpec = tween(durationMillis = 120)),
       exit = scaleOut(targetScale = 0.5f, animationSpec = tween(durationMillis = 140)) + fadeOut(),
     ) {
-      // requiredSize keeps the 52 dp blob intact even though the action target is 44 dp.
+      // requiredSize keeps the 52 dp blob intact even though the action target is 48 dp.
       VoiceWave(modifier = Modifier.requiredSize(48.dp))
     }
     Icon(
@@ -2313,7 +2350,7 @@ private fun HoldToRecordButton(
         if (isRecording) "Recording audio; release to search" else "Hold to search by audio",
       tint = contentColor,
       modifier =
-        Modifier.size(24.dp).graphicsLayer {
+        Modifier.size(SEARCH_BAR_ICON_SIZE).graphicsLayer {
           scaleX = glyphScale
           scaleY = glyphScale
         },
