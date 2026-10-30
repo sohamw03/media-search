@@ -1340,10 +1340,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val generation = ++searchGeneration
     val query = _searchText.value.trim()
     val attachments = _searchAttachments.value
-    // Search runs across the whole library; search with all media types so results are not hidden.
-    if (_mediaTypeFilters.value.isNotEmpty()) {
-      _mediaTypeFilters.value = emptySet()
-    }
     if (_searchState.value !is SearchUiState.Results) {
       _searchState.value = SearchUiState.Loading
     }

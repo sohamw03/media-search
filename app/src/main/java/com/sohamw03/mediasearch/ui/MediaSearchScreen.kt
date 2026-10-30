@@ -13,17 +13,29 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -42,8 +54,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -60,9 +72,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -74,7 +85,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Photo
-import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
@@ -137,6 +148,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -144,6 +156,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -174,8 +187,10 @@ import com.sohamw03.mediasearch.search.SearchAttachmentPreviews
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** How long the completed home-header status stays before fading away (it reappears when needed). */
@@ -183,6 +198,12 @@ private const val HEADER_STATUS_LINGER_MS = 5_000L
 
 /** Roughly one character of the header status text, kept clear of the app bar's right edge. */
 private val HEADER_STATUS_END_GAP = 6.dp
+
+/**
+ * Search-bar action target. Slightly under the 48 dp standard so the camera, attach and mic
+ * glyphs sit closer together; the bar's 56 dp row still gives each one a comfortable target.
+ */
+private val SEARCH_BAR_ACTION_SIZE = 44.dp
 
 /** File-type filters shown as chips above the grids; the selection is persisted across launches. */
 enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
@@ -420,8 +441,16 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     remember(workManager) {
       workManager.getWorkInfosForUniqueWorkFlow(MediaIndexingWorker.UNIQUE_WORK_NAME)
     }
-  val workInfos by workInfosFlow.collectAsState(initial = emptyList())
-  val isIndexingRunning = workInfos.any { !it.state.isFinished }
+  // The raw WorkInfo list changes once per indexed item. Keeping it in composition state
+  // recomposed this entire screen (grid included) for every file, so only the running flag and
+  // the folded progress IDs are observed.
+  var isIndexingRunning by remember { mutableStateOf(false) }
+
+  // Measured height of the floating search stack (bar + attachment strip + bottom gap). The grid
+  // pads its bottom by this amount so the last row stays reachable when attachments grow the bar.
+  var searchOverlayHeightPx by remember { mutableStateOf(0) }
+  val gridBottomPadding =
+    with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
 
   var viewerAssetId by remember { mutableStateOf<String?>(null) }
 
@@ -510,16 +539,19 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 
   // Pick up rows written by the indexing worker. Folding the worker's recent IDs into the index
   // set is cheap; full re-reads of the index are throttled and forced when a run finishes.
-  LaunchedEffect(workInfos) {
-    val recentIds =
-      workInfos.flatMap { info ->
-        info.progress
-          .getNullableStringArray(MediaIndexingWorker.PROGRESS_KEY_RECENT_IDS)
-          ?.filterNotNull()
-          .orEmpty()
-      }
-    viewModel.addRecentlyIndexedIds(recentIds)
-    viewModel.syncIndexThrottled(force = false)
+  LaunchedEffect(workInfosFlow) {
+    workInfosFlow.collect { infos ->
+      isIndexingRunning = infos.any { !it.state.isFinished }
+      val recentIds =
+        infos.flatMap { info ->
+          info.progress
+            .getNullableStringArray(MediaIndexingWorker.PROGRESS_KEY_RECENT_IDS)
+            ?.filterNotNull()
+            .orEmpty()
+        }
+      viewModel.addRecentlyIndexedIds(recentIds)
+      viewModel.syncIndexThrottled(force = false)
+    }
   }
 
   // A finished WorkInfo stays in the unique-work chain, so `any { isFinished }` was permanently
@@ -827,7 +859,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             MediaTypeFilterRow(
               selected = selectedFilters,
               onToggle = viewModel::toggleMediaTypeFilter,
-              modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 2.dp),
+              modifier = Modifier.padding(horizontal = 12.dp),
             )
           }
 
@@ -847,9 +879,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             val shownResults = visibleResults.orEmpty()
             val seedAttachment = searchAttachments.firstOrNull { it.seedAssetId != null }
             Row(
-              modifier =
-                Modifier.fillMaxWidth()
-                  .padding(horizontal = 16.dp, vertical = 4.dp),
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
@@ -871,7 +901,17 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                 Spacer(modifier = Modifier.width(6.dp))
               }
-              TextButton(onClick = viewModel::clearSearch) { Text("Clear") }
+              // Compact text action: the standard TextButton's 48 dp minimum would add a whole
+              // extra row of chrome between the results line and the grid.
+              Text(
+                text = "Clear",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+                modifier =
+                  Modifier.clip(RoundedCornerShape(50))
+                    .clickable(onClick = viewModel::clearSearch)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+              )
             }
 
             if (shownResults.isEmpty() && !isSearching) {
@@ -889,7 +929,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
               LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = 108.dp),
-                contentPadding = PaddingValues(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 100.dp),
+                contentPadding = PaddingValues(start = 6.dp, top = 2.dp, end = 6.dp, bottom = gridBottomPadding),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier =
@@ -989,7 +1029,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
             LazyVerticalGrid(
               state = gridState,
               columns = GridCells.Adaptive(minSize = 108.dp),
-              contentPadding = PaddingValues(start = 6.dp, top = 6.dp, end = 6.dp, bottom = 100.dp),
+              contentPadding = PaddingValues(start = 6.dp, top = 2.dp, end = 6.dp, bottom = gridBottomPadding),
               horizontalArrangement = Arrangement.spacedBy(4.dp),
               verticalArrangement = Arrangement.spacedBy(4.dp),
               modifier =
@@ -1074,7 +1114,11 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         modifier = Modifier.align(Alignment.BottomCenter),
       ) {
         Column(
-          modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = searchBarBottomGap),
+          modifier =
+            Modifier.fillMaxWidth()
+              // Outer-most so the reported height includes the top/bottom padding below.
+              .onSizeChanged { searchOverlayHeightPx = it.height }
+              .padding(top = 8.dp, bottom = searchBarBottomGap),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           FloatingSearchBar(
@@ -1669,12 +1713,28 @@ private fun FloatingSearchBar(
   val focusRequester = remember { FocusRequester() }
   val interactionSource = remember { MutableInteractionSource() }
 
-  // M3 Expressive: the contained search bar sits at 16 dp margins unfocused and grows to 10 dp
-  // when focused, giving it a broader, more confident presence.
+  // M3 Expressive: the contained search bar sits at 24 dp margins unfocused and grows to 12 dp
+  // when focused. The 56 dp row stays at the standard size in both states.
   val sideMargin by
     animateDpAsState(
-      targetValue = if (focused) 10.dp else 16.dp,
+      targetValue = if (focused) 12.dp else 24.dp,
       label = "searchBarSideMargin",
+    )
+
+  // The rounded surface grows instead of jumping when a recording label or the attachment strip
+  // joins the row. Both the extra content and the container padding animate together, so the bar
+  // opens up as one piece.
+  val stackTopPadding by
+    animateDpAsState(
+      targetValue = if (searchAttachments.isNotEmpty() || isRecording) 10.dp else 0.dp,
+      animationSpec = tween(durationMillis = 220),
+      label = "searchStackTopPadding",
+    )
+  val stackBottomPadding by
+    animateDpAsState(
+      targetValue = if (searchAttachments.isNotEmpty()) 4.dp else if (isRecording) 2.dp else 0.dp,
+      animationSpec = tween(durationMillis = 220),
+      label = "searchStackBottomPadding",
     )
 
   Surface(
@@ -1695,11 +1755,26 @@ private fun FloatingSearchBar(
       modifier =
         Modifier.fillMaxWidth()
           .padding(
-            top = if (searchAttachments.isNotEmpty()) 8.dp else if (isRecording) 6.dp else 0.dp,
-            bottom = if (searchAttachments.isNotEmpty()) 4.dp else if (isRecording) 2.dp else 0.dp,
+            // The bar's 32 dp corner centre sits 32 dp in from each edge. 10 dp top + 4 dp strip
+            // inset + 18 dp chip radius lands the chip cap on that same centre, so the first and
+            // last chips stay concentric with the bar's rounding at both scroll extremes.
+            top = stackTopPadding,
+            bottom = stackBottomPadding,
           )
     ) {
-      if (isRecording) {
+      AnimatedVisibility(
+        visible = isRecording,
+        enter =
+          expandVertically(
+            expandFrom = Alignment.Bottom,
+            animationSpec = tween(durationMillis = 200),
+          ) + fadeIn(animationSpec = tween(durationMillis = 140)),
+        exit =
+          shrinkVertically(
+            shrinkTowards = Alignment.Bottom,
+            animationSpec = tween(durationMillis = 180),
+          ) + fadeOut(animationSpec = tween(durationMillis = 120)),
+      ) {
         val elapsedSeconds = recordingElapsedMs / 1_000L
         Text(
           text =
@@ -1712,35 +1787,49 @@ private fun FloatingSearchBar(
               ) +
               " · release to search",
           style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.error,
+          color = MaterialTheme.colorScheme.primary,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
           // 1ch indent (20 dp = standard 16 dp + 4 dp character width) for breathing room from the rounded cap.
           modifier = Modifier.padding(start = 20.dp, top = 6.dp, end = 16.dp, bottom = 0.dp),
         )
       }
-      if (searchAttachments.isNotEmpty()) {
+      AnimatedVisibility(
+        visible = searchAttachments.isNotEmpty(),
+        enter =
+          expandVertically(
+            expandFrom = Alignment.Bottom,
+            animationSpec = tween(durationMillis = 220),
+          ) + fadeIn(animationSpec = tween(durationMillis = 160)),
+        exit =
+          shrinkVertically(
+            shrinkTowards = Alignment.Bottom,
+            animationSpec = tween(durationMillis = 180),
+          ) + fadeOut(animationSpec = tween(durationMillis = 120)),
+      ) {
         SearchAttachmentRow(
           attachments = searchAttachments,
           onRemove = onRemoveSearchAttachment,
-          modifier = Modifier.padding(horizontal = 14.dp),
+          // 10 dp row inset + 4 dp strip inset + 18 dp chip radius = the bar's 32 dp corner
+          // centre, so the viewport and the bar share one rounding.
+          modifier = Modifier.padding(horizontal = 10.dp),
         )
       }
       Row(
-        modifier =
-          Modifier.fillMaxWidth().height(if (searchAttachments.isNotEmpty()) 44.dp else 56.dp),
+        modifier = Modifier.fillMaxWidth().height(56.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Spacer(modifier = Modifier.width(6.dp))
-        Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+        // M3 search: a 24 dp glyph inside a 48 dp target, 4 dp from the bar's end.
+        Spacer(modifier = Modifier.width(4.dp))
+        Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
           Icon(
             imageVector = Icons.Default.Search,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurface,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(24.dp),
           )
         }
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(4.dp))
         BasicTextField(
           value = searchText,
           onValueChange = onSearchTextChanged,
@@ -1751,10 +1840,7 @@ private fun FloatingSearchBar(
           enabled = canReadMedia && !isRecording,
           singleLine = true,
           textStyle =
-            MaterialTheme.typography.titleMedium.copy(
-              color = MaterialTheme.colorScheme.onSurface,
-              fontWeight = FontWeight.Normal,
-            ),
+            MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
           cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
           keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
           keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
@@ -1766,10 +1852,10 @@ private fun FloatingSearchBar(
                     when {
                       !canReadMedia -> "No media access"
                       isRecording -> "Recording"
-                      searchAttachments.isNotEmpty() -> "Add words"
+                      searchAttachments.isNotEmpty() -> "Add a description"
                       else -> "Search your library"
                     },
-                  style = MaterialTheme.typography.titleMedium,
+                  style = MaterialTheme.typography.bodyLarge,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
@@ -1792,14 +1878,13 @@ private fun FloatingSearchBar(
             )
           }
           SearchBarIconButton(
-            icon = Icons.Default.PhotoCamera,
+            icon = Icons.Default.CenterFocusStrong,
             contentDescription = "Search with camera",
             onClick = onCameraSearch,
             enabled = canSearchMedia && !isRecording,
-            flair = true,
           )
           SearchBarIconButton(
-            icon = Icons.Default.AttachFile,
+            icon = Icons.Default.Add,
             contentDescription = "Attach files to search",
             onClick = onPickFiles,
             enabled = canReadMedia && !isRecording && searchAttachments.size < MAX_SEARCH_ATTACHMENTS,
@@ -1812,30 +1897,30 @@ private fun FloatingSearchBar(
             onCancel = onCancelVoiceSearch,
           )
         }
-        // 8 dp end inset aligns mic center (8 + 20 = 28 dp) with the search bar's 28 dp pill cap radius.
+        // 8 dp end inset breaks the mic's circle away from the bar's cap instead of reading as
+        // a 4 dp ring around it.
         Spacer(modifier = Modifier.width(8.dp))
       }
     }
   }
 }
 
-/** An M3 search-bar action: a 24 dp glyph in an accessible 40 dp target. */
+/** An M3 search-bar action: a 24 dp glyph in the standard 48 dp target. */
 @Composable
 private fun SearchBarIconButton(
   icon: ImageVector,
   contentDescription: String,
   onClick: () -> Unit,
   enabled: Boolean = true,
-  flair: Boolean = false,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
-  val indication = remember { ripple(bounded = false, radius = 20.dp) }
+  val indication = remember { ripple(bounded = false, radius = 24.dp) }
   val tint =
     if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
     else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
   Box(
     modifier =
-      Modifier.size(40.dp)
+      Modifier.size(SEARCH_BAR_ACTION_SIZE)
         .clip(CircleShape)
         .clickable(
           interactionSource = interactionSource,
@@ -1846,30 +1931,16 @@ private fun SearchBarIconButton(
         ),
     contentAlignment = Alignment.Center,
   ) {
-    Box(modifier = Modifier.size(24.dp)) {
-      Icon(
-        imageVector = icon,
-        contentDescription = contentDescription,
-        tint = tint,
-        modifier = Modifier.fillMaxSize(),
-      )
-      if (flair) {
-        // A tiny sparkle badge marks this as the live camera action without a second button.
-        Icon(
-          imageVector = Icons.Default.AutoAwesome,
-          contentDescription = null,
-          tint = if (enabled) MaterialTheme.colorScheme.primary else tint,
-          modifier =
-            Modifier.align(Alignment.TopEnd)
-              .offset(x = 2.dp, y = (-2).dp)
-              .size(10.dp),
-        )
-      }
-    }
+    Icon(
+      imageVector = icon,
+      contentDescription = contentDescription,
+      tint = tint,
+      modifier = Modifier.size(24.dp),
+    )
   }
 }
 
-/** Horizontally scrolling attachment strip; four chips fit, then the fifth peeks in with an edge fade. */
+/** Horizontally scrolling attachment strip; four chips fit, then the fifth peeks in. */
 @Composable
 private fun SearchAttachmentRow(
   attachments: List<SearchAttachment>,
@@ -1880,20 +1951,34 @@ private fun SearchAttachmentRow(
   val textMeasurer = rememberTextMeasurer()
   val labelStyle = MaterialTheme.typography.labelSmall
   val density = LocalDensity.current
-  var previousCount by remember { mutableStateOf(attachments.size) }
+  val fadeWidthPx = with(density) { ATTACHMENT_FADE_WIDTH.toPx() }
 
+  // Adding a chip must not scroll the strip to its end: that hides most of the first chip and
+  // slices its preview. The 30% peek already signals there is more, so the row stays at the start.
   LaunchedEffect(attachments.size) {
-    if (attachments.size > previousCount && attachments.size > MAX_VISIBLE_ATTACHMENTS) {
-      snapshotFlow { scrollState.maxValue }.first { it > 0 }
-      scrollState.animateScrollTo(scrollState.maxValue)
-    } else if (attachments.size <= MAX_VISIBLE_ATTACHMENTS && scrollState.value > 0) {
+    if (attachments.size <= MAX_VISIBLE_ATTACHMENTS && scrollState.value > 0) {
       scrollState.animateScrollTo(0)
     }
-    previousCount = attachments.size
   }
 
+  // Soften both cut edges while the strip is scrolled. At either extreme the corresponding fade
+  // is off, so the first/last chip keeps its full cap and its 4 dp breathing room.
+  val startFade by
+    animateFloatAsState(
+      targetValue = if (scrollState.canScrollBackward) 1f else 0f,
+      animationSpec = tween(durationMillis = 150),
+      label = "chipStartFade",
+    )
+  val endFade by
+    animateFloatAsState(
+      targetValue = if (scrollState.canScrollForward) 1f else 0f,
+      animationSpec = tween(durationMillis = 150),
+      label = "chipEndFade",
+    )
+
   BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-    val contentWidth = maxWidth
+    val viewportPadding = ATTACHMENT_VIEWPORT_PADDING
+    val contentWidth = (maxWidth - viewportPadding * 2).coerceAtLeast(0.dp)
     val overflowing = attachments.size > MAX_VISIBLE_ATTACHMENTS
     val slotWidth =
       if (overflowing) {
@@ -1906,29 +1991,18 @@ private fun SearchAttachmentRow(
         ((contentWidth - ATTACHMENT_CHIP_GAP * (count - 1)) / count)
           .coerceAtLeast(ATTACHMENT_CHIP_MIN_WIDTH)
       }
-
-    val fadeWidth = 24.dp
-    val fadeWidthPx = with(density) { fadeWidth.toPx() }
-    val startFadeAlpha by
-      animateFloatAsState(
-        targetValue = if (scrollState.canScrollBackward) 1f else 0f,
-        animationSpec = tween(durationMillis = 150),
-        label = "chipStartFade",
-      )
-    val endFadeAlpha by
-      animateFloatAsState(
-        targetValue = if (scrollState.canScrollForward) 1f else 0f,
-        animationSpec = tween(durationMillis = 150),
-        label = "chipEndFade",
-      )
-
+    // The viewport is a stadium that matches the search bar's rounding. The 36 dp chips sit
+    // inside a 44 dp viewport with 4 dp of breathing room, and that 4 dp inset is repeated at
+    // both scroll extremes. The chip cap and the viewport cap therefore share a centre
+    // (4 + 18 dp = 22 dp from the edge), so the gap stays visually concentric at either end.
     Box(
       modifier =
         Modifier.fillMaxWidth()
+          .clip(RoundedCornerShape(50))
           .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
           .drawWithContent {
             drawContent()
-            if ((startFadeAlpha > 0f || endFadeAlpha > 0f) && size.width > 0f) {
+            if ((startFade > 0f || endFade > 0f) && size.width > 0f) {
               val startStop = (fadeWidthPx / size.width).coerceIn(0f, 0.45f)
               val endStop = (1f - fadeWidthPx / size.width).coerceIn(0.55f, 1f)
               drawRect(
@@ -1936,10 +2010,10 @@ private fun SearchAttachmentRow(
                   Brush.horizontalGradient(
                     colorStops =
                       arrayOf(
-                        0f to Color.Black.copy(alpha = 1f - startFadeAlpha),
+                        0f to Color.Black.copy(alpha = 1f - startFade),
                         startStop to Color.Black,
                         endStop to Color.Black,
-                        1f to Color.Black.copy(alpha = 1f - endFadeAlpha),
+                        1f to Color.Black.copy(alpha = 1f - endFade),
                       ),
                     startX = 0f,
                     endX = size.width,
@@ -1953,10 +2027,11 @@ private fun SearchAttachmentRow(
         modifier =
           Modifier.fillMaxWidth()
             .horizontalScroll(scrollState)
-            .padding(top = 2.dp, bottom = 0.dp),
+            .padding(vertical = viewportPadding),
         horizontalArrangement = Arrangement.spacedBy(ATTACHMENT_CHIP_GAP),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        Spacer(modifier = Modifier.width(viewportPadding))
         attachments.forEach { attachment ->
           val targetWidth =
             if (overflowing) {
@@ -1986,24 +2061,30 @@ private fun SearchAttachmentRow(
             )
           }
         }
+        Spacer(modifier = Modifier.width(viewportPadding))
       }
     }
   }
 }
 
 private val ATTACHMENT_CHIP_GAP = 4.dp
-private val ATTACHMENT_CHIP_MIN_WIDTH = 66.dp
+// Fixed chip content is 72 dp (6 start + 22 preview + 6 label gap + 2 remove gap + 36 remove
+// target); the extra 12 dp guarantees the filename always gets a readable sliver.
+private val ATTACHMENT_CHIP_MIN_WIDTH = 84.dp
 private val ATTACHMENT_CHIP_MAX_WIDTH = 200.dp
 private const val MAX_VISIBLE_ATTACHMENTS = 4
 
 /** Extra chip width shown past the fourth, so a fifth attachment peeks in from the edge. */
 private const val ATTACHMENT_CHIP_PEEK = 0.30f
 
-/** Leading inset, preview, label gap, remove gap, and remove target. */
-private val ATTACHMENT_CHIP_BASE_WIDTH = 66.dp
+/** Breathing room between the chip strip and its stadium viewport, on every side. */
+private val ATTACHMENT_VIEWPORT_PADDING = 4.dp
 
-/** Below this width a filename is too cramped to read, so the chip shows only its preview. */
-private val ATTACHMENT_CHIP_LABEL_MIN_WIDTH = 68.dp
+/** Width of the fade that softens a chip cut by the scrolling viewport. */
+private val ATTACHMENT_FADE_WIDTH = 16.dp
+
+/** Leading inset, preview, label gap, remove gap, and the 36 dp remove target. */
+private val ATTACHMENT_CHIP_BASE_WIDTH = 72.dp
 
 private val ATTACHMENT_CHIP_HEIGHT = 36.dp
 private val ATTACHMENT_PREVIEW_SIZE = 22.dp
@@ -2021,41 +2102,36 @@ private fun SearchAttachmentChip(
       animationSpec = tween(durationMillis = 220),
       label = "searchAttachmentWidth",
     )
-  val showLabel = targetWidth >= ATTACHMENT_CHIP_LABEL_MIN_WIDTH
   val removeInteraction = remember { MutableInteractionSource() }
   val removeIndication = remember { ripple(bounded = false, radius = 12.dp) }
   Surface(
     shape = RoundedCornerShape(50),
     color = MaterialTheme.colorScheme.secondaryContainer,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
     modifier = Modifier.width(width).height(ATTACHMENT_CHIP_HEIGHT),
   ) {
     Row(
-      modifier =
-        Modifier.fillMaxHeight()
-          // The X target is inset from the end exactly like the preview is from the start, so
-          // the button no longer sits flush against the chip's rounded cap.
-          .padding(start = 6.dp, end = 6.dp),
+      modifier = Modifier.fillMaxHeight().padding(start = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       AttachmentPreview(attachment)
-      if (showLabel) {
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-          text = attachment.shortLabel,
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSecondaryContainer,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          // Fills the slot so the remove button always stays flush with the chip's end.
-          modifier = Modifier.weight(1f),
-        )
-      } else {
-        Spacer(modifier = Modifier.weight(1f))
-      }
+      Spacer(modifier = Modifier.width(6.dp))
+      // The filename is always composed, however narrow the slot gets; it ellipsizes instead of
+      // disappearing so every chip still says which file it holds.
+      Text(
+        text = attachment.shortLabel,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.weight(1f),
+      )
       Spacer(modifier = Modifier.width(2.dp))
       Box(
         modifier =
-          Modifier.size(24.dp)
+          // 36 x 36: the whole end cap of the chip is tappable. It is flush with the chip's
+          // end, so the 20 dp glyph's centre does not move.
+          Modifier.size(ATTACHMENT_CHIP_HEIGHT)
             .clip(CircleShape)
             .clickable(
               interactionSource = removeInteraction,
@@ -2134,12 +2210,13 @@ private fun AttachmentPreview(attachment: SearchAttachment) {
 }
 
 /**
- * Hold-to-record mic button with M3 Expressive treatment.
+ * Hold-to-record mic button with an M3 Expressive recording state.
  *
- * Idle: transparent/borderless, onSurfaceVariant icon.
- * Recording: smooth circular container in errorContainer red with onErrorContainer icon.
- * When held, a generous circular threshold (72 dp radius from center) ensures thumb movement
- * does not accidentally cancel the recording unless the user deliberately drags away.
+ * Idle: a plain 24 dp glyph, identical in weight and spacing to the camera and attach actions.
+ * Recording: no red container; an animated wavy blob in primary-container tones swells behind the
+ * glyph (see [VoiceWave]).
+ * When held, a generous circular threshold (72 dp radius from center) ensures thumb movement does
+ * not accidentally cancel the recording unless the user deliberately drags away.
  */
 @Composable
 private fun HoldToRecordButton(
@@ -2154,27 +2231,15 @@ private fun HoldToRecordButton(
   val latestOnCancel by rememberUpdatedState(onCancel)
   val haptics = LocalHapticFeedback.current
 
-  val buttonScale by
-    animateFloatAsState(
-      targetValue = if (isRecording) 1.08f else 1f,
-      animationSpec = tween(durationMillis = 180),
-      label = "voiceButtonScale",
-    )
   val contentColor by
     animateColorAsState(
       targetValue =
         when {
           !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-          isRecording -> MaterialTheme.colorScheme.onErrorContainer
+          isRecording -> MaterialTheme.colorScheme.onPrimaryContainer
           else -> MaterialTheme.colorScheme.onSurfaceVariant
         },
       label = "voiceButtonContent",
-    )
-  val bgColor by
-    animateColorAsState(
-      targetValue = if (isRecording) MaterialTheme.colorScheme.errorContainer else Color.Transparent,
-      animationSpec = tween(durationMillis = 180),
-      label = "voiceButtonBg",
     )
 
   val density = LocalDensity.current
@@ -2182,9 +2247,18 @@ private fun HoldToRecordButton(
   // so thumb movement does not immediately cancel, but sliding away cancels.
   val holdThresholdPx = with(density) { 72.dp.toPx() }
 
+  // The glyph eases down a touch while the wave takes over, so the whole hold state feels like
+  // one motion instead of two unrelated layers.
+  val glyphScale by
+    animateFloatAsState(
+      targetValue = if (isRecording) 0.9f else 1f,
+      animationSpec = tween(durationMillis = 220),
+      label = "voiceGlyphScale",
+    )
+
   Box(
     modifier =
-      Modifier.size(40.dp)
+      Modifier.size(SEARCH_BAR_ACTION_SIZE)
         .pointerInput(enabled) {
           if (!enabled) return@pointerInput
           awaitEachGesture {
@@ -2217,24 +2291,78 @@ private fun HoldToRecordButton(
         },
     contentAlignment = Alignment.Center,
   ) {
-    Box(
-      modifier =
-        Modifier.size(40.dp)
-          .graphicsLayer {
-            scaleX = buttonScale
-            scaleY = buttonScale
-          }
-          .clip(CircleShape)
-          .background(bgColor),
-      contentAlignment = Alignment.Center,
+    AnimatedVisibility(
+      visible = isRecording,
+      enter =
+        scaleIn(
+          initialScale = 0.35f,
+          animationSpec =
+            spring(
+              dampingRatio = Spring.DampingRatioMediumBouncy,
+              stiffness = Spring.StiffnessMediumLow,
+            ),
+        ) + fadeIn(animationSpec = tween(durationMillis = 120)),
+      exit = scaleOut(targetScale = 0.5f, animationSpec = tween(durationMillis = 140)) + fadeOut(),
     ) {
-      Icon(
-        imageVector = Icons.Default.Mic,
-        contentDescription =
-          if (isRecording) "Recording audio; release to search" else "Hold to search by audio",
-        tint = contentColor,
-        modifier = Modifier.size(24.dp),
-      )
+      // requiredSize keeps the 52 dp blob intact even though the action target is 44 dp.
+      VoiceWave(modifier = Modifier.requiredSize(48.dp))
     }
+    Icon(
+      imageVector = Icons.Default.Mic,
+      contentDescription =
+        if (isRecording) "Recording audio; release to search" else "Hold to search by audio",
+      tint = contentColor,
+      modifier =
+        Modifier.size(24.dp).graphicsLayer {
+          scaleX = glyphScale
+          scaleY = glyphScale
+        },
+    )
+  }
+}
+
+/**
+ * M3 Expressive "wavy" recording indicator: a six-lobed blob whose outline drifts around the
+ * glyph while it gently breathes. Few lobes, shallow amplitude, and a slow phase keep the shape
+ * smooth instead of reading as a spiky star. It draws 2 dp past its 48 dp slot, so it reads as
+ * larger than the button without moving any of the three trailing icons off their 48 dp centres.
+ */
+@Composable
+private fun VoiceWave(modifier: Modifier = Modifier) {
+  val transition = rememberInfiniteTransition(label = "voiceWave")
+  val phase by
+    transition.animateFloat(
+      initialValue = 0f,
+      targetValue = (2f * PI).toFloat(),
+      animationSpec = infiniteRepeatable(tween(durationMillis = 2_600, easing = LinearEasing)),
+      label = "voiceWavePhase",
+    )
+  val pulse by
+    transition.animateFloat(
+      initialValue = 1f,
+      targetValue = 1.03f,
+      animationSpec =
+        infiniteRepeatable(
+          tween(durationMillis = 900, easing = FastOutSlowInEasing),
+          repeatMode = RepeatMode.Reverse,
+        ),
+      label = "voiceWavePulse",
+    )
+  val color = MaterialTheme.colorScheme.primaryContainer
+  Canvas(modifier = modifier.graphicsLayer { scaleX = pulse; scaleY = pulse }) {
+    val center = Offset(size.width / 2f, size.height / 2f)
+    val amplitude = 1.6.dp.toPx()
+    val baseRadius = size.minDimension / 2f + 2.dp.toPx() - amplitude
+    val path = Path()
+    val steps = 180
+    for (i in 0..steps) {
+      val angle = (i.toFloat() / steps) * 2f * PI.toFloat()
+      val radius = baseRadius + amplitude * sin(6f * angle + phase)
+      val x = center.x + radius * cos(angle)
+      val y = center.y + radius * sin(angle)
+      if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    }
+    path.close()
+    drawPath(path, color)
   }
 }
