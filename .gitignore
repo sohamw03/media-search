@@ -15,6 +15,11 @@ captures/
 # Build outputs pulled back by scripts/Build-Apk.ps1
 dist/
 
+# Markdown: only the root README is tracked. TODO lists, agent notes, and
+# research notes stay local.
+*.md
+!/README.md
+
 # Local master copy of the vector index database (personal data; shared with
 # devices out-of-band, never committed)
 prebuilt/
