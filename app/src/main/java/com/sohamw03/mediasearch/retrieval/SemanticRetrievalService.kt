@@ -109,7 +109,7 @@ private class InMemoryVectorStore : VectorStore {
   }
 
   override fun close() {
-    records.clear()
+    // Shared across services for the same databaseName; records are cleared only by deleteAll().
   }
 
   /** Returns whether [record]'s metadata contains every entry in [filter]. */
@@ -215,6 +215,12 @@ open class SemanticRetrievalService(
 
     /** Batch size for key-value reads when loading the in-memory embedding index. */
     private const val MEMORY_INDEX_FETCH_BATCH_SIZE = 256
+
+    /**
+     * Upper bound on in-memory records (~150 MiB of 768-d float vectors) so an unusually huge
+     * imported database cannot exhaust the JVM heap.
+     */
+    private const val MAX_MEMORY_INDEX_RECORDS = 50_000
     private val inMemoryVectorStores = ConcurrentHashMap<String, InMemoryVectorStore>()
 
     /**
@@ -409,7 +415,15 @@ open class SemanticRetrievalService(
 
   fun addIndexedIds(ids: Collection<String>) {
     if (ids.isEmpty()) return
-    _indexedIds.update { it + ids }
+    val idSet = ids.toSet()
+    // A re-embedded (edited) item is already in the index set, so its in-memory copy is stale.
+    // Evict just those IDs; newly indexed IDs have no copy yet and must not trigger a full set
+    // copy on every per-item progress update.
+    val reindexed = idSet intersect _indexedIds.value
+    if (reindexed.isNotEmpty()) {
+      memoryRecordIds = memoryRecordIds - reindexed
+    }
+    _indexedIds.update { it + idSet }
   }
 
   fun isRecordIndexed(id: String): Boolean = _indexedIds.value.contains(id)
@@ -529,7 +543,7 @@ open class SemanticRetrievalService(
       if (ids.isNotEmpty()) {
         deleteIdsBlocking(ids)
       } else {
-        inMemoryVectorStores[databaseName]?.close()
+        inMemoryVectorStores[databaseName]?.deleteAll()
       }
       _indexedIds.value = emptySet()
     }
@@ -628,8 +642,11 @@ open class SemanticRetrievalService(
       val ids = _indexedIds.value
       if (memoryIndexReady && ids == memoryRecordIds) return
       withContext(ioDispatcher) {
-        val missing = if (memoryIndexReady) ids - memoryRecordIds else ids
-        val removed = if (memoryIndexReady) memoryRecordIds - ids else emptySet()
+        val cappedIds =
+          if (ids.size <= MAX_MEMORY_INDEX_RECORDS) ids
+          else ids.asSequence().take(MAX_MEMORY_INDEX_RECORDS).toSet()
+        val missing = if (memoryIndexReady) cappedIds - memoryRecordIds else cappedIds
+        val removed = if (memoryIndexReady) memoryRecordIds - cappedIds else emptySet()
         val additions = ArrayList<MemoryRecord>(missing.size)
         val fetched = HashSet<String>(missing.size)
         for (batch in missing.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {

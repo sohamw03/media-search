@@ -82,18 +82,24 @@ object IndexCatalog {
 
   /**
    * Reads the catalog, creating it on first use, and refreshes the active entry's record count and
-   * size from the live database so the list shows current numbers.
+   * size from the live database without opening a competing SQLite connection while the native
+   * vector store holds the WAL shared-memory mapping.
    */
-  suspend fun read(context: Context): Snapshot =
-    withContext(Dispatchers.IO) { mutex.withLock { snapshotLocked(context) } }
+  suspend fun read(context: Context, activeRecordCount: Int? = null): Snapshot =
+    withContext(Dispatchers.IO) { mutex.withLock { snapshotLocked(context, activeRecordCount) } }
 
-  private fun snapshotLocked(context: Context): Snapshot {
+  private fun snapshotLocked(context: Context, activeRecordCount: Int?): Snapshot {
     var catalog = readLocked(context)
     val activeId = catalog.activeId
     if (activeId != null) {
       val active = catalog.versions.find { it.id == activeId }
       if (active != null) {
-        val stats = readDbStats(liveFile(context))
+        val stats =
+          readLiveFileStats(
+            live = liveFile(context),
+            fallbackRecordCount = active.recordCount,
+            activeRecordCount = activeRecordCount,
+          )
         if (stats.recordCount != active.recordCount || stats.fileBytes != active.sizeBytes) {
           val refreshed =
             active.copy(
@@ -113,33 +119,77 @@ object IndexCatalog {
     )
   }
 
+  /**
+   * Computes stats for the live database from file metadata only.
+   *
+   * Opening the live WAL database with `android.database.sqlite.SQLiteDatabase` while MediaPipe's
+   * statically-linked `libsqlite_vector_store_jni.so` has `-shm` `mmap`ed in the same process
+   * causes system `libsqlite.so` to release process-scoped POSIX `fcntl` locks and truncate `-shm`
+   * on `close()`, triggering `SIGBUS (BUS_ADRERR)` in the native vector store.
+   */
+  private fun readLiveFileStats(
+    live: File,
+    fallbackRecordCount: Int,
+    activeRecordCount: Int?,
+  ): IndexDbStats {
+    if (!live.exists()) {
+      return IndexDbStats(
+        fileBytes = 0L,
+        lastModifiedMillis = 0L,
+        recordCount = activeRecordCount ?: 0,
+      )
+    }
+    val wal = File(live.absolutePath + "-wal")
+    val walBytes = if (wal.exists()) wal.length() else 0L
+    val walModified = if (wal.exists()) wal.lastModified() else 0L
+    return IndexDbStats(
+      fileBytes = live.length() + walBytes,
+      lastModifiedMillis = maxOf(live.lastModified(), walModified),
+      recordCount = activeRecordCount ?: fallbackRecordCount,
+    )
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Mutations
   // ---------------------------------------------------------------------------------------------
+
+  private data class SnapshotResult(val catalog: Catalog, val succeeded: Boolean)
 
   /**
    * Copies the active index out to the versions folder (with a WAL checkpoint first, so the copy
    * is a complete, self-contained database). Call with every database handle closed.
    */
-  suspend fun snapshotActive(context: Context) {
-    withContext(Dispatchers.IO) { mutex.withLock { snapshotActiveLocked(context, readLocked(context)) } }
-  }
+  suspend fun snapshotActive(context: Context): Boolean =
+    withContext(Dispatchers.IO) {
+      mutex.withLock { snapshotActiveLocked(context, readLocked(context)).succeeded }
+    }
 
-  private fun snapshotActiveLocked(context: Context, catalog: Catalog): Catalog {
-    val id = catalog.activeId ?: return catalog
-    val entry = catalog.versions.find { it.id == id } ?: return catalog
+  private fun snapshotActiveLocked(context: Context, catalog: Catalog): SnapshotResult {
+    val id = catalog.activeId ?: return SnapshotResult(catalog, succeeded = true)
+    val entry = catalog.versions.find { it.id == id } ?: return SnapshotResult(catalog, succeeded = true)
     val live = liveFile(context)
-    if (!live.exists()) return catalog
+    if (!live.exists()) return SnapshotResult(catalog, succeeded = true)
     checkpoint(live)
     val dest = versionFile(context, id)
+    val tmp = File(dest.parentFile, "${dest.name}.tmp")
     try {
-      dest.delete()
-      live.copyTo(dest, overwrite = true)
+      deleteWithSidecars(tmp)
+      live.copyTo(tmp, overwrite = true)
+      if (!tmp.exists() || tmp.length() != live.length()) {
+        deleteWithSidecars(tmp)
+        Log.w(TAG, "Active index snapshot copy was incomplete")
+        return SnapshotResult(catalog, succeeded = false)
+      }
+      if (!tmp.renameTo(dest)) {
+        tmp.copyTo(dest, overwrite = true)
+        tmp.delete()
+      }
     } catch (t: Throwable) {
+      deleteWithSidecars(tmp)
       Log.w(TAG, "Could not snapshot the active index", t)
-      return catalog
+      return SnapshotResult(catalog, succeeded = false)
     }
-    val stats = readDbStats(live)
+    val stats = readDbStats(dest)
     val updated =
       entry.copy(
         recordCount = stats.recordCount,
@@ -148,7 +198,7 @@ object IndexCatalog {
       )
     val next = catalog.copy(versions = catalog.versions.map { if (it.id == id) updated else it })
     writeLocked(context, next)
-    return next
+    return SnapshotResult(next, succeeded = true)
   }
 
   /**
@@ -164,7 +214,12 @@ object IndexCatalog {
         val src = versionFile(context, id)
         if (!src.exists()) return@withLock false
 
-        catalog = snapshotActiveLocked(context, catalog)
+        val snapshotResult = snapshotActiveLocked(context, catalog)
+        if (!snapshotResult.succeeded) {
+          Log.e(TAG, "Aborting index switch because preserving the active index failed")
+          return@withLock false
+        }
+        catalog = snapshotResult.catalog
 
         val live = liveFile(context)
         val tmp = File(live.parentFile, "${live.name}.activate")

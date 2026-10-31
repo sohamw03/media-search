@@ -64,6 +64,17 @@ internal object MediaFingerprintStore {
     }
   }
 
+  /**
+   * Merges [updates] into the stored fingerprints without dropping entries for assets that were
+   * not part of this scan or before an interrupted run finished.
+   */
+  fun writeAll(context: Context, updates: Map<String, String>) {
+    if (updates.isEmpty()) return
+    val merged = read(context).toMutableMap()
+    merged.putAll(updates)
+    write(context, merged)
+  }
+
   fun clear(context: Context) {
     file(context).delete()
   }

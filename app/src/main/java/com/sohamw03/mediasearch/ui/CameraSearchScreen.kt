@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -42,7 +43,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,6 +56,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.sohamw03.mediasearch.photolibrary.PhotoAsset
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+
+/** How long the strip stays still after the user lets go before live results resume. */
+private const val BROWSE_HOLD_MS = 3_000L
 
 /**
  * Fullscreen live camera search: frames are embedded on the fly and matched against the index,
@@ -75,227 +84,273 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
     }
 
   val isPaused by viewModel.isCameraSearchPaused.collectAsState()
-  val results by viewModel.cameraSearchResults.collectAsState()
   val isSearching by viewModel.isCameraSearching.collectAsState()
-  val carouselListState = rememberLazyListState()
   var viewerAssetId by remember { mutableStateOf<String?>(null) }
 
-  // Latched so the viewer keeps its photo while it animates out.
+  // Latched so the viewer keeps its photo and stable pager list while open and while animating out.
   var viewerContentId by remember { mutableStateOf<String?>(null) }
+  var viewerSnapshotAssets by remember { mutableStateOf<List<PhotoAsset>>(emptyList()) }
 
-  LaunchedEffect(results) {
-    if (results.isNotEmpty()) {
-      carouselListState.scrollToItem(0)
+  val carouselListState = rememberLazyListState()
+
+  // Freeze live updates once a drag actually starts, and for a short while after it settles.
+  // Nothing here touches the list before touch slop, so a slow drag is never cancelled.
+  var isScrollingStrip by remember { mutableStateOf(false) }
+  LaunchedEffect(carouselListState) {
+    snapshotFlow { carouselListState.isScrollInProgress }.collectLatest { scrolling ->
+      if (scrolling) {
+        isScrollingStrip = true
+      } else {
+        delay(BROWSE_HOLD_MS)
+        isScrollingStrip = false
+      }
     }
+  }
+  // An open viewer holds the strip too, so closing it returns to the same results.
+  val stripHeld = isScrollingStrip || viewerAssetId != null
+
+  // Collect results outside composition so inference updates do not recompose the whole camera
+  // screen while the strip is held. `pendingResults` is only read by effects, so writing it does
+  // not invalidate composition.
+  var stripResults by remember { mutableStateOf<List<MatchedAssetResult>>(emptyList()) }
+  var pendingResults by remember { mutableStateOf<List<MatchedAssetResult>>(emptyList()) }
+  val latestStripHeld by rememberUpdatedState(stripHeld)
+  LaunchedEffect(viewModel) {
+    viewModel.cameraSearchResults.collect { latest ->
+      pendingResults = latest
+      if (!latestStripHeld) stripResults = latest.distinctBy { it.asset.id }
+    }
+  }
+  LaunchedEffect(stripHeld) {
+    if (!stripHeld) stripResults = pendingResults.distinctBy { it.asset.id }
   }
 
   Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-    // Header
-    Row(
-      modifier =
-        Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      IconButton(onClick = viewModel::closeLiveCameraSearch) {
-        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-      }
-      Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Icon(
-            imageVector = Icons.Filled.PhotoCamera,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.size(20.dp),
-          )
-          Spacer(modifier = Modifier.width(6.dp))
-          Text(
-            text = "Search with camera",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-          )
+      // Header
+      Row(
+        modifier =
+          Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        IconButton(onClick = viewModel::closeLiveCameraSearch) {
+          Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
         }
+        Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+              imageVector = Icons.Filled.PhotoCamera,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = "Search with camera",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+          }
+        }
+        Spacer(modifier = Modifier.width(48.dp))
       }
-      Spacer(modifier = Modifier.width(48.dp))
-    }
 
-    if (!hasCameraPermission) {
-      // Camera permission request content.
-      Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          modifier = Modifier.padding(horizontal = 32.dp),
-        ) {
-          Text(
-            text = "Grant camera access to search with your camera",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurface,
-          )
-          Spacer(modifier = Modifier.height(24.dp))
-          Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primary,
-            modifier =
-              Modifier.clip(CircleShape).clickable {
-                permissionLauncher.launch(Manifest.permission.CAMERA)
-              },
+      if (!hasCameraPermission) {
+        // Camera permission request content.
+        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 32.dp),
           ) {
             Text(
-              text = "Grant access",
-              style = MaterialTheme.typography.labelLarge,
+              text = "Grant camera access to search with your camera",
+              style = MaterialTheme.typography.headlineSmall,
               fontWeight = FontWeight.Bold,
-              color = MaterialTheme.colorScheme.onPrimary,
-              modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp),
+              textAlign = TextAlign.Center,
+              color = MaterialTheme.colorScheme.onSurface,
             )
+            Spacer(modifier = Modifier.height(24.dp))
+            Surface(
+              shape = CircleShape,
+              color = MaterialTheme.colorScheme.primary,
+              modifier =
+                Modifier.clip(CircleShape).clickable {
+                  permissionLauncher.launch(Manifest.permission.CAMERA)
+                },
+            ) {
+              Text(
+                text = "Grant access",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp),
+              )
+            }
+          }
+        }
+      } else {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+          // The preview keeps moving while the strip is browsed; only analysis holds still.
+          val analysisPaused = isPaused || stripHeld
+          LiveCameraView(
+            onBitmap = { bitmap, imageProxy ->
+              if (!analysisPaused) {
+                viewModel.processCameraFrame(bitmap)
+              }
+              imageProxy.close()
+            },
+            cameraSelector = cameraSelector,
+            // The embedder downsizes to 960 anyway; a 720 analysis stream cuts the per-frame
+            // bitmap/TGA cost roughly in half without hurting match quality.
+            preferredSize = 720,
+            isPaused = isPaused || viewerAssetId != null,
+            skipFramesWhilePaused = true,
+            onError = viewModel::closeLiveCameraSearch,
+            fallBackToAvailableCamera = true,
+            modifier = Modifier.fillMaxSize(),
+          )
+
+          Box(
+            modifier =
+              Modifier.align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(top = 20.dp, start = 24.dp, end = 24.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text(
+              text =
+                if (stripResults.isNotEmpty()) {
+                  "Finding similar photos…"
+                } else {
+                  "Point the camera at something to find similar photos"
+                },
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.SemiBold,
+              color = Color.White,
+              textAlign = TextAlign.Center,
+            )
+          }
+
+          if (isSearching) {
+            LinearProgressIndicator(
+              modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+
+          // Pause / switch camera controls.
+          Row(
+            modifier =
+              Modifier.align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Surface(
+              shape = CircleShape,
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
+              shadowElevation = 4.dp,
+              modifier =
+                Modifier.size(56.dp).clip(CircleShape).clickable {
+                  viewModel.toggleCameraSearchPause()
+                },
+            ) {
+              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                  contentDescription = if (isPaused) "Resume" else "Pause",
+                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.size(28.dp),
+                )
+              }
+            }
+
+            Surface(
+              shape = CircleShape,
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
+              shadowElevation = 4.dp,
+              modifier =
+                Modifier.size(56.dp).clip(CircleShape).clickable {
+                  cameraSelector =
+                    if (cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA) {
+                      CameraSelector.DEFAULT_BACK_CAMERA
+                    } else {
+                      CameraSelector.DEFAULT_FRONT_CAMERA
+                    }
+                },
+            ) {
+              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Default.Cameraswitch,
+                  contentDescription = "Switch camera",
+                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.size(28.dp),
+                )
+              }
+            }
           }
         }
       }
-    } else {
-      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        LiveCameraView(
-          onBitmap = { bitmap, imageProxy ->
-            if (!isPaused) {
-              viewModel.processCameraFrame(bitmap)
-            }
-            imageProxy.close()
-          },
-          cameraSelector = cameraSelector,
-          preferredSize = 1080,
-          isPaused = isPaused,
-          skipFramesWhilePaused = true,
-          onError = viewModel::closeLiveCameraSearch,
-          fallBackToAvailableCamera = true,
-          modifier = Modifier.fillMaxSize(),
-        )
 
+      // Results strip. Its background also covers the gesture bar; the 140 dp strip sits above it,
+      // so the 116 dp tiles are never clipped by the inset.
+      Box(
+        modifier =
+          Modifier.fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .navigationBarsPadding()
+      ) {
         Box(
-          modifier =
-            Modifier.align(Alignment.TopCenter)
-              .fillMaxWidth()
-              .padding(top = 20.dp, start = 24.dp, end = 24.dp),
+          modifier = Modifier.fillMaxWidth().height(140.dp),
           contentAlignment = Alignment.Center,
         ) {
-          Text(
-            text =
-              if (results.isNotEmpty()) {
-                "Finding similar photos…"
-              } else {
-                "Point the camera at something to find similar photos"
-              },
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = Color.White,
-            textAlign = TextAlign.Center,
-          )
-        }
-
-        if (isSearching) {
-          LinearProgressIndicator(
-            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-            color = MaterialTheme.colorScheme.primary,
-          )
-        }
-
-        // Pause / switch camera controls.
-        Row(
-          modifier =
-            Modifier.align(Alignment.BottomCenter)
-              .fillMaxWidth()
-              .padding(horizontal = 24.dp, vertical = 20.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-            shadowElevation = 4.dp,
-            modifier =
-              Modifier.size(56.dp).clip(CircleShape).clickable { viewModel.toggleCameraSearchPause() },
-          ) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                contentDescription = if (isPaused) "Resume" else "Pause",
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(28.dp),
-              )
-            }
-          }
-
-          Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-            shadowElevation = 4.dp,
-            modifier =
-              Modifier.size(56.dp).clip(CircleShape).clickable {
-                cameraSelector =
-                  if (cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA) {
-                    CameraSelector.DEFAULT_BACK_CAMERA
-                  } else {
-                    CameraSelector.DEFAULT_FRONT_CAMERA
-                  }
-              },
-          ) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-              Icon(
-                imageVector = Icons.Default.Cameraswitch,
-                contentDescription = "Switch camera",
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(28.dp),
-              )
-            }
-          }
-        }
-      }
-    }
-
-    // Results strip.
-    Box(
-      modifier =
-        Modifier.fillMaxWidth()
-          .height(140.dp)
-          .background(MaterialTheme.colorScheme.surfaceContainerLow),
-      contentAlignment = Alignment.Center,
-    ) {
-      if (results.isEmpty()) {
-        Text(
-          text = "Similar photos will appear here",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          textAlign = TextAlign.Center,
-        )
-      } else {
-        LazyRow(
-          state = carouselListState,
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          modifier = Modifier.fillMaxSize(),
-        ) {
-          items(results.distinctBy { it.asset.id }, key = { it.asset.id }) { match ->
-            CameraSearchResultTile(
-              match = match,
-              photoLibraryService = viewModel.photoLibraryService,
-              onClick = {
-                focusManager.clearFocus()
-                viewerContentId = match.asset.id
-                viewerAssetId = match.asset.id
-              },
+          if (stripResults.isEmpty()) {
+            Text(
+              text = "Similar photos will appear here",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
             )
+          } else {
+            LazyRow(
+              state = carouselListState,
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.fillMaxSize(),
+            ) {
+              // Positional items: when the strip is refreshed at the start, index 0 shows the new
+              // best match instead of anchoring an old tile and pushing better matches off-screen
+              // left. Each tile reloads its own bitmap when the asset at its slot changes.
+              items(stripResults, contentType = { "camera-result" }) { match ->
+                CameraSearchResultTile(
+                  match = match,
+                  photoLibraryService = viewModel.photoLibraryService,
+                  onClick = {
+                    focusManager.clearFocus()
+                    viewerSnapshotAssets = stripResults.map { it.asset }
+                    viewerContentId = match.asset.id
+                    viewerAssetId = match.asset.id
+                  },
+                )
+              }
+            }
           }
         }
       }
     }
-  }
 
     val viewerId = viewerAssetId
-    val resultAssets = results.map { it.asset }.distinctBy { it.id }
+    val resultAssets =
+      if (viewerSnapshotAssets.isNotEmpty()) viewerSnapshotAssets
+      else stripResults.map { it.asset }
     PredictiveBackOverlay(
       visible = viewerId != null && resultAssets.any { it.id == viewerId },
       motion = OverlayMotion.FadeThrough,
       onDismiss = { viewerAssetId = null },
+      dismissImmediately = true,
+      blockBackgroundTouches = false,
     ) {
       val contentId = viewerContentId
       if (contentId != null && resultAssets.any { it.id == contentId }) {
@@ -309,6 +364,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             viewModel.closeLiveCameraSearch()
             viewModel.searchSimilarImages(asset)
           },
+          loadEmbedding = viewModel::fetchRecordEmbedding,
         )
       }
     }

@@ -83,6 +83,8 @@ fun IndexesScreen(
   val versions by viewModel.indexVersions.collectAsState()
   val activeId by viewModel.activeIndexVersionId.collectAsState()
   val isBusy by viewModel.isIndexMaintenanceRunning.collectAsState()
+  val indexedIds by viewModel.indexedIds.collectAsState()
+  val isIndexReady by viewModel.isIndexReady.collectAsState()
   var pendingAction by remember { mutableStateOf<IndexMaintenanceAction?>(null) }
   var pendingActivate by remember { mutableStateOf<IndexVersion?>(null) }
   var pendingDelete by remember { mutableStateOf<IndexVersion?>(null) }
@@ -92,7 +94,7 @@ fun IndexesScreen(
       if (uri != null) viewModel.importIndexFromUri(uri)
     }
 
-  LaunchedEffect(Unit) { viewModel.refreshIndexVersions() }
+  LaunchedEffect(indexedIds.size, isIndexReady) { viewModel.refreshIndexVersions() }
 
   Scaffold(
     topBar = {

@@ -1,8 +1,12 @@
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,6 +15,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -122,10 +127,23 @@ fun MediaGridTile(
       }
     }
 
+  val interactionSource = rememberEagerInteractionSource()
+  val isPressed by interactionSource.collectIsPressedAsState()
+  val pressScale by
+    animateFloatAsState(
+      targetValue = if (isPressed) 0.975f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessHigh),
+      label = "mediaTilePressScale",
+    )
+
   Box(
     modifier =
       modifier
         .aspectRatio(1f)
+        .graphicsLayer {
+          scaleX = pressScale
+          scaleY = pressScale
+        }
         .clip(TILE_CORNER)
         .then(
           if (isSelected) {
@@ -139,7 +157,13 @@ fun MediaGridTile(
           }
         )
         .background(MaterialTheme.colorScheme.surfaceVariant)
-        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        .eagerPress(interactionSource)
+        .combinedClickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          onClick = onClick,
+          onLongClick = onLongClick,
+        )
   ) {
     bitmap?.let { loaded ->
       val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
@@ -257,10 +281,22 @@ fun DocumentGridTile(
       DocumentKind.MARKDOWN,
       DocumentKind.JSON -> Icons.Default.Description
     }
+  val interactionSource = rememberEagerInteractionSource()
+  val isPressed by interactionSource.collectIsPressedAsState()
+  val pressScale by
+    animateFloatAsState(
+      targetValue = if (isPressed) 0.975f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessHigh),
+      label = "docTilePressScale",
+    )
   Box(
     modifier =
       modifier
         .aspectRatio(1f)
+        .graphicsLayer {
+          scaleX = pressScale
+          scaleY = pressScale
+        }
         .clip(TILE_CORNER)
         .then(
           if (isSelected) {
@@ -274,7 +310,13 @@ fun DocumentGridTile(
           }
         )
         .background(MaterialTheme.colorScheme.surfaceVariant)
-        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        .eagerPress(interactionSource)
+        .combinedClickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          onClick = onClick,
+          onLongClick = onLongClick,
+        )
   ) {
     Column(
       modifier =
@@ -563,6 +605,14 @@ private fun InfoRow(label: String, value: String) {
   }
 }
 
+private sealed interface EmbeddingLoadState {
+  data object Loading : EmbeddingLoadState
+
+  data class Loaded(val record: SemanticRetrievalResult) : EmbeddingLoadState
+
+  data object Unavailable : EmbeddingLoadState
+}
+
 /**
  * Dialog showing raw information about a stored embedding: the media file path it belongs to,
  * dimensions, statistics, the first few components, and the stored metadata.
@@ -575,9 +625,12 @@ fun EmbeddingInfoDialog(
   onDismiss: () -> Unit,
   mediaPath: String? = null,
 ) {
-  val recordState by
-    produceState<SemanticRetrievalResult?>(initialValue = null, key1 = recordId) {
-      value = loadRecord(recordId)
+  val loadState by
+    produceState<EmbeddingLoadState>(initialValue = EmbeddingLoadState.Loading, key1 = recordId) {
+      val fetched = loadRecord(recordId)
+      value =
+        if (fetched != null) EmbeddingLoadState.Loaded(fetched)
+        else EmbeddingLoadState.Unavailable
     }
 
   Dialog(onDismissRequest = onDismiss) {
@@ -592,13 +645,34 @@ fun EmbeddingInfoDialog(
         )
         Spacer(modifier = Modifier.height(10.dp))
 
-        val record = recordState
-        if (record == null) {
-          Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
+        val record =
+          when (val state = loadState) {
+            EmbeddingLoadState.Loading -> {
+              Box(
+                modifier = Modifier.fillMaxWidth().height(120.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                CircularProgressIndicator()
+              }
+              return@Column
+            }
+            EmbeddingLoadState.Unavailable -> {
+              Text(
+                text = "This item hasn't been indexed yet, so no embedding vector is stored for it.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Spacer(modifier = Modifier.height(14.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+              ) {
+                TextButton(onClick = onDismiss) { Text("Close") }
+              }
+              return@Column
+            }
+            is EmbeddingLoadState.Loaded -> state.record
           }
-          return@Column
-        }
 
         val vector = record.embeddings
         val stats = remember(vector) { computeVectorStats(vector) }
@@ -711,14 +785,44 @@ fun CameraSearchResultTile(
     }
   val bitmap by
     produceState<Bitmap?>(initialValue = initialBitmap, key1 = match.asset.id) {
+      // The strip reuses a tile's composition for the asset in that slot. Reset the previous
+      // asset's frame first; otherwise the thumbnail never changes when results reorder.
+      value = initialBitmap
       if (value == null) {
         value = photoLibraryService.loadBitmap(match.asset, targetDimension = 256)
       }
     }
 
+  // Same touch-down feedback as the library grids: eager press, a 0.975 scale and the same
+  // high-stiffness spring. The eager handler never consumes the drag, so the strip still scrolls.
+  val interactionSource = rememberEagerInteractionSource()
+  val isPressed by interactionSource.collectIsPressedAsState()
+  val pressScale by
+    animateFloatAsState(
+      targetValue = if (isPressed) 0.975f else 1f,
+      animationSpec = spring(stiffness = Spring.StiffnessHigh),
+      label = "cameraResultPressScale",
+    )
+  val tileShape = RoundedCornerShape(12.dp)
+
   Surface(
-    shape = RoundedCornerShape(12.dp),
-    modifier = modifier.size(116.dp).clickable { onClick() },
+    shape = tileShape,
+    modifier =
+      modifier
+        .size(116.dp)
+        .graphicsLayer {
+          scaleX = pressScale
+          scaleY = pressScale
+        }
+        .eagerPress(interactionSource)
+        // Clip before clickable so the ripple follows the rounded thumbnail instead of the square
+        // layout bounds.
+        .clip(tileShape)
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          onClick = onClick,
+        ),
   ) {
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant)) {
       bitmap?.let {

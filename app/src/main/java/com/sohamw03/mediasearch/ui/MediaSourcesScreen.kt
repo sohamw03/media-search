@@ -362,8 +362,18 @@ private fun DocumentSourcesTab(viewModel: MediaSearchViewModel) {
 
   LaunchedEffect(Unit) { viewModel.refreshDocumentLibrary() }
 
+  // A plain loop avoids Kotlin's inlined `groupingBy` class, which the incremental compiler has
+  // repeatedly failed to load ("Couldn't load KotlinClass ... inlined$groupingBy$1") and which
+  // forced a full non-daemon compile on every build.
   val countsBySource =
-    remember(documents) { documents.groupingBy { it.sourceUri }.eachCount() }
+    remember(documents) {
+      val counts = HashMap<String, Int>(documents.size)
+      for (document in documents) {
+        val source = document.sourceUri
+        counts[source] = (counts[source] ?: 0) + 1
+      }
+      counts
+    }
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),

@@ -4,10 +4,11 @@
 
 .DESCRIPTION
   The Codespace is a build server only: JDK 21 + Android SDK, no emulator,
-  no usable git credentials. So this script never uses git remotely. The
-  local tree is wipe-synced up as one gzip tarball over `gh codespace cp`
-  (remote sources deleted first, except Gradle build caches), Gradle runs
-  there, and the APK comes back the same way.
+  no usable git credentials. So this script never uses git remotely. Only
+  files whose size/mtime changed since the last successful sync are uploaded;
+  removed files are deleted remotely. Unchanged sources keep their timestamps
+  so Gradle and Kotlin incremental caches stay valid. Gradle runs there, and
+  the APK comes back with `gh codespace cp`.
 
   Adapted from ../pomo/scripts/Build-Apk.ps1 — same sync/build/pull flow,
   different repo path, labels and research-artifact excludes.
@@ -15,6 +16,9 @@
 .EXAMPLE
   .\scripts\Build-Apk.ps1
   .\scripts\Build-Apk.ps1 -Task ":app:assembleRelease" -Label "media-search-release"
+
+.EXAMPLE
+  .\scripts\Build-Apk.ps1 -FullSync
 
 .EXAMPLE
   # Emulator build with the x86/x86_64 libraries (phone builds stay ARM-only)
@@ -25,7 +29,8 @@ param(
   [string]$Task = ":app:assembleDebug",
   [string]$Label = "media-search-debug",
   [string]$CodespaceName = "media-search",
-  [switch]$IncludeEmulatorAbis
+  [switch]$IncludeEmulatorAbis,
+  [switch]$FullSync
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,30 +78,97 @@ function Receive-CsFile([string]$cs, [string]$remote, [string]$destPath) {
 # 0. find the codespace
 $list = & gh codespace list --json name,state,displayName 2>&1 | Out-String | ConvertFrom-Json
 $cs = @($list | Where-Object { $_.displayName -eq $CodespaceName } | Select-Object -First 1)
-if (-not $cs) { $cs = @($list | Select-Object -First 1) }
-if (-not $cs) { throw "No codespace found. Create one named `"$CodespaceName`" first." }
+if (-not $cs) { throw "No codespace named `"$CodespaceName`" found. Create or rename it first." }
 $csName = $cs[0].name
 Write-Output "codespace: $csName"
 Write-Output "task: $Task"
 
-# 1. ship the whole tree, simply: wipe remote (minus build caches), upload
-#    one gzip tarball, extract.
-$tarLocal = Join-Path ([IO.Path]::GetTempPath()) ("media-search-ship-" + [Guid]::NewGuid().ToString("N") + ".tgz")
-$tarExcludes = @("node_modules", "dist", ".git", ".gradle", "build", ".idea", ".kotlin",
-  "captures", "local.properties", "edge_gallery_data.zip", "extracted", "gallery_upstream", "research",
-  "prebuilt")
-$tarArgs = @("-czf", $tarLocal, "-C", $RepoRoot) +
-  ($tarExcludes | ForEach-Object { "--exclude=$_" }) + @(".")
-& tar @tarArgs 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tarLocal)) { throw "tar bundle failed (is tar.exe on PATH?)" }
-$wipeCmd = "cd " + (Shq $RemoteRepo) +
-  " && find . -mindepth 1 -maxdepth 1 ! -name app ! -name .gradle -exec rm -rf {} + ; " +
-  "if [ -d app ]; then find app -mindepth 1 -maxdepth 1 ! -name build -exec rm -rf {} + ; fi; true"
-[void](Invoke-Cs $csName $wipeCmd)
-$extract = "cd " + (Shq $RemoteRepo) + " && tar -xzf .media-search-ship.tgz && rm -f .media-search-ship.tgz"
-Send-CsFile $csName "$RemoteRepo/.media-search-ship.tgz" $tarLocal $extract
-Remove-Item -Force $tarLocal -ErrorAction SilentlyContinue
-Write-Output "shipped full tree"
+# 1. incremental sync: upload only files whose size/mtime changed since the last successful
+#    sync, delete removed paths remotely, and leave every unchanged source timestamp alone. That
+#    keeps Gradle and Kotlin incremental state valid instead of wiping and replacing the tree.
+$SyncManifest = Join-Path $DistDir ".codespace-sync.json"
+$excludeSegments = @("node_modules", "dist", ".git", ".gradle", "build", ".idea", ".kotlin",
+  "captures", "extracted", "gallery_upstream", "research", "prebuilt")
+$excludeFiles = @("local.properties", "edge_gallery_data.zip")
+
+function Test-SyncExcluded([string]$RelativePath) {
+  $parts = $RelativePath -split "/"
+  foreach ($part in $parts) {
+    if ($part -in $excludeSegments) { return $true }
+  }
+  return ($parts[-1] -in $excludeFiles)
+}
+
+$oldManifest = @{}
+if (Test-Path -LiteralPath $SyncManifest) {
+  try {
+    $old = Get-Content -LiteralPath $SyncManifest -Raw | ConvertFrom-Json
+    foreach ($property in $old.PSObject.Properties) { $oldManifest[$property.Name] = $property.Value }
+  } catch {
+    Write-Output "sync manifest was unreadable; forcing a full sync"
+    $FullSync = $true
+  }
+}
+
+# A recreated or externally wiped codespace has no repo tree; never trust the local manifest then.
+$sentinel = Invoke-Cs $csName ("test -f " + (Shq "$RemoteRepo/settings.gradle.kts") + " && echo READY")
+if ($sentinel.Text -notmatch "READY") {
+  Write-Output "remote tree is missing; forcing a full sync"
+  $FullSync = $true
+}
+
+$manifest = @{}
+$changed = [System.Collections.Generic.List[string]]::new()
+$allFiles = Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Force
+foreach ($file in $allFiles) {
+  $relative = [IO.Path]::GetRelativePath($RepoRoot, $file.FullName).Replace("\", "/")
+  if (Test-SyncExcluded $relative) { continue }
+  $stamp = "$($file.Length)|$($file.LastWriteTimeUtc.Ticks)"
+  $manifest[$relative] = $stamp
+  $previous = if ($oldManifest.ContainsKey($relative)) { $oldManifest[$relative] } else { $null }
+  if ($FullSync -or $null -eq $previous -or $previous -ne $stamp) { $changed.Add($relative) }
+}
+$deleted = @($oldManifest.Keys | Where-Object { -not $manifest.ContainsKey($_) })
+
+if ($FullSync) {
+  $wipeCmd = "cd " + (Shq $RemoteRepo) +
+    " && find . -mindepth 1 -maxdepth 1 ! -name app ! -name .gradle -exec rm -rf {} + ; " +
+    "if [ -d app ]; then find app -mindepth 1 -maxdepth 1 ! -name build -exec rm -rf {} + ; fi; true"
+  [void](Invoke-Cs $csName $wipeCmd)
+  Write-Output "performing a full source sync"
+}
+
+if ($changed.Count -gt 0) {
+  $tarLocal = Join-Path ([IO.Path]::GetTempPath()) ("media-search-sync-" + [Guid]::NewGuid().ToString("N") + ".tgz")
+  $listFile = Join-Path ([IO.Path]::GetTempPath()) ("media-search-sync-" + [Guid]::NewGuid().ToString("N") + ".txt")
+  try {
+    [IO.File]::WriteAllLines($listFile, $changed, (New-Object System.Text.UTF8Encoding($false)))
+    & tar -czf $tarLocal -C $RepoRoot -T $listFile 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tarLocal)) {
+      throw "tar bundle failed (is tar.exe on PATH?)"
+    }
+    $extract = "cd " + (Shq $RemoteRepo) + " && tar -xzf .media-search-sync.tgz && rm -f .media-search-sync.tgz"
+    Send-CsFile $csName "$RemoteRepo/.media-search-sync.tgz" $tarLocal $extract
+    Write-Output ("synced {0} changed file(s)" -f $changed.Count)
+  } finally {
+    Remove-Item -Force $tarLocal, $listFile -ErrorAction SilentlyContinue
+  }
+} else {
+  Write-Output "no source changes to sync"
+}
+
+if ($deleted.Count -gt 0) {
+  # Keep each remote command below a safe shell length.
+  for ($i = 0; $i -lt $deleted.Count; $i += 150) {
+    $batch = @($deleted[$i..([Math]::Min($i + 149, $deleted.Count - 1))])
+    $rmArgs = ($batch | ForEach-Object { Shq $_ }) -join " "
+    [void](Invoke-Cs $csName ("cd " + (Shq $RemoteRepo) + " && rm -f -- " + $rmArgs))
+  }
+  Write-Output ("removed {0} deleted file(s) remotely" -f $deleted.Count)
+}
+
+$manifestJson = $manifest | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($SyncManifest, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
 # 1b. restore the shared debug keystore (kept in dist/, never committed or shipped) so every
 #     codespace signs builds with the same key. Without this, a fresh codespace's random debug

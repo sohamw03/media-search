@@ -96,6 +96,8 @@ data class PhotoAsset(
   val dateModified: Long = 0L,
   /** Absolute file path reported by MediaStore, when available. */
   val filePath: String = "",
+  /** MediaStore BUCKET_ID of the containing folder, when available. */
+  val bucketId: String? = null,
 ) {
   /** Cheap fingerprint for deciding whether an already-indexed asset needs re-embedding. */
   val fingerprint: String
@@ -549,8 +551,10 @@ class DefaultPhotoLibraryService(
         return@withContext asset
       }
 
-      assetCache[id]?.let {
-        return@withContext it
+      assetCache[id]?.let { cached ->
+        if (cached.id in removedIds) return@withContext null
+        if (cached.bucketId != null && cached.bucketId in excludedBucketIds) return@withContext null
+        return@withContext cached
       }
 
       val numericId = id.toLongOrNull() ?: return@withContext null
@@ -825,10 +829,10 @@ class DefaultPhotoLibraryService(
 
             while (cursor.moveToNext()) {
               scannedCount++
-              if (bucketCol >= 0 && !cursor.isNull(bucketCol)) {
-                val bucketId = cursor.getString(bucketCol)
-                if (bucketId != null && bucketId in excludedBucketIds) continue
-              }
+              val bucketId =
+                if (bucketCol >= 0 && !cursor.isNull(bucketCol)) cursor.getString(bucketCol)
+                else null
+              if (bucketId != null && bucketId in excludedBucketIds) continue
               val numericId = cursor.getLong(idCol)
               val id = numericId.toString()
               if (id in removedIds) continue
@@ -885,9 +889,18 @@ class DefaultPhotoLibraryService(
                   durationMs = durationMs,
                   dateModified = dateModified,
                   filePath = filePath,
+                  bucketId = bucketId,
                 )
               assetCache[id] = asset
               assets.add(asset)
+            }
+          }
+          if (scannedCount > 0) {
+            val presentIds = assets.asSequence().map { it.id }.toHashSet()
+            val staleKeys =
+              assetCache.keys.filter { key -> key.all { it.isDigit() } && key !in presentIds }
+            for (staleKey in staleKeys) {
+              assetCache.remove(staleKey)
             }
           }
       } catch (e: Exception) {

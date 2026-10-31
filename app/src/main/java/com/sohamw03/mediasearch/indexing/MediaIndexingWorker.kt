@@ -61,13 +61,17 @@ constructor(
 
   private val notificationId: Int = params.id.hashCode()
 
-  // Per-run bookkeeping, used to persist the "could not index" list even when the run is
-  // interrupted (paused) or throws.
+  // Per-run bookkeeping, used to persist the "could not index" list and edit-detection metadata
+  // even when the run is interrupted (paused) or throws.
   private var runReachedLibrary = false
   private val runFailedIds = linkedSetOf<String>()
   private val runFailedReasons = linkedMapOf<String, String>()
   private val runAttemptedIds = linkedSetOf<String>()
   private var runPreviouslyUnavailable: Set<String> = emptySet()
+  private val runDocumentMetaUpdates = LinkedHashMap<String, DocumentIndexMeta>()
+  private val runMediaFingerprintUpdates = LinkedHashMap<String, String>()
+  private var runCompleted = false
+  private var runCompleteFingerprints: Map<String, String>? = null
 
   /**
    * Identifies the enqueue this run belongs to. Retry/rebuild bump the persisted token; a
@@ -136,37 +140,43 @@ constructor(
         DocumentLibraryService(applicationContext, ioDispatcher = ioDispatcher)
       val documentTextExtractor =
         DocumentTextExtractor(applicationContext, ioDispatcher = ioDispatcher)
-      val retrievalService =
-        SemanticRetrievalService(
-          context = applicationContext,
-          customEmbedder = embedder,
-          databaseName = dbPath,
-          ioDispatcher = ioDispatcher,
-        )
 
-      try {
-        indexLibrary(
-          photoLibraryService = photoService,
-          documentLibraryService = documentLibraryService,
-          documentTextExtractor = documentTextExtractor,
-          semanticRetrievalService = retrievalService,
-          embedder = embedder,
-        )
-        withContext(NonCancellable) { flushRunBookkeeping() }
-        Result.success()
-      } catch (e: CancellationException) {
-        withContext(NonCancellable) { flushRunBookkeeping() }
-        throw e
-      } catch (e: Exception) {
-        Log.e(TAG, "Indexing worker encountered an error: ${e.message}", e)
-        withContext(NonCancellable) { flushRunBookkeeping() }
+      MediaIndexingCoordinator.withActiveWorker {
         if (isStopped) {
-          Result.success()
-        } else {
-          Result.failure()
+          return@withActiveWorker Result.success()
         }
-      } finally {
-        retrievalService.close()
+        val retrievalService =
+          SemanticRetrievalService(
+            context = applicationContext,
+            customEmbedder = embedder,
+            databaseName = dbPath,
+            ioDispatcher = ioDispatcher,
+          )
+
+        try {
+          indexLibrary(
+            photoLibraryService = photoService,
+            documentLibraryService = documentLibraryService,
+            documentTextExtractor = documentTextExtractor,
+            semanticRetrievalService = retrievalService,
+            embedder = embedder,
+          )
+          withContext(NonCancellable) { flushRunBookkeeping() }
+          Result.success()
+        } catch (e: CancellationException) {
+          withContext(NonCancellable) { flushRunBookkeeping() }
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "Indexing worker encountered an error: ${e.message}", e)
+          withContext(NonCancellable) { flushRunBookkeeping() }
+          if (isStopped) {
+            Result.success()
+          } else {
+            Result.failure()
+          }
+        } finally {
+          retrievalService.close()
+        }
       }
     }
 
@@ -179,12 +189,14 @@ constructor(
   ): Int {
     // One MediaStore pass supplies both the IDs and the metadata the loop needs, instead of a
     // fetchAsset() query per item. A missing media permission must not prevent document indexing.
+    var mediaLibraryReadable = true
     val allAssets =
       try {
         photoLibraryService.fetchAllAssets()
       } catch (e: Exception) {
         if (e is CancellationException) throw e
         Log.w(TAG, "Could not read the media library: ${e.message}", e)
+        mediaLibraryReadable = false
         emptyList()
       }
     val assetById = allAssets.associateBy { it.id }
@@ -274,8 +286,24 @@ constructor(
     var processedCount = allIds.size - unindexedIds.size
     var addedCount = 0
     runReachedLibrary = true
+    // Only a run that saw the whole media library may replace the stored media fingerprint map.
+    // A permission or provider failure must not look like "these files no longer exist". Document
+    // edit detection lives in DocumentIndexMetaStore and is unaffected by this map.
+    val libraryFullyRead = mediaLibraryReadable
+    fun completeFingerprints(): Map<String, String> =
+      buildMap {
+        for (asset in allAssets) {
+          if (asset.id in runFailedIds) continue
+          if (asset.id in runPreviouslyUnavailable && asset.id !in runAttemptedIds) continue
+          put(asset.id, asset.fingerprint)
+        }
+      }
 
     if (unindexedIds.isEmpty()) {
+      if (libraryFullyRead) {
+        runCompleted = true
+        runCompleteFingerprints = completeFingerprints()
+      }
       Log.d(
         TAG,
         "All readable media and documents already indexed; skipping background worker " +
@@ -352,10 +380,10 @@ constructor(
       )
     }
 
-    // Metadata for every document indexed in this run, written in one SharedPreferences edit at
-    // the end. Writing per document re-parsed and re-serialized the whole map each time, which is
-    // quadratic in the document count.
-    val documentMetaUpdates = LinkedHashMap<String, DocumentIndexMeta>()
+    // Metadata for every document and media item indexed in this run, written in one pass in
+    // flushRunBookkeeping() so even an interrupted run preserves edit-detection metadata for items
+    // it finished embedding.
+    val documentMetaUpdates = runDocumentMetaUpdates
 
     for (id in unindexedIds) {
       if (isStopped) {
@@ -390,6 +418,16 @@ constructor(
           if (asset == null) {
             Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
             recordFailure(id, "No longer in the library (removed or excluded)")
+            processedCount++
+            publishProgress()
+            continue
+          }
+          // Re-check exclusions and hidden IDs before embedding so a folder excluded while this
+          // worker was already running cannot have its assets inserted after the deletion pass.
+          if (
+            id in photoLibraryService.getRemovedAssetIdentifiers() ||
+              (asset.bucketId != null && asset.bucketId in photoLibraryService.getExcludedBucketIds())
+          ) {
             processedCount++
             publishProgress()
             continue
@@ -439,6 +477,7 @@ constructor(
                 ),
             )
           }
+          runMediaFingerprintUpdates[asset.id] = asset.fingerprint
         }
 
         processedCount++
@@ -465,18 +504,13 @@ constructor(
         else BACKGROUND_ITEM_DELAY_MS
       )
     }
-    // Record what this run actually saw, so a later edit can be detected. Failures are left out:
-    // they must keep being retried rather than look like an indexed, unchanged file.
-    DocumentIndexMetaStore.writeAll(applicationContext, documentMetaUpdates)
-    val fingerprints =
-      buildMap {
-        for (asset in allAssets) {
-          if (asset.id in runFailedIds) continue
-          if (asset.id in runPreviouslyUnavailable && asset.id !in runAttemptedIds) continue
-          put(asset.id, asset.fingerprint)
-        }
-      }
-    MediaFingerprintStore.write(applicationContext, fingerprints)
+    // The run saw the whole library snapshot, so replace the stored fingerprint map: this keeps
+    // edit detection working for assets indexed by earlier versions and drops entries for files
+    // that no longer exist. An interrupted run only merges what it actually indexed.
+    if (libraryFullyRead) {
+      runCompleted = true
+      runCompleteFingerprints = completeFingerprints()
+    }
     return addedCount
   }
 
@@ -528,14 +562,28 @@ constructor(
       )
   }
 
-  /** Persists the ids that could not be indexed during this run, along with why. */
+  /**
+   * Persists the ids that could not be indexed during this run, along with edit-detection metadata
+   * for items that succeeded before the run finished or was cancelled.
+   */
   private suspend fun flushRunBookkeeping() {
     if (!runReachedLibrary) return
     // A Retry/Rebuild bumps the persisted token before enqueueing. If it no longer matches, this
-    // run was superseded and must not write its failure snapshot back over the cleared list.
+    // run was superseded: its records are being wiped, so neither metadata nor the failure
+    // snapshot may be written back over the new state.
     if (currentRunToken(applicationContext) != runToken) {
       Log.d(TAG, "Skipping bookkeeping flush from a superseded indexing run")
       return
+    }
+    if (runDocumentMetaUpdates.isNotEmpty()) {
+      DocumentIndexMetaStore.writeAll(applicationContext, runDocumentMetaUpdates)
+    }
+    if (runCompleted) {
+      runCompleteFingerprints?.let { MediaFingerprintStore.write(applicationContext, it) }
+    } else if (runMediaFingerprintUpdates.isNotEmpty()) {
+      // Interrupted (paused, cancelled, or failed): merge what this run indexed so the next run
+      // does not mistake those items for edited files, but keep the rest of the map intact.
+      MediaFingerprintStore.writeAll(applicationContext, runMediaFingerprintUpdates)
     }
     // Read the current list rather than reusing the start-of-run snapshot: a Retry clears the
     // preferences while the old worker is being cancelled, and writing the snapshot back here

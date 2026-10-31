@@ -1,19 +1,3 @@
-/*
- * Copyright 2026 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.sohamw03.mediasearch.retrieval
 
 import android.content.Context
@@ -142,16 +126,28 @@ object ModelProvider {
     }
   }
 
+  /** Closes and evicts cached [OnDeviceEmbedder] instances (optionally matching [modelPath]). */
+  fun closeEmbedders(modelPath: String? = null) {
+    val keys =
+      if (modelPath == null) {
+        embedderCache.keys.toList()
+      } else {
+        embedderCache.keys.filter { it.startsWith("$modelPath:") }
+      }
+    for (key in keys) {
+      embedderCache.remove(key)?.let { embedder ->
+        try {
+          embedder.close()
+        } catch (e: Exception) {
+          Log.w(TAG, "Error closing embedder: ${e.message}")
+        }
+      }
+    }
+  }
+
   /** Closes and clears all cached services and embedders. */
   fun clear() {
     closeServices()
-    for (embedder in embedderCache.values) {
-      try {
-        embedder.close()
-      } catch (e: Exception) {
-        Log.w(TAG, "Error closing embedder: ${e.message}")
-      }
-    }
-    embedderCache.clear()
+    closeEmbedders()
   }
 }

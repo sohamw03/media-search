@@ -55,6 +55,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -123,6 +124,16 @@ fun MediaViewerScreen(
   var infoRecordId by remember { mutableStateOf<String?>(null) }
   val currentAsset = assets.getOrNull(pagerState.currentPage)
 
+  // While the overlay fades out, replace the pager/player with a plain image. It has no pointer
+  // input, so the grid underneath becomes usable immediately instead of waiting for the fade.
+  if (LocalOverlayDismissing.current) {
+    DismissPreview(
+      asset = currentAsset ?: assets.first(),
+      photoLibraryService = photoLibraryService,
+    )
+    return
+  }
+
   // The video player's stock controller and the audio page's transport controls both dock at the
   // bottom of their page, which would otherwise draw them underneath this screen's own bottom
   // chrome text. The media pages reserve the chrome's height (minus the navigation bar they
@@ -178,6 +189,7 @@ fun MediaViewerScreen(
     // the system bars. The bars stay visible, so back remains a single swipe.
     HorizontalPager(
       state = pagerState,
+      // Keep the stock 0.5 slow-release threshold.
       modifier =
         Modifier.fillMaxSize()
           .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
@@ -335,6 +347,40 @@ private fun ViewerBottomChrome(
 // -----------------------------------------------------------------------------------------------
 // Pages
 // -----------------------------------------------------------------------------------------------
+
+/**
+ * Non-interactive stand-in shown during a fullscreen preview's dismissal fade. It uses the
+ * already-loaded full-size bitmap when available, so the first frame of the fade is the photo the
+ * user was just looking at rather than a black frame.
+ */
+@Composable
+private fun DismissPreview(asset: PhotoAsset, photoLibraryService: PhotoLibraryService) {
+  val initialBitmap =
+    remember(asset.id) {
+      photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
+        ?: photoLibraryService.getCachedBitmap(asset, 1024)
+        ?: photoLibraryService.getCachedBitmap(asset, 512)
+    }
+  val bitmap by
+    produceState<Bitmap?>(initialValue = initialBitmap, key1 = asset.id) {
+      if (value == null) {
+        value = photoLibraryService.loadBitmap(asset, targetDimension = 1024)
+      }
+    }
+  Box(
+    modifier = Modifier.fillMaxSize().background(Color.Black),
+    contentAlignment = Alignment.Center,
+  ) {
+    bitmap?.let {
+      Image(
+        bitmap = it.asImageBitmap(),
+        contentDescription = asset.displayName,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+  }
+}
 
 @Composable
 private fun ImagePage(

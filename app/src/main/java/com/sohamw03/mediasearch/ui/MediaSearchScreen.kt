@@ -63,6 +63,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -164,6 +165,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -178,6 +183,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.documents.DocumentAsset
@@ -375,9 +381,127 @@ fun MediaSearchApp(viewModel: MediaSearchViewModel = viewModel()) {
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Page host for the library and the live camera.
+ *
+ * The camera is a real page, not an overlay: once it is fully in, the library leaves composition
+ * so nothing behind it can receive touches or keep decoding thumbnails. The grid state and the
+ * WorkManager observer live here so returning from the camera restores the library position and a
+ * run that finished meanwhile is still folded into the index.
+ */
 @Composable
 fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
+  val context = LocalContext.current
+  val isCameraActive by viewModel.isLiveCameraSearchActive.collectAsState()
+  val gridState = rememberLazyGridState()
+
+  val workManager = remember { WorkManager.getInstance(context) }
+  // Hoisted: building this flow inside composition re-registered the WorkManager observer and
+  // re-queried its database on every recomposition (including every keystroke).
+  val workInfosFlow =
+    remember(workManager) {
+      workManager.getWorkInfosForUniqueWorkFlow(MediaIndexingWorker.UNIQUE_WORK_NAME)
+    }
+  // The raw WorkInfo list changes once per indexed item. Only the running flag and the folded
+  // progress IDs are observed, so per-item progress does not recompose the grid.
+  var isIndexingRunning by remember { mutableStateOf(false) }
+  var lastIndexingRunFailed by remember { mutableStateOf(false) }
+
+  LaunchedEffect(workInfosFlow) {
+    workInfosFlow.collect { infos ->
+      isIndexingRunning = infos.any { !it.state.isFinished }
+      lastIndexingRunFailed = infos.lastOrNull()?.state == WorkInfo.State.FAILED
+      val recentIds =
+        infos
+          .filter { it.state == WorkInfo.State.RUNNING }
+          .flatMap { info ->
+            info.progress
+              .getNullableStringArray(MediaIndexingWorker.PROGRESS_KEY_RECENT_IDS)
+              ?.filterNotNull()
+              .orEmpty()
+          }
+      viewModel.addRecentlyIndexedIds(recentIds)
+      viewModel.syncIndexThrottled(force = false)
+    }
+  }
+
+  // A finished WorkInfo stays in the unique-work chain, so `any { isFinished }` was permanently
+  // true and forced a full index + document reload on every per-item progress emission. React
+  // only to the running -> finished transition.
+  var wasIndexingRunning by remember { mutableStateOf(false) }
+  LaunchedEffect(isIndexingRunning) {
+    if (wasIndexingRunning && !isIndexingRunning) {
+      viewModel.onIndexingRunFinished(succeeded = !lastIndexingRunFailed)
+    }
+    wasIndexingRunning = isIndexingRunning
+  }
+
+  // Visibility tracking and the "pause when backgrounded" behavior live at the page-host level so
+  // they still apply while the camera page has replaced the library.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
+  val latestBackgroundIndexingEnabled by rememberUpdatedState(backgroundIndexingEnabled)
+  val latestIsIndexingRunning by rememberUpdatedState(isIndexingRunning)
+  var backgroundPausedIndexing by remember { mutableStateOf(false) }
+  DisposableEffect(lifecycleOwner) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        when (event) {
+          Lifecycle.Event.ON_RESUME -> {
+            MediaIndexingCoordinator.isScreenVisible = true
+            if (backgroundPausedIndexing) {
+              backgroundPausedIndexing = false
+              // A background pause is not a user pause. Never override a pause the user set.
+              if (!viewModel.indexingPaused.value) {
+                viewModel.resumeIndexing()
+              }
+            }
+          }
+          Lifecycle.Event.ON_PAUSE -> {
+            MediaIndexingCoordinator.isScreenVisible = false
+            if (!latestBackgroundIndexingEnabled && latestIsIndexingRunning) {
+              backgroundPausedIndexing = true
+              viewModel.pauseIndexingForBackground()
+            }
+          }
+          else -> {}
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    // The observer can miss an ON_RESUME that happened before composition, so seed the state from
+    // the lifecycle's current position.
+    MediaIndexingCoordinator.isScreenVisible =
+      lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      MediaIndexingCoordinator.isScreenVisible =
+        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+    }
+  }
+
+  ReplacingPage(
+    visible = isCameraActive,
+    motion = OverlayMotion.FadeThrough,
+    onDismiss = viewModel::closeLiveCameraSearch,
+    background = {
+      MediaSearchHomeContent(
+        viewModel = viewModel,
+        gridState = gridState,
+        isIndexingRunning = isIndexingRunning,
+      )
+    },
+  ) {
+    CameraSearchScreen(viewModel)
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MediaSearchHomeContent(
+  viewModel: MediaSearchViewModel,
+  gridState: LazyGridState,
+  isIndexingRunning: Boolean,
+) {
   val context = LocalContext.current
 
   var hasRecordAudioPermission by
@@ -439,25 +563,13 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   val recordingElapsedMs by viewModel.recordingElapsedMs.collectAsState()
   val selectedIds by viewModel.selectedIds.collectAsState()
   val isSelectionMode by viewModel.isSelectionModeActive.collectAsState()
-  val isCameraActive by viewModel.isLiveCameraSearchActive.collectAsState()
   val unavailableIds by viewModel.unavailableIds.collectAsState()
   val unavailableReasons by viewModel.unavailableReasons.collectAsState()
   val hiddenIds by viewModel.hiddenIds.collectAsState()
   val searchRevision by viewModel.searchRevision.collectAsState()
   val indexStoreFallback by viewModel.indexStoreFallback.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
-
-  val workManager = remember { WorkManager.getInstance(context) }
-  // Hoisted: building this flow inside composition re-registered the WorkManager observer and
-  // re-queried its database on every recomposition (including every keystroke).
-  val workInfosFlow =
-    remember(workManager) {
-      workManager.getWorkInfosForUniqueWorkFlow(MediaIndexingWorker.UNIQUE_WORK_NAME)
-    }
-  // The raw WorkInfo list changes once per indexed item. Keeping it in composition state
-  // recomposed this entire screen (grid included) for every file, so only the running flag and
-  // the folded progress IDs are observed.
-  var isIndexingRunning by remember { mutableStateOf(false) }
+  val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
 
   // Measured height of the floating search stack (bar + attachment strip + bottom gap). The grid
   // pads its bottom by this amount so the last row stays reachable when attachments grow the bar.
@@ -491,7 +603,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   fun goHome() {
     closeAllPages()
     viewerAssetId = null
-    if (isCameraActive) viewModel.closeLiveCameraSearch()
     if (isSelectionMode) viewModel.exitSelectionMode()
     viewModel.clearSearch()
   }
@@ -551,89 +662,39 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   }
 
   // Pick up rows written by the indexing worker. Folding the worker's recent IDs into the index
-  // set is cheap; full re-reads of the index are throttled and forced when a run finishes.
-  LaunchedEffect(workInfosFlow) {
-    workInfosFlow.collect { infos ->
-      isIndexingRunning = infos.any { !it.state.isFinished }
-      val recentIds =
-        infos.flatMap { info ->
-          info.progress
-            .getNullableStringArray(MediaIndexingWorker.PROGRESS_KEY_RECENT_IDS)
-            ?.filterNotNull()
-            .orEmpty()
-        }
-      viewModel.addRecentlyIndexedIds(recentIds)
-      viewModel.syncIndexThrottled(force = false)
-    }
-  }
+  // set is cheap; full re-reads of the index are throttled and forced when a run finishes. The
+  // observer itself lives in the page host so a run that finishes while the camera is open is
+  // still folded in.
 
-  // A finished WorkInfo stays in the unique-work chain, so `any { isFinished }` was permanently
-  // true and forced a full index + document reload on every per-item progress emission. React
-  // only to the running -> finished transition.
-  var wasIndexingRunning by remember { mutableStateOf(false) }
-  LaunchedEffect(isIndexingRunning) {
-    if (wasIndexingRunning && !isIndexingRunning) {
-      viewModel.onIndexingRunFinished()
-    }
-    wasIndexingRunning = isIndexingRunning
-  }
-
-  // Let the worker know when the screen is visible so it can throttle politely, and honor the
-  // "index in background" toggle: when it's off, leaving the app pauses the run and coming back
-  // resumes it.
+  // Refresh the library when the app comes back to the foreground (photos taken or deleted while
+  // away must appear and get indexed without a process restart). Visibility and background-pause
+  // handling live in the page host so they also apply while the camera page is open.
   val lifecycleOwner = LocalLifecycleOwner.current
-  val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
-  val latestBackgroundIndexingEnabled by rememberUpdatedState(backgroundIndexingEnabled)
-  val latestIsIndexingRunning by rememberUpdatedState(isIndexingRunning)
   val latestCanReadMedia by rememberUpdatedState(canReadMedia)
-  var backgroundPausedIndexing by remember { mutableStateOf(false) }
   DisposableEffect(lifecycleOwner) {
     val observer =
       LifecycleEventObserver { _, event ->
-        when (event) {
-          Lifecycle.Event.ON_START -> {
-            // Photos taken or deleted while the app was away must appear (and get indexed) without
-            // requiring a process restart.
-            if (latestCanReadMedia) {
-              viewModel.refreshAssetsIfStale()
-            }
-          }
-          Lifecycle.Event.ON_RESUME -> {
-            MediaIndexingCoordinator.isScreenVisible = true
-            if (backgroundPausedIndexing) {
-              backgroundPausedIndexing = false
-              // A background pause is not a user pause. Never override a pause the user set.
-              if (!viewModel.indexingPaused.value) {
-                viewModel.resumeIndexing()
-              }
-            }
-          }
-          Lifecycle.Event.ON_PAUSE -> {
-            MediaIndexingCoordinator.isScreenVisible = false
-            if (!latestBackgroundIndexingEnabled && latestIsIndexingRunning) {
-              backgroundPausedIndexing = true
-              viewModel.pauseIndexingForBackground()
-            }
-          }
-          else -> {}
+        if (event == Lifecycle.Event.ON_START && latestCanReadMedia) {
+          viewModel.refreshAssetsIfStale()
         }
       }
     lifecycleOwner.lifecycle.addObserver(observer)
-    onDispose {
-      lifecycleOwner.lifecycle.removeObserver(observer)
-      MediaIndexingCoordinator.isScreenVisible = false
-    }
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
   // Pause embedding inference while the grid is scrolling, and put the keyboard away while the
   // user browses photos.
   val focusManager = LocalFocusManager.current
-  val gridState = rememberLazyGridState()
   LaunchedEffect(gridState) {
     snapshotFlow { gridState.isScrollInProgress }.collect {
       MediaIndexingCoordinator.isScrollInProgress = it
       if (it) focusManager.clearFocus()
     }
+  }
+  // The camera page removes the grid from composition. Do not leave the worker believing a
+  // scroll is still in progress, or it would wait forever for a fling that no longer exists.
+  DisposableEffect(gridState) {
+    onDispose { MediaIndexingCoordinator.isScrollInProgress = false }
   }
 
   // Jump back to the top whenever the result set changes (new search, cleared search).
@@ -1206,6 +1267,10 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     visible = openViewerId != null && viewerAssets.any { it.id == openViewerId },
     motion = OverlayMotion.FadeThrough,
     onDismiss = { viewerAssetId = null },
+    // The viewer fills the screen and takes every touch, so it does not need the overlay barrier.
+    // Dropping the barrier is what lets a slow horizontal drag reach the pager reliably.
+    dismissImmediately = true,
+    blockBackgroundTouches = false,
   ) {
     val contentId = viewerContentId
     if (contentId != null && viewerAssets.any { it.id == contentId }) {
@@ -1226,14 +1291,6 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   // If the open viewer's photo disappears from the list, let go of it (the overlay animated out).
   if (openViewerId != null && viewerAssets.none { it.id == openViewerId }) {
     LaunchedEffect(openViewerId) { viewerAssetId = null }
-  }
-
-  PredictiveBackOverlay(
-    visible = isCameraActive,
-    motion = OverlayMotion.FromBottom,
-    onDismiss = viewModel::closeLiveCameraSearch,
-  ) {
-    CameraSearchScreen(viewModel)
   }
 
   PredictiveBackOverlay(
@@ -1910,7 +1967,12 @@ private fun FloatingSearchBar(
                   animationSpec = tween(durationMillis = 180),
                 ),
           ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              // Negative spacing brings the glyphs closer while each 48 dp target keeps its ripple
+              // and its glyph centred on it.
+              horizontalArrangement = Arrangement.spacedBy((-3).dp),
+            ) {
               SearchBarIconButton(
                 icon = Icons.Default.CenterFocusStrong,
                 contentDescription = "Search with camera",
@@ -2296,6 +2358,15 @@ private fun HoldToRecordButton(
   Box(
     modifier =
       Modifier.size(SEARCH_BAR_ACTION_SIZE)
+        .semantics(mergeDescendants = true) {
+          role = Role.Button
+          if (enabled) {
+            onClick(label = if (isRecording) "Stop recording" else "Start recording") {
+              if (isRecording) latestOnStop() else latestOnStart()
+              true
+            }
+          }
+        }
         .pointerInput(enabled) {
           if (!enabled) return@pointerInput
           awaitEachGesture {

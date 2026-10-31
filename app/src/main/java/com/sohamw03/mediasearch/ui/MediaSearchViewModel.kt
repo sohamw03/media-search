@@ -26,6 +26,7 @@ import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.DocumentSource
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
+import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.MediaBucket
@@ -46,6 +47,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -159,10 +161,16 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val app = getApplication<Application>()
     // Stop the run before the file disappears. Otherwise every remaining item fails the
     // isAvailable() check and is persisted as a permanently unreadable file.
-    MediaIndexingWorker.cancel(app)
     MediaIndexingWorker.bumpRunToken(app)
-    shutdownRetrievalService()
-    viewModelScope.launch { ModelStore.delete() }
+    viewModelScope.launch {
+      MediaIndexingWorker.cancel(app)
+      MediaIndexingCoordinator.withExclusiveDatabase {
+        searchJob?.cancelAndJoin()
+        shutdownRetrievalService()
+        ModelProvider.closeEmbedders()
+        ModelStore.delete()
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -327,20 +335,24 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         _allDocuments.update { documents -> documents.filterNot { it.sourceUri == sourceUri } }
         _documentSources.value = documentLibraryService.fetchSources()
         DocumentIndexMetaStore.remove(getApplication(), removedIds)
+        // A run that started before the removal may still recreate the document records. Stop it
+        // before deleting, and hold the database lock so a worker enqueued just before the
+        // cancellation cannot insert rows behind the deletion pass.
+        MediaIndexingWorker.bumpRunToken(getApplication())
+        MediaIndexingWorker.cancel(getApplication())
         if (removedIds.isNotEmpty()) {
-          val service = awaitRetrievalService()
-          if (service != null) {
-            service.loadFromDatabase()
-            service.deleteRecordsForAssets(removedIds)
+          MediaIndexingCoordinator.withExclusiveDatabase {
+            val service = awaitRetrievalService()
+            if (service != null) {
+              service.loadFromDatabase()
+              service.deleteRecordsForAssets(removedIds)
+            }
           }
           MediaIndexingWorker.forgetUnavailableIds(getApplication(), removedIds)
           refreshUnavailableIds()
           clearSearch()
         }
-        // A run that started before the removal may still recreate the document records. Stop it
-        // and, unless the user paused indexing, let the next unique run index the remaining set.
-        MediaIndexingWorker.cancel(getApplication())
-        MediaIndexingWorker.bumpRunToken(getApplication())
+        // Unless the user paused indexing, let the next unique run index the remaining set.
         startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
       } catch (e: CancellationException) {
         throw e
@@ -448,6 +460,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     _isIndexReady.value = false
     indexedIdsCollectJob?.cancel()
     indexedIdsCollectJob = null
+    // The next service has its own record set; progress IDs from the old run must not leak in.
+    seenWorkerRecentIds.clear()
   }
 
   /**
@@ -457,6 +471,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    */
   private suspend fun openServiceAndReadIdentifiers():
     Pair<SemanticRetrievalService?, Set<String>> {
+    // Closing the shared service under a live search would pull the database handle out from
+    // under the native store, so let any in-flight search finish cancelling first.
+    searchJob?.cancelAndJoin()
     shutdownRetrievalService()
     ensureRetrievalService()
     var service = awaitRetrievalService()
@@ -492,26 +509,36 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (force) refreshDocumentLibrary()
   }
 
+  private val seenWorkerRecentIds = ConcurrentHashMap.newKeySet<String>()
+
   /**
    * Called once when the unique work transitions from running to finished.
    *
    * The worker snapshots the library when it starts, so anything added while it ran (a document
    * folder, for example) was not seen. Re-read the index and library, then start another run if
-   * items are still waiting.
+   * items are still waiting and the latest run succeeded.
    */
-  fun onIndexingRunFinished() {
+  fun onIndexingRunFinished(succeeded: Boolean = true) {
+    seenWorkerRecentIds.clear()
     viewModelScope.launch {
       retrievalService?.loadFromDatabase()
       refreshUnavailableIds()
       reloadDocumentLibrary()
-      startIndexingIfNeeded()
+      if (succeeded) {
+        startIndexingIfNeeded()
+      }
     }
   }
 
   /** Folds IDs reported in the worker's progress into the index set without a full scan. */
   fun addRecentlyIndexedIds(ids: Collection<String>) {
     if (ids.isEmpty()) return
-    retrievalService?.addIndexedIds(ids)
+    val service = retrievalService ?: return
+    // WorkManager re-reports the whole recent-ID list on every progress update. Without this
+    // filter each emission would copy the entire indexed-ID set (O(N) per item).
+    val freshIds = ids.filter { seenWorkerRecentIds.add(it) }
+    if (freshIds.isEmpty()) return
+    service.addIndexedIds(freshIds)
   }
 
   private val _indexStoreFallback = MutableStateFlow(false)
@@ -630,6 +657,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    */
   fun startIndexingIfNeeded() {
     if (_indexingPaused.value || !_isIndexReady.value || !_isDocumentLibraryLoaded.value) return
+    if (!_backgroundIndexingEnabled.value && !MediaIndexingCoordinator.isScreenVisible) return
     val assets = _allAssets.value
     val documents = _allDocuments.value
     if (assets.isEmpty() && documents.isEmpty()) return
@@ -647,7 +675,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch {
       exitSelectionMode()
       val app = getApplication<Application>()
-      retrievalService?.deleteAllRecords()
+      MediaIndexingWorker.bumpRunToken(app)
+      MediaIndexingWorker.cancel(app)
+      MediaIndexingCoordinator.withExclusiveDatabase {
+        searchJob?.cancelAndJoin()
+        // Create the shared service if it was not open yet: deleting through a null service would
+        // leave the old vectors in the database while the UI claimed a rebuild.
+        awaitRetrievalService()?.deleteAllRecords()
+      }
       _indexedIds.value = emptySet()
       MediaIndexingWorker.clearUnavailableIds(app)
       _unavailableIds.value = emptySet()
@@ -753,7 +788,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Re-reads the index catalog (the active index plus the parked ones) with live stats. */
   fun refreshIndexVersions() {
     viewModelScope.launch {
-      val snapshot = IndexCatalog.read(getApplication<Application>())
+      val activeRecordCount = if (_isIndexReady.value) _indexedIds.value.size else null
+      val snapshot = IndexCatalog.read(getApplication<Application>(), activeRecordCount)
       _indexVersions.value = snapshot.versions
       _activeIndexVersionId.value = snapshot.activeId
     }
@@ -790,17 +826,32 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch {
       _isIndexMaintenanceRunning.value = true
       _indexExportStatus.value = null
+      val app = getApplication<Application>()
       try {
-        val result = IndexExporter.exportToUri(getApplication(), uri)
-        _indexExportStatus.value =
-          when (result) {
-            is IndexExporter.ExportResult.Success -> IndexExportStatus.Success(result.sizeBytes)
-            is IndexExporter.ExportResult.Failure -> IndexExportStatus.Failure(result.message)
-          }
+        // Close all native SqliteVectorStore handles before Android's SQLiteDatabase opens the
+        // live file for VACUUM INTO, so two different SQLite instances never share the WAL -shm
+        // file in the same process. The exclusive lock also holds off a worker that was enqueued
+        // just before the cancellation landed.
+        MediaIndexingWorker.cancel(app)
+        MediaIndexingCoordinator.withExclusiveDatabase {
+          searchJob?.cancelAndJoin()
+          shutdownRetrievalService()
+          val result = IndexExporter.exportToUri(app, uri)
+          val (_, identifiers) = openServiceAndReadIdentifiers()
+          _indexedIds.value = identifiers
+          _indexExportStatus.value =
+            when (result) {
+              is IndexExporter.ExportResult.Success -> IndexExportStatus.Success(result.sizeBytes)
+              is IndexExporter.ExportResult.Failure -> IndexExportStatus.Failure(result.message)
+            }
+        }
+        startIndexingIfNeeded()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Could not export index", e)
+        val (_, identifiers) = openServiceAndReadIdentifiers()
+        _indexedIds.value = identifiers
         _indexExportStatus.value =
           IndexExportStatus.Failure("Export failed: ${e.message ?: "unknown error"}")
       } finally {
@@ -827,51 +878,66 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       try {
         val app = getApplication<Application>()
         exitSelectionMode()
+        MediaIndexingWorker.bumpRunToken(app)
         MediaIndexingWorker.cancel(app)
 
-        // Close every open database handle before the files are touched.
-        shutdownRetrievalService()
-        // Preserve the index currently in use before the import replaces it.
-        IndexCatalog.snapshotActive(app)
-
-        val result = IndexImporter.importFromUri(app, uri)
-
-        if (result is IndexImporter.ImportResult.Success) {
-          IndexCatalog.registerImported(app, result.recordCount, result.sizeBytes)
-        }
-
-        // Reopen the retrieval service either way: on success it must read the imported database,
-        // on failure the previous one must stay usable.
-        val (service, identifiers) = openServiceAndReadIdentifiers()
-        _indexedIds.value = identifiers
-
-        when (result) {
-          is IndexImporter.ImportResult.Success -> {
-            clearSearch()
-            refreshAssets()
-            refreshIndexVersions()
-            refreshUnavailableIds()
-            if (service == null) {
-              _indexImportStatus.value =
-                IndexImportStatus.Failure(
-                  "The index file was installed, but the embedding model isn't downloaded yet. " +
-                    "Download the model, then import again if search stays empty."
+        val importResult =
+          MediaIndexingCoordinator.withExclusiveDatabase {
+            // Close every open database handle before the files are touched.
+            searchJob?.cancelAndJoin()
+            shutdownRetrievalService()
+            // Preserve the index currently in use before the import replaces it. If that copy
+            // cannot be written, installing the new index would silently destroy the old one.
+            val preserved = IndexCatalog.snapshotActive(app)
+            val result =
+              if (preserved) {
+                IndexImporter.importFromUri(app, uri)
+              } else {
+                IndexImporter.ImportResult.Failure(
+                  "Couldn't back up the current index, so the import was cancelled. Try again."
                 )
-            } else if (identifiers.isNotEmpty()) {
-              startIndexing()
-              _indexImportStatus.value = IndexImportStatus.Success(identifiers.size)
-            } else {
-              _indexImportStatus.value =
-                IndexImportStatus.Failure(
-                  "The index file was installed, but the app could not read any records from " +
-                    "it. It may have been copied incompletely - send the file again and import " +
-                    "it once more."
-                )
+              }
+
+            if (result is IndexImporter.ImportResult.Success) {
+              IndexCatalog.registerImported(app, result.recordCount, result.sizeBytes)
             }
+
+            // Reopen the retrieval service either way: on success it must read the imported
+            // database, on failure the previous one must stay usable.
+            val (service, identifiers) = openServiceAndReadIdentifiers()
+            _indexedIds.value = identifiers
+
+            when (result) {
+              is IndexImporter.ImportResult.Success -> {
+                clearSearch()
+                refreshAssets()
+                refreshIndexVersions()
+                refreshUnavailableIds()
+                if (service == null) {
+                  _indexImportStatus.value =
+                    IndexImportStatus.Failure(
+                      "The index file was installed, but the embedding model isn't downloaded " +
+                        "yet. Download the model, then import again if search stays empty."
+                    )
+                } else if (identifiers.isNotEmpty()) {
+                  _indexImportStatus.value = IndexImportStatus.Success(identifiers.size)
+                } else {
+                  _indexImportStatus.value =
+                    IndexImportStatus.Failure(
+                      "The index file was installed, but the app could not read any records " +
+                        "from it. It may have been copied incompletely - send the file again and " +
+                        "import it once more."
+                    )
+                }
+              }
+              is IndexImporter.ImportResult.Failure -> {
+                _indexImportStatus.value = IndexImportStatus.Failure(result.message)
+              }
+            }
+            result
           }
-          is IndexImporter.ImportResult.Failure -> {
-            _indexImportStatus.value = IndexImportStatus.Failure(result.message)
-          }
+        if (importResult is IndexImporter.ImportResult.Success) {
+          startIndexing()
         }
       } catch (e: CancellationException) {
         throw e
@@ -897,12 +963,18 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       try {
         val app = getApplication<Application>()
         exitSelectionMode()
+        MediaIndexingWorker.bumpRunToken(app)
         MediaIndexingWorker.cancel(app)
-        shutdownRetrievalService()
 
-        val switched = IndexCatalog.activate(app, id)
-        val (_, identifiers) = openServiceAndReadIdentifiers()
-        _indexedIds.value = identifiers
+        val switched =
+          MediaIndexingCoordinator.withExclusiveDatabase {
+            searchJob?.cancelAndJoin()
+            shutdownRetrievalService()
+            val didSwitch = IndexCatalog.activate(app, id)
+            val (_, identifiers) = openServiceAndReadIdentifiers()
+            _indexedIds.value = identifiers
+            didSwitch
+          }
 
         if (switched) {
           clearSearch()
@@ -945,13 +1017,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       try {
         val app = getApplication<Application>()
         exitSelectionMode()
+        MediaIndexingWorker.bumpRunToken(app)
         MediaIndexingWorker.cancel(app)
-        // Close every open database handle before the files are touched, then reset the catalog
-        // entry alongside the files.
-        shutdownRetrievalService()
-        IndexCatalog.resetActive(app)
-        val (_, identifiers) = openServiceAndReadIdentifiers()
-        _indexedIds.value = identifiers
+        MediaIndexingCoordinator.withExclusiveDatabase {
+          // Close every open database handle before the files are touched, then reset the catalog
+          // entry alongside the files.
+          searchJob?.cancelAndJoin()
+          shutdownRetrievalService()
+          IndexCatalog.resetActive(app)
+          val (_, identifiers) = openServiceAndReadIdentifiers()
+          _indexedIds.value = identifiers
+        }
         clearSearch()
         refreshIndexVersions()
       } catch (e: CancellationException) {
@@ -1035,16 +1111,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         photoLibraryService.setExcludedBucketIds(current)
 
         val service = retrievalService
+        val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
         if (service != null && newlyExcluded.isNotEmpty()) {
-          // Re-read the store first so records written by an indexing run that raced this change
-          // are not missed, then drop everything the folders own in one bulk pass.
-          service.loadFromDatabase()
-          val assetIds = photoLibraryService.fetchAssetIdsInBuckets(newlyExcluded).toSet()
-          val removed = service.deleteRecordsForAssets(assetIds)
-          Log.d(TAG, "Removed $removed record(s) for ${newlyExcluded.size} excluded folder(s)")
+          // Stop any running worker before deleting excluded records so it cannot write rows from
+          // its start-of-run snapshot after the deletion pass, and hold the database lock so a
+          // worker enqueued just before the cancellation cannot slip in behind it.
+          MediaIndexingWorker.cancel(getApplication())
+          MediaIndexingCoordinator.withExclusiveDatabase {
+            searchJob?.cancelAndJoin()
+            service.loadFromDatabase()
+            val assetIds = photoLibraryService.fetchAssetIdsInBuckets(newlyExcluded).toSet()
+            val removed = service.deleteRecordsForAssets(assetIds)
+            Log.d(TAG, "Removed $removed record(s) for ${newlyExcluded.size} excluded folder(s)")
+          }
         }
 
-        if (newlyIncluded.isNotEmpty()) {
+        if (newlyIncluded.isNotEmpty() || (wasWorkerActive && newlyExcluded.isNotEmpty())) {
           startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
         }
 

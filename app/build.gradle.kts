@@ -74,7 +74,8 @@ dependencies {
   implementation(libs.camerax.core)
   implementation(libs.camerax.camera2)
   implementation(libs.camerax.lifecycle)
-  implementation(libs.camerax.view)
+  // camera-view is intentionally absent: the app draws analysis frames itself and never uses
+  // PreviewView/CameraController. It also pulls in camera-video transitively.
   implementation(libs.media3.exoplayer)
   implementation(libs.media3.ui)
   implementation(libs.tflite)

@@ -33,6 +33,7 @@ param(
   [string]$Task = ":app:assembleDebug",
   [string]$Label = "media-search-debug",
   [switch]$RebuildImage,
+  [switch]$RecreateBuilder,
   [switch]$IncludeEmulatorAbis
 )
 
@@ -41,6 +42,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist"
 $ApkFlavor = if ($Task -match "[Rr]elease") { "release" } else { "debug" }
 $Image = "media-search-wslc-builder"
+$BuilderContainer = "media-search-wslc-builder-run"
 $GradleVolume = "media-search-gradle"
 $Workspace = "/workspace"
 
@@ -56,6 +58,34 @@ function Invoke-Wslc([string[]]$Arguments, [string]$What) {
   & wslc @Arguments
   if ($LASTEXITCODE -ne 0) {
     throw "$What failed (wslc exit $LASTEXITCODE)"
+  }
+}
+
+function Ensure-BuilderContainer {
+  if ($RecreateBuilder) {
+    Write-Step "removing the persistent builder container"
+    & wslc remove -f $BuilderContainer *> $null
+  }
+
+  & wslc container inspect $BuilderContainer *> $null
+  if ($LASTEXITCODE -ne 0) {
+    Write-Step "creating the persistent builder container"
+    Invoke-Wslc @(
+      "create", "--name", $BuilderContainer,
+      "-v", "${RepoRoot}:${Workspace}",
+      "-v", "${GradleVolume}:/root/.gradle",
+      "-w", $Workspace,
+      $Image, "sleep", "infinity"
+    ) "builder container creation"
+    Invoke-Wslc @("start", $BuilderContainer) "builder container start"
+    return
+  }
+
+  # A stopped container survives Windows restarts; start it before using exec.
+  & wslc exec $BuilderContainer true *> $null
+  if ($LASTEXITCODE -ne 0) {
+    Write-Step "starting the persistent builder container"
+    Invoke-Wslc @("start", $BuilderContainer) "builder container start"
   }
 }
 
@@ -134,7 +164,9 @@ if (-not (Test-Path $keystorePath)) {
   Write-Output "created a new shared debug keystore; uninstall an existing app signed with a different key before installing."
 }
 
-Write-Step "building $Task in the container"
+Ensure-BuilderContainer
+
+Write-Step "building $Task in the warm container"
 $extraArgs = if ($IncludeEmulatorAbis) { " -PmediaSearchIncludeEmulatorAbis=true" } else { "" }
 $buildScript = @"
 set -e
@@ -142,15 +174,12 @@ mkdir -p /root/.android
 cp /workspace/dist/debug.keystore /root/.android/debug.keystore
 chmod 600 /root/.android/debug.keystore
 chmod +x /workspace/gradlew
-./gradlew $(Shq $Task)$extraArgs --no-daemon --console=plain
+./gradlew $(Shq $Task)$extraArgs --console=plain
 "@
 $started = Get-Date
 Invoke-Wslc @(
-  "run", "--rm",
-  "-v", "${RepoRoot}:${Workspace}",
-  "-v", "${GradleVolume}:/root/.gradle",
-  "-w", $Workspace,
-  $Image, "bash", "-lc", $buildScript
+  "exec", "-w", $Workspace,
+  $BuilderContainer, "bash", "-lc", $buildScript
 ) "container build"
 $seconds = ((Get-Date) - $started).TotalSeconds.ToString("0.0")
 Write-Step "build finished in ${seconds}s"
@@ -173,10 +202,8 @@ BT=$(ls -d /opt/android-sdk/build-tools/* | sort -V | tail -1)
 rm -f /workspace/app/build/outputs/apk/release/app-aligned.apk
 '@
     Invoke-Wslc @(
-      "run", "--rm",
-      "-v", "${RepoRoot}:${Workspace}",
-      "-w", $Workspace,
-      $Image, "bash", "-lc", $signScript
+      "exec", "-w", $Workspace,
+      $BuilderContainer, "bash", "-lc", $signScript
     ) "release APK signing"
   }
 }
@@ -199,7 +226,7 @@ set -e
 BT=`$(ls -d /opt/android-sdk/build-tools/* | sort -V | tail -1)
 "`$BT/apksigner" verify --print-certs /workspace/$relativeApk
 "@
-$verifyOutput = & wslc run --rm -v "${RepoRoot}:${Workspace}" -w $Workspace $Image bash -lc $verifyScript 2>&1
+$verifyOutput = & wslc exec -w $Workspace $BuilderContainer bash -lc $verifyScript 2>&1
 if ($LASTEXITCODE -ne 0) {
   throw ("APK signature verification failed`n" + (($verifyOutput | ForEach-Object { "$_" }) -join "`n"))
 }
