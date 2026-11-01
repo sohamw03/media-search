@@ -28,6 +28,8 @@ import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
+import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
+import com.sohamw03.mediasearch.indexing.recordBaseAssetId
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.MediaBucket
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
@@ -202,6 +204,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       _isLoadingAssets.value = true
       try {
         _allAssets.value = photoLibraryService.fetchAllAssets()
+        pruneMissingRecordsIfPossible()
       } finally {
         _isLoadingAssets.value = false
       }
@@ -230,6 +233,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isDocumentLibraryLoaded = MutableStateFlow(false)
   val isDocumentLibraryLoaded: StateFlow<Boolean> = _isDocumentLibraryLoaded.asStateFlow()
 
+  /**
+   * True when the last document pass enumerated every configured source without an error. Only a
+   * complete pass may be used to conclude that indexed documents were deleted.
+   */
+  @Volatile private var documentLibraryComplete = false
+
   private val _documentSourceError = MutableStateFlow<String?>(null)
   val documentSourceError: StateFlow<String?> = _documentSourceError.asStateFlow()
 
@@ -251,6 +260,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       _allDocuments.value = result.documents
       _documentSources.value = documentLibraryService.fetchSources()
       _documentSourceError.value = result.errors.firstOrNull()
+      documentLibraryComplete = result.allSourcesReadable
       _isDocumentLibraryLoaded.value = true
       // A query that ran while the document map was still empty dropped every document hit.
       // Re-map its raw results now that the library is available.
@@ -263,11 +273,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       ) {
         updateSearchResults(lastTextQueryResults)
       }
+      pruneMissingRecordsIfPossible()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       Log.w(TAG, "Could not load documents", e)
       _documentSourceError.value = e.message ?: "Could not read document sources"
+      documentLibraryComplete = false
       _isDocumentLibraryLoaded.value = true
     } finally {
       _isLoadingDocuments.value = false
@@ -316,11 +328,19 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  fun removeDocumentSource(sourceUri: String) {
+  fun removeDocumentSource(sourceUri: String) = removeDocumentSources(setOf(sourceUri))
+
+  /**
+   * Removes one or more document sources in a single pass: one worker cancellation, one vector
+   * deletion, one indexing restart. Removing a checked selection one source at a time restarted
+   * indexing (and cleared the search) once per source.
+   */
+  fun removeDocumentSources(sourceUris: Set<String>) {
+    if (sourceUris.isEmpty()) return
     documentRefreshJob?.cancel()
     viewModelScope.launch {
       try {
-        // Enumerate before removing the source: deriving IDs only from the in-memory list missed
+        // Enumerate before removing the sources: deriving IDs only from the in-memory list missed
         // vectors whenever it was stale or a refresh was in flight, and those rows then stayed in
         // the store forever.
         val removedIds =
@@ -328,11 +348,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             .fetchDocuments()
             .documents
             .asSequence()
-            .filter { it.sourceUri == sourceUri }
+            .filter { it.sourceUri in sourceUris }
             .map { it.id }
             .toSet()
-        documentLibraryService.removeSource(sourceUri)
-        _allDocuments.update { documents -> documents.filterNot { it.sourceUri == sourceUri } }
+        for (uri in sourceUris) documentLibraryService.removeSource(uri)
+        _allDocuments.update { documents -> documents.filterNot { it.sourceUri in sourceUris } }
         _documentSources.value = documentLibraryService.fetchSources()
         DocumentIndexMetaStore.remove(getApplication(), removedIds)
         // A run that started before the removal may still recreate the document records. Stop it
@@ -357,7 +377,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.w(TAG, "Could not remove document source", e)
+        Log.w(TAG, "Could not remove document sources", e)
         _documentSourceError.value = e.message ?: "Could not remove that source"
       }
     }
@@ -432,6 +452,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         // Load the embeddings into memory too, so the first query is a Kotlin scan instead of a
         // multi-second native top-K search.
         service.preloadSearchIndex()
+        // The library may have finished loading before the index was ready; take the opportunity
+        // now that both sides are known.
+        pruneMissingRecordsIfPossible()
       }
     serviceCreationJob = job
     return job
@@ -493,6 +516,54 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch { service.loadFromDatabase() }
   }
 
+  /**
+   * Drops vector rows whose files are gone from the device.
+   *
+   * Files deleted outside the app (Gallery, Files, a computer) never pass through [hideIds], so
+   * without this their embeddings stay in the store: search can still return them and the Indexes
+   * page keeps counting them. The pass runs after a complete library read and does nothing while an
+   * indexing run owns the database; the worker performs the same reconciliation at the start of
+   * every run.
+   */
+  private fun pruneMissingRecordsIfPossible() {
+    if (!_isIndexReady.value || !_isDocumentLibraryLoaded.value) return
+    if (MediaIndexingCoordinator.isWorkerActive) return
+    val indexed = _indexedIds.value
+    if (indexed.isEmpty()) return
+    // A failed MediaStore query returns an empty list. Treating that as "the user deleted every
+    // file" would wipe the whole index, so an empty library is never a pruning signal.
+    val assets = _allAssets.value
+    if (assets.isEmpty()) return
+    val missing =
+      missingRecordAssetIds(
+        recordIds = indexed,
+        mediaIds = assets.mapTo(HashSet(), PhotoAsset::id),
+        documentIds = _allDocuments.value.mapTo(HashSet(), DocumentAsset::id),
+        pruneMedia = true,
+        pruneDocuments = documentLibraryComplete,
+      )
+    if (missing.isEmpty()) return
+    viewModelScope.launch {
+      val removed =
+        MediaIndexingCoordinator.withDatabaseIfIdle {
+          awaitRetrievalService()?.deleteRecordsForAssets(missing) ?: 0
+        } ?: return@launch
+      if (removed <= 0) return@launch
+      Log.d(TAG, "Pruned $removed index record(s) for ${missing.size} deleted file(s)")
+      DocumentIndexMetaStore.remove(getApplication(), missing)
+      MediaIndexingWorker.forgetUnavailableIds(getApplication(), missing)
+      refreshUnavailableIds()
+      refreshIndexVersions()
+      // A visible result list may still contain a hit for a file that was just removed.
+      val current = _searchState.value
+      if (current is SearchUiState.Results &&
+        current.matches.any { it.id in missing || recordBaseAssetId(it.id) in missing }
+      ) {
+        updateSearchResults(lastTextQueryResults)
+      }
+    }
+  }
+
   private var lastIndexSyncAt = 0L
 
   /**
@@ -522,6 +593,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     seenWorkerRecentIds.clear()
     viewModelScope.launch {
       retrievalService?.loadFromDatabase()
+      // The union above re-adds rows this process deleted earlier, so reconcile before anything
+      // asks for counts or search results.
+      pruneMissingRecordsIfPossible()
       refreshUnavailableIds()
       reloadDocumentLibrary()
       if (succeeded) {
@@ -1143,6 +1217,115 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         _folderApplyError.value = e.message ?: "Could not apply folder changes"
       } finally {
         _isApplyingFolderChanges.value = false
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Document source inclusion
+  // ---------------------------------------------------------------------------------------------
+
+  private val _excludedDocumentSourceUris = MutableStateFlow<Set<String>>(emptySet())
+
+  /** Document sources switched off in the documents tab; they stay listed but are not indexed. */
+  val excludedDocumentSourceUris: StateFlow<Set<String>> =
+    _excludedDocumentSourceUris.asStateFlow()
+
+  private val _isApplyingDocumentSourceChanges = MutableStateFlow(false)
+  val isApplyingDocumentSourceChanges: StateFlow<Boolean> =
+    _isApplyingDocumentSourceChanges.asStateFlow()
+
+  /** Explains why the last document-source Apply failed; null when there is no error. */
+  private val _documentSourceApplyError = MutableStateFlow<String?>(null)
+  val documentSourceApplyError: StateFlow<String?> = _documentSourceApplyError.asStateFlow()
+
+  fun clearDocumentSourceApplyError() {
+    _documentSourceApplyError.value = null
+  }
+
+  /** Reads the persisted inclusion state; cheap enough to do on the main thread. */
+  fun loadDocumentSourceExclusions() {
+    _excludedDocumentSourceUris.value = documentLibraryService.excludedSourceUris()
+  }
+
+  /** Stages a source inclusion toggle; call [applyDocumentSourceChanges] to persist it. */
+  fun toggleDocumentSourceExcluded(uri: String) {
+    _excludedDocumentSourceUris.update { if (uri in it) it - uri else it + uri }
+  }
+
+  /** Stages an "all sources at once" toggle; call [applyDocumentSourceChanges] to persist it. */
+  fun setAllDocumentSourcesExcluded(excluded: Boolean) {
+    _excludedDocumentSourceUris.value =
+      if (excluded) _documentSources.value.mapTo(HashSet()) { it.uri } else emptySet()
+  }
+
+  /**
+   * Applies staged document-source changes, mirroring [applyFolderChanges]: newly excluded sources
+   * lose their vector records immediately, and newly included sources are queued for indexing.
+   *
+   * @param onApplied invoked on the main thread once the changes are persisted.
+   */
+  fun applyDocumentSourceChanges(onApplied: () -> Unit = {}) {
+    if (_isApplyingDocumentSourceChanges.value) return
+    viewModelScope.launch {
+      _isApplyingDocumentSourceChanges.value = true
+      _documentSourceApplyError.value = null
+      try {
+        val previous = documentLibraryService.excludedSourceUris()
+        val current = _excludedDocumentSourceUris.value
+        val newlyExcluded = current - previous
+        val newlyIncluded = previous - current
+        // Enumerate before persisting the new set: fetchDocuments() skips excluded sources, so
+        // their IDs would be invisible afterwards.
+        val removedIds =
+          if (newlyExcluded.isEmpty()) {
+            emptySet()
+          } else {
+            documentLibraryService
+              .fetchDocuments()
+              .documents
+              .asSequence()
+              .filter { it.sourceUri in newlyExcluded }
+              .map { it.id }
+              .toSet()
+          }
+
+        documentLibraryService.setExcludedSourceUris(current)
+        _allDocuments.update { documents ->
+          documents.filterNot { it.sourceUri in current }
+        }
+
+        val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
+        if (removedIds.isNotEmpty()) {
+          // Stop a run that may still insert rows from its start-of-run snapshot before deleting,
+          // and hold the database lock so a run enqueued just before cancellation cannot slip in.
+          MediaIndexingWorker.bumpRunToken(getApplication())
+          MediaIndexingWorker.cancel(getApplication())
+          MediaIndexingCoordinator.withExclusiveDatabase {
+            val service = awaitRetrievalService()
+            if (service != null) {
+              service.loadFromDatabase()
+              service.deleteRecordsForAssets(removedIds)
+            }
+          }
+          DocumentIndexMetaStore.remove(getApplication(), removedIds)
+          MediaIndexingWorker.forgetUnavailableIds(getApplication(), removedIds)
+        }
+
+        clearSearch()
+        reloadDocumentLibrary()
+        refreshUnavailableIds()
+        if (newlyIncluded.isNotEmpty() || (wasWorkerActive && newlyExcluded.isNotEmpty())) {
+          startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
+        }
+        onApplied()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not apply document source changes", e)
+        _documentSourceApplyError.value = e.message ?: "Could not apply document source changes"
+      } finally {
+        _isApplyingDocumentSourceChanges.value = false
       }
     }
   }

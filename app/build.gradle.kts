@@ -84,4 +84,5 @@ dependencies {
   implementation(libs.litertlm)
   implementation(libs.tasks.retrieval)
   debugImplementation(libs.androidx.ui.tooling)
+  testImplementation(libs.junit)
 }

@@ -41,4 +41,23 @@ object MediaIndexingCoordinator {
    */
   suspend fun <T> withExclusiveDatabase(block: suspend () -> T): T =
     databaseMutex.withLock { block() }
+
+  /**
+   * Runs [block] only when no worker or maintenance pass owns the database, and never queues
+   * behind one. Used for opportunistic maintenance (for example dropping vectors of files deleted
+   * outside the app): a background indexing run of several minutes must not make the caller wait,
+   * and the worker performs the same reconciliation itself when it runs.
+   *
+   * Returns null when the database was busy.
+   */
+  suspend fun <T> withDatabaseIfIdle(block: suspend () -> T): T? =
+    if (databaseMutex.tryLock()) {
+      try {
+        block()
+      } finally {
+        databaseMutex.unlock()
+      }
+    } else {
+      null
+    }
 }

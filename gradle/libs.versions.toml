@@ -16,6 +16,7 @@ playServicesTfliteJava = "16.4.0"
 playServicesTfliteGpu = "16.4.0"
 litertlm = "0.18.0"
 tasksRetrieval = "1.1.0"
+junit = "4.13.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -41,6 +42,7 @@ tflite-gpu = { group = "com.google.android.gms", name = "play-services-tflite-gp
 tflite-support = { group = "com.google.android.gms", name = "play-services-tflite-support", version.ref = "playServicesTfliteJava" }
 litertlm = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlm" }
 tasks-retrieval = { group = "com.google.mediapipe", name = "tasks-retrieval", version.ref = "tasksRetrieval" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

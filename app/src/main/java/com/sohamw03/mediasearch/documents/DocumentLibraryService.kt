@@ -36,6 +36,8 @@ class DocumentLibraryService(
   suspend fun addFolder(uri: Uri): DocumentSource =
     withContext(ioDispatcher) {
       persistReadPermission(uri)
+      // Re-adding a source is an explicit "include it again" action.
+      sourceStore.removeExcludedSource(uri.toString())
       val existing = sourceStore.loadSources().firstOrNull { it.uri == uri.toString() }
       if (existing != null) return@withContext existing
       val source =
@@ -73,6 +75,7 @@ class DocumentLibraryService(
             )
           current += source
           added += source
+          sourceStore.removeExcludedSource(source.uri)
         } catch (t: Throwable) {
           lastFailure = t
           Log.w(TAG, "Could not add document $uri: ${t.message}")
@@ -107,9 +110,20 @@ class DocumentLibraryService(
   suspend fun excludedDocumentIds(): Set<String> =
     withContext(ioDispatcher) { sourceStore.loadExcludedDocuments().keys }
 
+  /**
+   * Source URIs the user switched off in the documents tab. They stay in [fetchSources] so they can
+   * be switched back on, but [fetchDocuments] skips their contents.
+   */
+  fun excludedSourceUris(): Set<String> = sourceStore.loadExcludedSources()
+
+  fun setExcludedSourceUris(uris: Set<String>) = sourceStore.saveExcludedSources(uris)
+
   suspend fun removeSource(uri: String) =
     withContext(ioDispatcher) {
       sourceStore.saveSources(sourceStore.loadSources().filterNot { it.uri == uri })
+      // An exclusion for a source that no longer exists would reappear if the same folder were
+      // selected again.
+      sourceStore.removeExcludedSource(uri)
       // Excluded documents are no longer enumerable, so clearing by source is the only way to
       // forget them when the folder they came from is removed.
       sourceStore.clearExcludedForSource(uri)
@@ -168,9 +182,10 @@ class DocumentLibraryService(
 
       val metadata = DocumentIndexMetaStore.read(appContext)
       val excluded = sourceStore.loadExcludedDocuments().keys
+      val excludedSources = sourceStore.loadExcludedSources()
       val result =
         documents.values
-          .filterNot { it.id in excluded }
+          .filterNot { it.id in excluded || it.sourceUri in excludedSources }
           .map { doc ->
             val meta = metadata[doc.id]
             if (meta == null) doc

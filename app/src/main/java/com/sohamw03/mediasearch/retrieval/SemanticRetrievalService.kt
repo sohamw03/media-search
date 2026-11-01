@@ -21,6 +21,7 @@ import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetrieverC
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
+import com.sohamw03.mediasearch.indexing.recordBaseAssetId
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -608,8 +609,7 @@ open class SemanticRetrievalService(
    * The asset ID a record row belongs to: the record ID itself, or its base when the indexer (or
    * the store) appended a suffix such as `<assetId>_part_<n>` for keyframe parts.
    */
-  private fun baseAssetIdOf(recordId: String): String =
-    recordId.substringBefore("/").substringBefore("_part_")
+  private fun baseAssetIdOf(recordId: String): String = recordBaseAssetId(recordId)
 
   /**
    * One record's embedding kept in memory for querying.

@@ -6,6 +6,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.Interaction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -210,18 +211,11 @@ fun PredictiveBackOverlay(
       }
     }
 
-    // Block the library only while the overlay is actually open. Once dismissal starts the
-    // content is a non-interactive preview, so every touch reaches the page underneath.
+    // Absorb taps on blank areas so they cannot reach the grid behind a page, but leave drags
+    // alone. Consuming every event (moves included) made slow scrolling require a fast flick.
     val barrier =
       if (visible && blockBackgroundTouches) {
-        Modifier.pointerInput(Unit) {
-          awaitEachGesture {
-            while (true) {
-              val event = awaitPointerEvent(PointerEventPass.Final)
-              event.changes.forEach { it.consume() }
-            }
-          }
-        }
+        Modifier.pointerInput(Unit) { detectTapGestures { } }
       } else {
         Modifier
       }

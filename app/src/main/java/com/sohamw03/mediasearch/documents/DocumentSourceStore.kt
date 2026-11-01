@@ -104,6 +104,22 @@ internal class DocumentSourceStore(context: Context) {
     prefs.edit().remove(KEY_EXCLUDED_DOCUMENTS).apply()
   }
 
+  /**
+   * Source URIs the user unchecked in the documents tab. Excluded sources stay listed (so they can
+   * be turned back on) but contribute no documents to the library or to indexing.
+   */
+  fun loadExcludedSources(): Set<String> =
+    prefs.getStringSet(KEY_EXCLUDED_SOURCES, emptySet())?.toSet() ?: emptySet()
+
+  fun saveExcludedSources(uris: Set<String>) {
+    prefs.edit().putStringSet(KEY_EXCLUDED_SOURCES, HashSet(uris)).apply()
+  }
+
+  fun removeExcludedSource(sourceUri: String) {
+    val current = loadExcludedSources()
+    if (sourceUri in current) saveExcludedSources(current - sourceUri)
+  }
+
   private fun writeExcludedDocuments(entries: Map<String, String>) {
     val root =
       JSONObject().apply {
@@ -117,6 +133,7 @@ internal class DocumentSourceStore(context: Context) {
     private const val PREFS_NAME = "media_search_document_prefs"
     private const val KEY_SOURCES = "document_sources"
     private const val KEY_EXCLUDED_DOCUMENTS = "excluded_documents"
+    private const val KEY_EXCLUDED_SOURCES = "excluded_document_sources"
   }
 }
 

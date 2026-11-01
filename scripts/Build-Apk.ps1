@@ -29,6 +29,9 @@ param(
   [string]$Task = ":app:assembleDebug",
   [string]$Label = "media-search-debug",
   [string]$CodespaceName = "media-search",
+  # Machine type the build is allowed to run on. The 2-core / 8 GB type OOM-killed the Gradle
+  # daemon during release builds, so every build switches to this one first.
+  [string]$CodespaceMachine = "standardLinux32gb",
   [switch]$IncludeEmulatorAbis,
   [switch]$FullSync
 )
@@ -81,6 +84,24 @@ $cs = @($list | Where-Object { $_.displayName -eq $CodespaceName } | Select-Obje
 if (-not $cs) { throw "No codespace named `"$CodespaceName`" found. Create or rename it first." }
 $csName = $cs[0].name
 Write-Output "codespace: $csName"
+
+# 0b. always build on the 4-core / 16 GB machine. The machine type is per-codespace and can drift
+#     back to the 2-core / 8 GB default, which cannot fit a release build.
+$currentMachine = (& gh api "/user/codespaces/$csName" --jq ".machine.name" 2>&1 | Out-String).Trim()
+if ($currentMachine -ne $CodespaceMachine) {
+  Write-Output "switching codespace from $currentMachine to $CodespaceMachine"
+  $editOut = & gh codespace edit -c $csName -m $CodespaceMachine 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    throw ("could not switch the codespace to $CodespaceMachine`n" + (($editOut | ForEach-Object { "$_" }) -join "`n"))
+  }
+  for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    $state = (& gh api "/user/codespaces/$csName" --jq ".state" 2>&1 | Out-String).Trim()
+    if ($state -eq "Available") { break }
+    Start-Sleep -Seconds 2
+  }
+}
+$machineLabel = (& gh api "/user/codespaces/$csName" --jq ".machine.display_name" 2>&1 | Out-String).Trim()
+Write-Output "machine: $machineLabel"
 Write-Output "task: $Task"
 
 # 1. incremental sync: upload only files whose size/mtime changed since the last successful

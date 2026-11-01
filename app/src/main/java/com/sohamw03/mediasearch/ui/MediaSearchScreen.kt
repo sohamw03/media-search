@@ -41,6 +41,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -169,8 +170,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -787,12 +790,23 @@ private fun MediaSearchHomeContent(
 
   ModalNavigationDrawer(
     drawerState = drawerState,
-    // Never steal the edge swipe while the viewer is open or tiles are being slide-selected.
-    gesturesEnabled = viewerAssetId == null && !isSelectionMode,
+    // Never steal the edge swipe while a fullscreen viewer, a management page, or slide-select
+    // owns the screen. Dragging vertically in a page opened from the drawer used to arm the drawer
+    // instead of scrolling its list, so pages also turn the gesture off entirely.
+    gesturesEnabled =
+      viewerAssetId == null &&
+        !isSelectionMode &&
+        !showIndexes &&
+        !showMediaSources &&
+        !showAiModel,
     drawerContent = {
       ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-          Spacer(modifier = Modifier.height(8.dp))
+          // 12 dp keeps the header's rounded press target off the sheet's top edge without making
+          // the title feel low.
+          Spacer(modifier = Modifier.height(12.dp))
+          // The header uses the same 12 dp item inset + 16 dp content inset as every drawer row, so
+          // the title lines up with the icons instead of floating closer to the edge.
           Column(
             modifier =
               Modifier.fillMaxWidth()
@@ -809,14 +823,17 @@ private fun MediaSearchHomeContent(
               style = MaterialTheme.typography.titleLarge,
               fontWeight = FontWeight.Bold,
             )
+            Spacer(modifier = Modifier.height(2.dp))
             Text(
               text = indexingSummary,
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
+          // 8 dp keeps the heading close to the first group; the heading is already a distinct
+          // block, so it needs no divider of its own.
+          Spacer(modifier = Modifier.height(8.dp))
           if (showIndexingCard) {
-            Spacer(modifier = Modifier.height(4.dp))
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
               IndexingProgressCard(
                 indexedCount = indexedCount,
@@ -830,25 +847,20 @@ private fun MediaSearchHomeContent(
                 onShowUnavailable = { showUnavailableDetails = true },
               )
             }
-            Spacer(modifier = Modifier.height(12.dp))
-          } else {
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(8.dp))
           }
-          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-          Spacer(modifier = Modifier.height(8.dp))
 
+          // Pages are drawn above the drawer, so it can stay open underneath: backing out lands on
+          // the open drawer with no close/reopen animation in between.
           DrawerItem(Icons.Default.History, "Indexes") {
-            drawerScope.launch { drawerState.close() }
             closeAllPages()
             showIndexes = true
           }
           DrawerItem(Icons.Default.FolderOpen, "Media sources") {
-            drawerScope.launch { drawerState.close() }
             closeAllPages()
             showMediaSources = true
           }
           DrawerItem(Icons.Outlined.Memory, "AI Model") {
-            drawerScope.launch { drawerState.close() }
             closeAllPages()
             showAiModel = true
           }
@@ -1205,7 +1217,6 @@ private fun MediaSearchHomeContent(
             canSearchMedia = canReadMedia,
             onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
             onRemoveSearchAttachment = viewModel::removeSearchAttachment,
-            onClearSearch = viewModel::clearSearch,
             onCameraSearch = {
               focusManager.clearFocus()
               viewModel.openLiveCameraSearch()
@@ -1291,44 +1302,6 @@ private fun MediaSearchHomeContent(
   // If the open viewer's photo disappears from the list, let go of it (the overlay animated out).
   if (openViewerId != null && viewerAssets.none { it.id == openViewerId }) {
     LaunchedEffect(openViewerId) { viewerAssetId = null }
-  }
-
-  PredictiveBackOverlay(
-    visible = showIndexes,
-    motion = OverlayMotion.FadeThrough,
-    onDismiss = { showIndexes = false },
-  ) {
-    IndexesScreen(
-      viewModel = viewModel,
-      onDismiss = { showIndexes = false },
-      onOpenDrawer = { drawerScope.launch { drawerState.open() } },
-      onExport = { exportIndexLauncher.launch(exportIndexFileName) },
-    )
-  }
-
-  PredictiveBackOverlay(
-    visible = showMediaSources,
-    motion = OverlayMotion.FadeThrough,
-    onDismiss = { showMediaSources = false },
-  ) {
-    MediaSourcesScreen(
-      viewModel = viewModel,
-      onDismiss = { showMediaSources = false },
-      onOpenDrawer = { drawerScope.launch { drawerState.open() } },
-    )
-  }
-
-  PredictiveBackOverlay(
-    visible = showAiModel,
-    motion = OverlayMotion.FadeThrough,
-    onDismiss = { showAiModel = false },
-  ) {
-    AiModelScreen(
-      viewModel = viewModel,
-      indexedCount = indexedCount,
-      onDismiss = { showAiModel = false },
-      onOpenDrawer = { drawerScope.launch { drawerState.open() } },
-    )
   }
 
     val status = importStatus
@@ -1501,6 +1474,44 @@ private fun MediaSearchHomeContent(
       )
     }
     }
+  }
+
+  // Management pages are emitted after the drawer call so they are drawn above it. The drawer
+  // stays open underneath, which is what makes backing out of a page land on the open drawer with
+  // no close/reopen animation in between.
+  PredictiveBackOverlay(
+    visible = showIndexes,
+    motion = OverlayMotion.FadeThrough,
+    onDismiss = { showIndexes = false },
+  ) {
+    IndexesScreen(
+      viewModel = viewModel,
+      onDismiss = { showIndexes = false },
+      onExport = { exportIndexLauncher.launch(exportIndexFileName) },
+    )
+  }
+
+  PredictiveBackOverlay(
+    visible = showMediaSources,
+    motion = OverlayMotion.FadeThrough,
+    onDismiss = { showMediaSources = false },
+  ) {
+    MediaSourcesScreen(
+      viewModel = viewModel,
+      onDismiss = { showMediaSources = false },
+    )
+  }
+
+  PredictiveBackOverlay(
+    visible = showAiModel,
+    motion = OverlayMotion.FadeThrough,
+    onDismiss = { showAiModel = false },
+  ) {
+    AiModelScreen(
+      viewModel = viewModel,
+      indexedCount = indexedCount,
+      onDismiss = { showAiModel = false },
+    )
   }
 }
 
@@ -1771,7 +1782,6 @@ private fun FloatingSearchBar(
   canSearchMedia: Boolean = canReadMedia,
   onSearchTextChanged: (String) -> Unit,
   onRemoveSearchAttachment: (Long) -> Unit,
-  onClearSearch: () -> Unit,
   onCameraSearch: () -> Unit,
   onPickFiles: () -> Unit,
   onStartVoiceSearch: () -> Boolean,
@@ -1781,8 +1791,18 @@ private fun FloatingSearchBar(
   modifier: Modifier = Modifier,
 ) {
   var focused by remember { mutableStateOf(false) }
+  // BasicTextField edits selection through TextFieldValue; the query itself still lives in the
+  // ViewModel as a plain String.
+  var fieldValue by remember { mutableStateOf(TextFieldValue(searchText)) }
   val focusRequester = remember { FocusRequester() }
   val interactionSource = remember { MutableInteractionSource() }
+  // Adopt text written from outside the field (a cleared query, a voice result, a suggestion)
+  // without rewriting the value the user is editing.
+  LaunchedEffect(searchText) {
+    if (fieldValue.text != searchText) {
+      fieldValue = TextFieldValue(searchText, selection = TextRange(searchText.length))
+    }
+  }
   // A touch larger than bodyLarge so the 64 dp bar does not dwarf the query text.
   val inputStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp)
 
@@ -1903,52 +1923,72 @@ private fun FloatingSearchBar(
           )
         }
         Spacer(modifier = Modifier.width(4.dp))
-        BasicTextField(
-          value = searchText,
-          onValueChange = onSearchTextChanged,
-          modifier =
-            Modifier.weight(1f)
-              .focusRequester(focusRequester)
-              .onFocusChanged { focused = it.isFocused },
-          enabled = canReadMedia && !isRecording,
-          singleLine = true,
-          textStyle = inputStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-          cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-          keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
-          decorationBox = { innerTextField ->
-            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-              if (searchText.isEmpty()) {
-                Text(
-                  text =
-                    when {
-                      !canReadMedia -> "No media access"
-                      isRecording -> "Recording"
-                      searchAttachments.isNotEmpty() -> "Add a description"
-                      else -> "Search your library"
-                    },
-                  style = inputStyle,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
+        Box(
+          modifier = Modifier.weight(1f).fillMaxHeight(),
+          contentAlignment = Alignment.CenterStart,
+        ) {
+          BasicTextField(
+            value = fieldValue,
+            onValueChange = { value ->
+              fieldValue = value
+              if (value.text != searchText) onSearchTextChanged(value.text)
+            },
+            modifier =
+              Modifier.fillMaxWidth()
+                .focusRequester(focusRequester)
+                .onFocusChanged { state ->
+                  if (state.isFocused) {
+                    // Selecting the whole query means the first keystroke replaces the old search
+                    // instead of appending to it. This replaces the old clear (X) button.
+                    fieldValue =
+                      fieldValue.copy(selection = TextRange(0, fieldValue.text.length))
+                  }
+                  focused = state.isFocused
+                },
+            enabled = canReadMedia && !isRecording,
+            singleLine = true,
+            textStyle = inputStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onSearchNow() }),
+            decorationBox = { innerTextField ->
+              Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                if (searchText.isEmpty()) {
+                  Text(
+                    text =
+                      when {
+                        !canReadMedia -> "No media access"
+                        isRecording -> "Recording"
+                        searchAttachments.isNotEmpty() -> "Add a description"
+                        else -> "Search your library"
+                      },
+                    style = inputStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                innerTextField()
               }
-              innerTextField()
-            }
-          },
-        )
+            },
+          )
+          // Capture the first tap while the field is unfocused. Without this the field would place
+          // its cursor where the finger landed, collapsing the select-all the focus handler just
+          // applied. Once focused, taps reach the field again for normal cursor placement.
+          if (!focused && canReadMedia && !isRecording) {
+            Box(
+              modifier =
+                Modifier.matchParentSize().pointerInput(Unit) {
+                  detectTapGestures { focusRequester.requestFocus() }
+                }
+            )
+          }
+        }
         Spacer(modifier = Modifier.width(4.dp))
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(0.dp),
         ) {
-          if (searchText.isNotEmpty() || isRecording) {
-            SearchBarIconButton(
-              icon = Icons.Default.Close,
-              contentDescription = "Clear search",
-              onClick = onClearSearch,
-            )
-          }
           // While the field is active, camera/attach/mic collapse away so the query gets the
           // whole bar instead of being ellipsized. Recording keeps them out (the mic owns the
           // wave), so the group stays visible then.

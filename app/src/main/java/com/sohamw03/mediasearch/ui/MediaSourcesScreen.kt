@@ -18,12 +18,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -64,18 +63,22 @@ import java.util.Locale
 private const val TAB_FOLDERS = 0
 private const val TAB_DOCUMENTS = 1
 
+/** Width of the icon column between a row's checkbox and its text. */
+private val SOURCE_ROW_ICON_SIZE = 20.dp
+
 /**
  * Single page for everything that feeds the index: the media folders tab picks which device
  * folders are searched, and the documents tab manages document folder trees and individual files.
  *
- * Both are source-management lists, not browsers: results still appear in the unified home grid.
+ * Both tabs are inclusion lists with the same anatomy - checkbox, icon, name and count, a
+ * select-all row, and an Apply bar - so switching between them does not change the interaction.
+ * The documents tab additionally adds sources and deletes a single source from its row.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaSourcesScreen(
   viewModel: MediaSearchViewModel,
   onDismiss: () -> Unit,
-  onOpenDrawer: () -> Unit,
 ) {
   var selectedTab by remember { mutableIntStateOf(TAB_FOLDERS) }
 
@@ -84,12 +87,18 @@ fun MediaSourcesScreen(
   val isLoadingBuckets by viewModel.isLoadingBuckets.collectAsState()
   val isApplyingFolders by viewModel.isApplyingFolderChanges.collectAsState()
   val folderApplyError by viewModel.folderApplyError.collectAsState()
+  val documentSources by viewModel.documentSources.collectAsState()
+  val excludedDocSources by viewModel.excludedDocumentSourceUris.collectAsState()
+  val isApplyingDocSources by viewModel.isApplyingDocumentSourceChanges.collectAsState()
+  val docApplyError by viewModel.documentSourceApplyError.collectAsState()
 
   // The folder baseline lives here rather than in the tab content: switching tabs would dispose
   // the tab and discard both the baseline and the unapplied toggles it tracked.
   var folderBaseline by remember { mutableStateOf<Set<String>?>(null) }
   var sawFolderLoading by remember { mutableStateOf(false) }
   var loadedFolders by remember { mutableStateOf(false) }
+  var docBaseline by remember { mutableStateOf<Set<String>?>(null) }
+  var loadedDocSources by remember { mutableStateOf(false) }
 
   // Load once per screen visit, when the folders tab is first shown. Reloading every time the tab
   // is selected would overwrite staged toggles with the persisted set.
@@ -107,9 +116,20 @@ fun MediaSourcesScreen(
       sawFolderLoading = false
     }
   }
+  LaunchedEffect(selectedTab) {
+    if (selectedTab == TAB_DOCUMENTS && !loadedDocSources) {
+      loadedDocSources = true
+      // Reading the persisted inclusion set is a preferences read, so it is synchronous and the
+      // baseline can be taken immediately.
+      viewModel.loadDocumentSourceExclusions()
+      docBaseline = viewModel.excludedDocumentSourceUris.value
+    }
+  }
 
   val folderDirty = folderBaseline != null && folderBaseline != excludedIds
   val includedCount = buckets.count { it.id !in excludedIds }
+  val docDirty = docBaseline != null && docBaseline != excludedDocSources
+  val includedDocCount = documentSources.count { it.uri !in excludedDocSources }
 
   Scaffold(
     topBar = {
@@ -125,28 +145,36 @@ fun MediaSourcesScreen(
           }
         },
         navigationIcon = {
-          IconButton(onClick = onOpenDrawer) {
-            Icon(Icons.Default.Menu, contentDescription = "Open navigation menu")
-          }
-        },
-        actions = {
           IconButton(onClick = onDismiss) {
-            Icon(Icons.Default.Close, contentDescription = "Close")
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
           }
         },
       )
     },
     bottomBar = {
       if (selectedTab == TAB_FOLDERS) {
-        FolderApplyBar(
-          includedCount = includedCount,
-          bucketCount = buckets.size,
+        SourceApplyBar(
+          summary = if (folderDirty) "Unapplied changes" else "$includedCount of ${buckets.size} folders on",
           dirty = folderDirty,
           isApplying = isApplyingFolders,
           error = folderApplyError,
           onApply = {
             viewModel.applyFolderChanges {
               folderBaseline = viewModel.excludedBucketIds.value
+            }
+          },
+        )
+      } else {
+        SourceApplyBar(
+          summary =
+            if (docDirty) "Unapplied changes"
+            else "$includedDocCount of ${documentSources.size} sources on",
+          dirty = docDirty,
+          isApplying = isApplyingDocSources,
+          error = docApplyError,
+          onApply = {
+            viewModel.applyDocumentSourceChanges {
+              docBaseline = viewModel.excludedDocumentSourceUris.value
             }
           },
         )
@@ -174,20 +202,23 @@ fun MediaSourcesScreen(
             excludedIds = excludedIds,
             isLoading = isLoadingBuckets,
           )
-        else -> DocumentSourcesTab(viewModel)
+        else ->
+          DocumentSourcesTab(
+            viewModel = viewModel,
+            excludedUris = excludedDocSources,
+          )
       }
     }
   }
 }
 
 // -----------------------------------------------------------------------------------------------
-// Folders tab
+// Shared apply bar
 // -----------------------------------------------------------------------------------------------
 
 @Composable
-private fun FolderApplyBar(
-  includedCount: Int,
-  bucketCount: Int,
+private fun SourceApplyBar(
+  summary: String,
   dirty: Boolean,
   isApplying: Boolean,
   error: String?,
@@ -202,10 +233,7 @@ private fun FolderApplyBar(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text =
-          error
-            ?: if (dirty) "Unapplied changes"
-            else "$includedCount of $bucketCount folders on",
+        text = error ?: summary,
         style = MaterialTheme.typography.bodySmall,
         color =
           when {
@@ -228,6 +256,10 @@ private fun FolderApplyBar(
     }
   }
 }
+
+// -----------------------------------------------------------------------------------------------
+// Folders tab
+// -----------------------------------------------------------------------------------------------
 
 @Composable
 private fun FolderSourcesTab(
@@ -257,24 +289,26 @@ private fun FolderSourcesTab(
     }
     if (buckets.isNotEmpty()) {
       item {
-        val allSelected = excludedIds.isEmpty()
+        val allIncluded = excludedIds.isEmpty()
         val selectAllState =
           when {
-            allSelected -> ToggleableState.On
+            allIncluded -> ToggleableState.On
             buckets.all { it.id in excludedIds } -> ToggleableState.Off
             else -> ToggleableState.Indeterminate
           }
         Row(
           modifier =
             Modifier.fillMaxWidth()
-              .clickable { viewModel.setAllBucketsExcluded(allSelected) }
+              .clickable { viewModel.setAllBucketsExcluded(allIncluded) }
               .padding(horizontal = 12.dp, vertical = 6.dp),
           verticalAlignment = Alignment.CenterVertically,
         ) {
           TriStateCheckbox(
             state = selectAllState,
-            onClick = { viewModel.setAllBucketsExcluded(allSelected) },
+            onClick = { viewModel.setAllBucketsExcluded(allIncluded) },
           )
+          // Empty icon column, so the label starts where every folder name starts.
+          Spacer(modifier = Modifier.width(SOURCE_ROW_ICON_SIZE))
           Spacer(modifier = Modifier.width(10.dp))
           Text(
             text = "Select all",
@@ -315,7 +349,7 @@ private fun FolderRow(
       imageVector = Icons.Default.Folder,
       contentDescription = null,
       tint = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.size(20.dp),
+      modifier = Modifier.size(SOURCE_ROW_ICON_SIZE),
     )
     Spacer(modifier = Modifier.width(10.dp))
     Column(modifier = Modifier.weight(1f)) {
@@ -344,7 +378,10 @@ private fun FolderRow(
 // -----------------------------------------------------------------------------------------------
 
 @Composable
-private fun DocumentSourcesTab(viewModel: MediaSearchViewModel) {
+private fun DocumentSourcesTab(
+  viewModel: MediaSearchViewModel,
+  excludedUris: Set<String>,
+) {
   val sources by viewModel.documentSources.collectAsState()
   val documents by viewModel.allDocuments.collectAsState()
   val isLoading by viewModel.isLoadingDocuments.collectAsState()
@@ -457,10 +494,45 @@ private fun DocumentSourcesTab(viewModel: MediaSearchViewModel) {
         )
       }
     }
+    if (sources.isNotEmpty()) {
+      item {
+        val allIncluded = sources.none { it.uri in excludedUris }
+        val selectAllState =
+          when {
+            allIncluded -> ToggleableState.On
+            sources.all { it.uri in excludedUris } -> ToggleableState.Off
+            else -> ToggleableState.Indeterminate
+          }
+        Row(
+          modifier =
+            Modifier.fillMaxWidth()
+              .clickable { viewModel.setAllDocumentSourcesExcluded(allIncluded) }
+              .padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          TriStateCheckbox(
+            state = selectAllState,
+            onClick = { viewModel.setAllDocumentSourcesExcluded(allIncluded) },
+          )
+          Spacer(modifier = Modifier.width(SOURCE_ROW_ICON_SIZE))
+          Spacer(modifier = Modifier.width(10.dp))
+          Text(
+            text = "Select all",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f),
+          )
+        }
+        HorizontalDivider(modifier = Modifier.padding(start = 56.dp))
+      }
+    }
     items(sources.sortedByDescending { it.isTree }, key = { it.uri }) { source ->
+      val included = source.uri !in excludedUris
       DocumentSourceRow(
         source = source,
         documentCount = countsBySource[source.uri] ?: 0,
+        included = included,
+        onToggle = { viewModel.toggleDocumentSourceExcluded(source.uri) },
         onRemove = { pendingRemoval = source },
       )
       HorizontalDivider(modifier = Modifier.padding(start = 56.dp))
@@ -498,29 +570,42 @@ private fun DocumentSourcesTab(viewModel: MediaSearchViewModel) {
 private fun DocumentSourceRow(
   source: DocumentSource,
   documentCount: Int,
+  included: Boolean,
+  onToggle: () -> Unit,
   onRemove: () -> Unit,
 ) {
   Row(
-    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+    modifier =
+      Modifier.fillMaxWidth()
+        .clickable(onClick = onToggle)
+        .padding(horizontal = 12.dp, vertical = 6.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
+    Checkbox(checked = included, onCheckedChange = { onToggle() })
     Icon(
       imageVector = if (source.isTree) Icons.Default.Folder else Icons.Default.Description,
       contentDescription = null,
       tint = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.size(24.dp),
+      modifier = Modifier.size(SOURCE_ROW_ICON_SIZE),
     )
-    Spacer(modifier = Modifier.width(16.dp))
+    Spacer(modifier = Modifier.width(10.dp))
     Column(modifier = Modifier.weight(1f)) {
       Text(
         text = source.displayName,
         style = MaterialTheme.typography.bodyMedium,
         fontWeight = FontWeight.Medium,
+        color =
+          if (included) MaterialTheme.colorScheme.onSurface
+          else MaterialTheme.colorScheme.onSurfaceVariant,
       )
       Text(
         text =
-          "${if (source.isTree) "Folder" else "File"} · " +
-            "$documentCount document${if (documentCount == 1) "" else "s"}",
+          if (!included) {
+            "${if (source.isTree) "Folder" else "File"} · not indexed"
+          } else {
+            "${if (source.isTree) "Folder" else "File"} · " +
+              "$documentCount document${if (documentCount == 1) "" else "s"}"
+          },
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )

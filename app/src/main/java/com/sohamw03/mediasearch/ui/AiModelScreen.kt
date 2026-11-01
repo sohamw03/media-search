@@ -17,8 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material3.AlertDialog
@@ -62,7 +61,6 @@ fun AiModelScreen(
   viewModel: MediaSearchViewModel,
   indexedCount: Int,
   onDismiss: () -> Unit,
-  onOpenDrawer: () -> Unit,
 ) {
   val status by viewModel.modelStatus.collectAsState()
   val accelerator = viewModel.defaultAccelerator
@@ -82,13 +80,8 @@ fun AiModelScreen(
           }
         },
         navigationIcon = {
-          IconButton(onClick = onOpenDrawer) {
-            Icon(Icons.Default.Menu, contentDescription = "Open navigation menu")
-          }
-        },
-        actions = {
           IconButton(onClick = onDismiss) {
-            Icon(Icons.Default.Close, contentDescription = "Close")
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
           }
         },
       )

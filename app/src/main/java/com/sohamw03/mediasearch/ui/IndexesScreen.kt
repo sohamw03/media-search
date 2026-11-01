@@ -19,10 +19,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.PhotoLibrary
@@ -77,7 +76,6 @@ private enum class IndexMaintenanceAction {
 fun IndexesScreen(
   viewModel: MediaSearchViewModel,
   onDismiss: () -> Unit,
-  onOpenDrawer: () -> Unit,
   onExport: () -> Unit,
 ) {
   val versions by viewModel.indexVersions.collectAsState()
@@ -103,13 +101,8 @@ fun IndexesScreen(
           Text("Indexes", fontWeight = FontWeight.Bold)
         },
         navigationIcon = {
-          IconButton(onClick = onOpenDrawer) {
-            Icon(Icons.Default.Menu, contentDescription = "Open navigation menu")
-          }
-        },
-        actions = {
           IconButton(onClick = onDismiss) {
-            Icon(Icons.Default.Close, contentDescription = "Close")
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
           }
         },
       )

@@ -217,7 +217,34 @@ constructor(
     val mediaIds = allAssets.map { it.id }
     val documentIds = allDocuments.map { it.id }
     val allIds = mediaIds + documentIds
-    val indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
+    var indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
+    // Files deleted outside the app never pass through the in-app removal paths, so their vectors
+    // used to stay in the store forever: search kept returning them and the Indexes page kept their
+    // count. Reconcile at the start of every run, but only against sources that were actually read
+    // completely; a failed enumeration must not look like a deleted library.
+    val missingAssetIds =
+      missingRecordAssetIds(
+        recordIds = indexedSet,
+        mediaIds = mediaIds.toSet(),
+        documentIds = documentIds.toSet(),
+        // An empty media library is far more likely to be a failed MediaStore query than a user who
+        // deleted every photo; leave the vectors alone and let a later readable run decide.
+        pruneMedia = mediaLibraryReadable && mediaIds.isNotEmpty(),
+        pruneDocuments = documentLoad.allSourcesReadable,
+      )
+    if (missingAssetIds.isNotEmpty()) {
+      val removedRecords = semanticRetrievalService.deleteRecordsForAssets(missingAssetIds)
+      if (removedRecords > 0) {
+        // The rows are gone, so their edit-detection metadata and failure entries are meaningless.
+        DocumentIndexMetaStore.remove(applicationContext, missingAssetIds)
+        forgetUnavailableIds(applicationContext, missingAssetIds)
+        Log.d(
+          TAG,
+          "Pruned $removedRecords record(s) for ${missingAssetIds.size} file(s) deleted outside the app",
+        )
+      }
+      indexedSet = indexedSet.filterNotTo(HashSet()) { recordBaseAssetId(it) in missingAssetIds }
+    }
     // ID membership alone treated an edited file as done forever. Compare the timestamp/size the
     // file had when it was embedded against what the provider reports now (documents keep it in
     // DocumentIndexMetaStore; media uses a compact TSV beside the index).
