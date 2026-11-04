@@ -1,6 +1,10 @@
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -57,6 +61,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,11 +93,22 @@ import androidx.media3.ui.PlayerView
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private const val VIEWER_MAX_SCALE = 6f
 private const val VIEWER_ZOOMED_THRESHOLD = 1.01f
 private const val VIEWER_FULL_IMAGE_DIMENSION = 2048
+
+/** Neighbour preload size; full size stays reserved for the page being viewed. */
+private const val VIEWER_PRELOAD_DIMENSION = 1024
+
+private val VIEWER_ZOOM_SPEC =
+  spring<Float>(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
+private val VIEWER_PAN_SPEC =
+  spring<Offset>(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
 
 /**
  * Fullscreen media viewer: swipes horizontally through [assets] like a carousel, pinch-zooms or
@@ -132,6 +148,25 @@ fun MediaViewerScreen(
       photoLibraryService = photoLibraryService,
     )
     return
+  }
+
+  // Warm neighbouring photos only; videos and audio load their poster/artwork on arrival.
+  LaunchedEffect(pagerState.settledPage, assets) {
+    val current = pagerState.settledPage
+    for (index in (current - 1)..(current + 1)) {
+      if (index == current) continue
+      val asset = assets.getOrNull(index) ?: continue
+      if (asset.isVideo || asset.isAudio) continue
+      launch {
+        try {
+          photoLibraryService.loadBitmap(asset, targetDimension = VIEWER_PRELOAD_DIMENSION)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Throwable) {
+          // A failed neighbour preload must not close the viewer.
+        }
+      }
+    }
   }
 
   // The video player's stock controller and the audio page's transport controls both dock at the
@@ -388,9 +423,17 @@ private fun ImagePage(
   photoLibraryService: PhotoLibraryService,
   onTap: () -> Unit,
 ) {
-  var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(null) }
+  val initialBitmap =
+    remember(asset.id) {
+      photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
+        ?: photoLibraryService.getCachedBitmap(asset, VIEWER_PRELOAD_DIMENSION)
+    }
+  var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(initialBitmap) }
   LaunchedEffect(asset.id) {
-    bitmap = photoLibraryService.loadBitmap(asset, targetDimension = VIEWER_FULL_IMAGE_DIMENSION)
+    bitmap =
+      photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
+        ?: photoLibraryService.loadBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
+        ?: bitmap
   }
   val loaded = bitmap
   if (loaded == null) {
@@ -398,7 +441,7 @@ private fun ImagePage(
       CircularProgressIndicator(color = Color.White)
     }
   } else {
-    ZoomableImage(bitmap = loaded, onTap = onTap)
+    ZoomableImage(bitmap = loaded, assetId = asset.id, onTap = onTap)
   }
 }
 
@@ -410,6 +453,31 @@ private fun VideoPage(
   photoLibraryService: PhotoLibraryService,
   bottomInsetPx: Int,
 ) {
+  var failed by remember(asset.id) { mutableStateOf(false) }
+
+  LaunchedEffect(isCurrentPage, asset.id) {
+    if (isCurrentPage) failed = false
+  }
+  if (isCurrentPage) {
+    DisposableEffect(player, asset.id) {
+      val listener =
+        object : Player.Listener {
+          override fun onPlayerError(error: PlaybackException) {
+            if (player.currentMediaItem?.localConfiguration?.uri == asset.contentUri) {
+              failed = true
+            }
+          }
+
+          override fun onPlaybackStateChanged(playbackState: Int) {
+            // A retry that starts playing again should clear the message.
+            if (playbackState == Player.STATE_READY) failed = false
+          }
+        }
+      player.addListener(listener)
+      onDispose { player.removeListener(listener) }
+    }
+  }
+
   Box(
     modifier =
       Modifier.fillMaxSize().padding(bottom = with(LocalDensity.current) { bottomInsetPx.toDp() }),
@@ -429,6 +497,20 @@ private fun VideoPage(
     } else {
       // Off-screen pages show the video's poster frame until they become current.
       VideoPoster(asset = asset, photoLibraryService = photoLibraryService)
+    }
+    if (failed) {
+      // PlayerView only shows its own error text when a provider is installed; match the audio
+      // controls instead and leave "Open with" in the top chrome as the escape hatch.
+      Text(
+        text = "This file can't be played.",
+        color = MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.bodySmall,
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .padding(start = 16.dp, end = 16.dp, bottom = 72.dp)
+            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+      )
     }
   }
 }
@@ -657,18 +739,58 @@ private fun AudioTransportControls(player: ExoPlayer, modifier: Modifier = Modif
  * drags are only consumed while zoomed so the pager keeps its horizontal swipe at scale 1.
  */
 @Composable
-private fun ZoomableImage(bitmap: Bitmap, onTap: () -> Unit) {
-  var scale by remember(bitmap) { mutableFloatStateOf(1f) }
-  var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
+private fun ZoomableImage(bitmap: Bitmap, assetId: String, onTap: () -> Unit) {
+  var scale by remember(assetId) { mutableFloatStateOf(1f) }
+  var offset by remember(assetId) { mutableStateOf(Offset.Zero) }
+  var zoomed by remember(assetId) { mutableStateOf(false) }
+  val scope = rememberCoroutineScope()
+  var zoomAnimation by remember(assetId) { mutableStateOf<Job?>(null) }
   var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+  fun animateZoom() {
+    zoomAnimation?.cancel()
+    zoomAnimation =
+      scope.launch {
+        if (zoomed) {
+          zoomed = false
+          launch {
+            animate(
+              initialValue = scale,
+              targetValue = 1f,
+              animationSpec = VIEWER_ZOOM_SPEC,
+            ) { value, _ ->
+              scale = value
+            }
+          }
+          animate(
+            typeConverter = Offset.VectorConverter,
+            initialValue = offset,
+            targetValue = Offset.Zero,
+            animationSpec = VIEWER_PAN_SPEC,
+          ) { value, _ ->
+            offset = value
+          }
+        } else {
+          zoomed = true
+          animate(
+            initialValue = scale,
+            targetValue = 2.5f,
+            animationSpec = VIEWER_ZOOM_SPEC,
+          ) { value, _ ->
+            scale = value
+          }
+        }
+      }
+  }
 
   Box(
     modifier =
       Modifier.fillMaxSize()
         .onSizeChanged { containerSize = it }
-        .pointerInput(bitmap) {
+        .pointerInput(assetId) {
           awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)
+            zoomAnimation?.cancel()
             while (true) {
               val event = awaitPointerEvent()
               if (event.changes.none { it.pressed }) break
@@ -680,6 +802,7 @@ private fun ZoomableImage(bitmap: Bitmap, onTap: () -> Unit) {
                 val maxX = containerSize.width * (targetScale - 1f) / 2f
                 val maxY = containerSize.height * (targetScale - 1f) / 2f
                 scale = targetScale
+                zoomed = targetScale > VIEWER_ZOOMED_THRESHOLD
                 offset =
                   Offset(
                     x = (offset.x + pan.x).coerceIn(-maxX, maxX),
@@ -690,17 +813,10 @@ private fun ZoomableImage(bitmap: Bitmap, onTap: () -> Unit) {
             }
           }
         }
-        .pointerInput(bitmap) {
+        .pointerInput(assetId) {
           detectTapGestures(
             onTap = { onTap() },
-            onDoubleTap = {
-              if (scale > VIEWER_ZOOMED_THRESHOLD) {
-                scale = 1f
-                offset = Offset.Zero
-              } else {
-                scale = 2.5f
-              }
-            },
+            onDoubleTap = { animateZoom() },
           )
         }
   ) {

@@ -54,6 +54,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -413,6 +416,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private var serviceCreationJob: Job? = null
   private var indexedIdsCollectJob: Job? = null
 
+  /** Asset/document IDs covered by the index, with audio-window and keyframe rows folded away. */
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
 
@@ -442,7 +446,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         retrievalService = service
         indexedIdsCollectJob?.cancel()
         indexedIdsCollectJob =
-          viewModelScope.launch { service.indexedIds.collect { _indexedIds.value = it } }
+          viewModelScope.launch {
+            service.indexedIds
+              .map { records ->
+                records.mapTo(HashSet(records.size)) { recordBaseAssetId(it) }
+              }
+              .distinctUntilChanged()
+              .flowOn(Dispatchers.Default)
+              .collect { _indexedIds.value = it }
+          }
         service.loadFromDatabase()
         _isIndexReady.value = true
         _indexStoreFallback.value = service.isUsingInMemoryStore
@@ -487,6 +499,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     seenWorkerRecentIds.clear()
   }
 
+  private suspend fun SemanticRetrievalService.readAssetIdentifiers(): Set<String> =
+    fetchRecordIdentifiers().mapTo(HashSet()) { recordBaseAssetId(it) }
+
   /**
    * Opens a brand-new retrieval service and reads the record IDs it can see. A service whose store
    * failed to open can quietly report nothing, so when the first read comes back empty the whole
@@ -500,12 +515,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     shutdownRetrievalService()
     ensureRetrievalService()
     var service = awaitRetrievalService()
-    var identifiers = service?.fetchRecordIdentifiers() ?: emptySet()
+    var identifiers = service?.readAssetIdentifiers() ?: emptySet()
     if (service != null && identifiers.isEmpty()) {
       shutdownRetrievalService()
       ensureRetrievalService()
       service = awaitRetrievalService()
-      identifiers = service?.fetchRecordIdentifiers() ?: emptySet()
+      identifiers = service?.readAssetIdentifiers() ?: emptySet()
     }
     return service to identifiers
   }
@@ -597,6 +612,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       // asks for counts or search results.
       pruneMissingRecordsIfPossible()
       refreshUnavailableIds()
+      refreshIndexVersions()
       reloadDocumentLibrary()
       if (succeeded) {
         startIndexingIfNeeded()
@@ -862,7 +878,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Re-reads the index catalog (the active index plus the parked ones) with live stats. */
   fun refreshIndexVersions() {
     viewModelScope.launch {
-      val activeRecordCount = if (_isIndexReady.value) _indexedIds.value.size else null
+      // The catalog counts stored rows, not assets.
+      val activeRecordCount =
+        if (_isIndexReady.value) retrievalService?.getIndexedRecordCount() else null
       val snapshot = IndexCatalog.read(getApplication<Application>(), activeRecordCount)
       _indexVersions.value = snapshot.versions
       _activeIndexVersionId.value = snapshot.activeId
@@ -993,15 +1011,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                       "The index file was installed, but the embedding model isn't downloaded " +
                         "yet. Download the model, then import again if search stays empty."
                     )
-                } else if (identifiers.isNotEmpty()) {
-                  _indexImportStatus.value = IndexImportStatus.Success(identifiers.size)
                 } else {
-                  _indexImportStatus.value =
-                    IndexImportStatus.Failure(
-                      "The index file was installed, but the app could not read any records " +
-                        "from it. It may have been copied incompletely - send the file again and " +
-                        "import it once more."
-                    )
+                  if (identifiers.isNotEmpty()) {
+                    _indexImportStatus.value = IndexImportStatus.Success(identifiers.size)
+                  } else {
+                    _indexImportStatus.value =
+                      IndexImportStatus.Failure(
+                        "The index file was installed, but the app could not read any records " +
+                          "from it. It may have been copied incompletely - send the file again " +
+                          "and import it once more."
+                      )
+                  }
                 }
               }
               is IndexImporter.ImportResult.Failure -> {

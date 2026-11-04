@@ -1315,7 +1315,7 @@ private fun MediaSearchHomeContent(
           Text(
             when (status) {
               is IndexImportStatus.Success ->
-                "${status.recordCount} searchable records are ready and this index is now " +
+                "${status.recordCount} searchable items are ready and this index is now " +
                   "active. Indexing continues in the background for anything it doesn't cover."
               is IndexImportStatus.Failure -> status.message
             }

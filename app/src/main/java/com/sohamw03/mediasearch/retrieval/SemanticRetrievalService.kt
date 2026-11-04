@@ -22,12 +22,15 @@ import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
 import com.sohamw03.mediasearch.indexing.recordBaseAssetId
+import com.sohamw03.mediasearch.photolibrary.AudioWindow
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -217,6 +220,9 @@ open class SemanticRetrievalService(
     /** Batch size for key-value reads when loading the in-memory embedding index. */
     private const val MEMORY_INDEX_FETCH_BATCH_SIZE = 256
 
+    /** Recent text queries are reused; a backspace-and-retype otherwise re-runs the model. */
+    private const val QUERY_EMBEDDING_CACHE_SIZE = 32
+
     /**
      * Upper bound on in-memory records (~150 MiB of 768-d float vectors) so an unusually huge
      * imported database cannot exhaust the JVM heap.
@@ -331,8 +337,14 @@ open class SemanticRetrievalService(
       }
   }
 
+  /** Raw record IDs; audio keeps one per window rather than one per asset. */
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
+
+  /** Recent query embeddings, in access order. The arrays stay read-only after creation. */
+  private val textEmbeddingCache =
+    LinkedHashMap<String, FloatArray>(QUERY_EMBEDDING_CACHE_SIZE, 0.75f, true)
+  private val textEmbeddingCacheLock = Any()
 
   /** Guards the one-time load performed by [ensureIndexLoaded]. */
   private val loadMutex = Mutex()
@@ -408,7 +420,7 @@ open class SemanticRetrievalService(
       } else {
         _indexedIds.update { it + ids }
       }
-      Log.d(TAG, "Loaded ${ids.size} vector records from database: $databaseName")
+      Log.d(TAG, "Loaded ${ids.size} vector record(s) from database: $databaseName")
     } catch (e: Exception) {
       Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}")
     }
@@ -427,10 +439,10 @@ open class SemanticRetrievalService(
     _indexedIds.update { it + idSet }
   }
 
-  fun isRecordIndexed(id: String): Boolean = _indexedIds.value.contains(id)
-
+  /** Raw stored record count, including per-window and keyframe rows. */
   fun getIndexedRecordCount(): Int = _indexedIds.value.size
 
+  /** Raw record IDs as stored, including window/keyframe rows. */
   suspend fun fetchRecordIdentifiers(): Set<String> {
     ensureIndexLoaded()
     return withContext(ioDispatcher) { _indexedIds.value }
@@ -439,10 +451,17 @@ open class SemanticRetrievalService(
   suspend fun fetchRecord(id: String): SemanticRetrievalResult? {
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
-      if (id !in _indexedIds.value) return@withContext null
-      val record = vectorStore.get(listOf(id)).firstOrNull() ?: return@withContext null
+      // Audio has no asset-level row; fall back to its first window.
+      val firstWindowId = audioWindowRecordId(id, 0)
+      val recordId =
+        when {
+          id in _indexedIds.value -> id
+          firstWindowId in _indexedIds.value -> firstWindowId
+          else -> _indexedIds.value.firstOrNull { recordBaseAssetId(it) == id }
+        } ?: return@withContext null
+      val record = vectorStore.get(listOf(recordId)).firstOrNull() ?: return@withContext null
       SemanticRetrievalResult(
-        id = record.id,
+        id = id,
         embeddings = record.embeddings,
         metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
         similarityScore = null,
@@ -465,7 +484,9 @@ open class SemanticRetrievalService(
     withContext(ioDispatcher) {
       if (imageDataList.isEmpty()) return@withContext
       val taskParts: List<Part> = imageDataList.map { ImagePart(id.toUri(), it) }
-      upsertTaskParts(id, taskParts, metadata) { generateEmbeddingForImages(imageDataList) }
+      forgetMemoryRecords(setOf(id))
+      insertTaskParts(id, taskParts, metadata) { generateEmbeddingForImages(imageDataList) }
+      markIndexed(id)
     }
   }
 
@@ -484,25 +505,59 @@ open class SemanticRetrievalService(
     withContext(ioDispatcher) {
       if (parts.isEmpty()) return@withContext
       val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
+      forgetMemoryRecords(setOf(id))
       embeddingProvider.withMultimodalParts(parts) {
-        upsertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
+        insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
       }
+      markIndexed(id)
     }
   }
 
-  private fun upsertTaskParts(
+  /**
+   * Indexes one record per audio [window] so a short passage is not averaged away by the rest of
+   * the track. Failed inserts are rolled back and the IDs are returned in window order.
+   */
+  suspend fun addAudioWindowRecords(
+    assetId: String,
+    windows: List<AudioWindow>,
+    metadata: Map<String, String> = emptyMap(),
+  ): List<String> {
+    if (windows.isEmpty()) return emptyList()
+    ensureIndexLoaded()
+    return withContext(ioDispatcher) {
+      val ids = List(windows.size) { audioWindowRecordId(assetId, it) }
+      forgetMemoryRecords(ids.toSet())
+      try {
+        windows.forEachIndexed { index, window ->
+          // The embedder call is blocking; stop between windows when the worker is paused.
+          currentCoroutineContext().ensureActive()
+          val id = ids[index]
+          val parts = listOf(EmbedPart.Audio(window.samples))
+          val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
+          embeddingProvider.withMultimodalParts(parts) {
+            insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
+          }
+        }
+      } catch (t: Throwable) {
+        runCatching { deleteIdsBlocking(ids) }
+          .onFailure { Log.w(TAG, "Could not roll back audio windows for $assetId", it) }
+        throw t
+      }
+      _indexedIds.update { it + ids.toSet() }
+      ids
+    }
+  }
+
+  private fun insertTaskParts(
     id: String,
     taskParts: List<Part>,
     metadata: Map<String, String>,
     fallbackEmbedding: () -> FloatArray,
   ) {
     val encodedMetadata = encodeMetadataForStore(metadata)
-    // A re-embedded record must be re-fetched by the in-memory copy on the next query.
-    memoryRecordIds = memoryRecordIds - id
     val retriever = semanticRetriever
     if (retriever != null) {
       retriever.insertContent(id, taskParts, encodedMetadata)
-      _indexedIds.update { it + id }
       return
     }
     val embedding = fallbackEmbedding()
@@ -516,8 +571,14 @@ open class SemanticRetrievalService(
         /* childIds= */ null,
       )
     vectorStore.upsert(listOf(record))
+  }
+
+  private fun markIndexed(id: String) {
     _indexedIds.update { it + id }
   }
+
+  private fun audioWindowRecordId(assetId: String, windowIndex: Int): String =
+    "$assetId/$windowIndex"
 
   /**
    * Whether the configured embedder's model can consume audio input, or null when that cannot be
@@ -561,7 +622,7 @@ open class SemanticRetrievalService(
    * Deletes every record that belongs to any of [assetIds] and returns how many rows were removed.
    *
    * A record belongs to an asset when its ID is the asset ID itself or extends it - indexer-made
-   * child rows such as keyframe parts are named `<assetId>_part_<n>`, and future windowed records
+   * child rows such as keyframe parts are named `<assetId>_part_<n>`, and windowed audio records
    * are namespaced as `<assetId>/<window>`. The matches are collected in one pass over
    * [indexedIds] and deleted in batches, so clearing a whole excluded folder costs a handful of
    * store operations instead of two per asset.
@@ -714,12 +775,11 @@ open class SemanticRetrievalService(
         val denominator = queryNormRoot * sqrt(norm)
         scores[i] = if (denominator > 0f) dot / denominator else 0f
       }
-      records.indices
-        .sortedByDescending { scores[it] }
-        .take(limit)
+      // Keep the best-scoring row per asset; otherwise one long track's windows fill the page.
+      bestRecordIndexPerAsset(scores, limit) { index -> recordBaseAssetId(records[index].id) }
         .map { index ->
           SemanticRetrievalResult(
-            id = records[index].id,
+            id = recordBaseAssetId(records[index].id),
             embeddings = FloatArray(0),
             metadata = emptyMap(),
             similarityScore = scores[index],
@@ -785,13 +845,14 @@ open class SemanticRetrievalService(
         .map { record ->
           val emb = record.embeddings
           SemanticRetrievalResult(
-            id = record.id,
+            id = recordBaseAssetId(record.id),
             embeddings = emb,
             metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
             similarityScore = if (emb.isNotEmpty()) cosineSimilarity(queryVec, emb) else null,
           )
         }
-        .distinctBy { it.id }
+        .groupBy { it.id }
+        .mapNotNull { (_, hits) -> hits.maxByOrNull { it.similarityScore ?: 0f } }
         .sortedByDescending { it.similarityScore ?: 0f }
         .also {
           Log.d(
@@ -891,11 +952,20 @@ open class SemanticRetrievalService(
   }
 
   private fun generateEmbeddingForText(text: String): FloatArray {
+    synchronized(textEmbeddingCacheLock) { textEmbeddingCache[text] }?.let { return it }
     val embedder = checkNotNull(onDeviceEmbedder) { "On-device embedder is not configured." }
     check(embedder.isAvailable()) { "On-device embedder is not available on device." }
-    return checkNotNull(embedder.generateTextEmbedding(text)) {
-      "On-device embedder failed to generate text embedding"
+    val embedding =
+      checkNotNull(embedder.generateTextEmbedding(text)) {
+        "On-device embedder failed to generate text embedding"
+      }
+    synchronized(textEmbeddingCacheLock) {
+      textEmbeddingCache[text] = embedding
+      if (textEmbeddingCache.size > QUERY_EMBEDDING_CACHE_SIZE) {
+        textEmbeddingCache.remove(textEmbeddingCache.keys.first())
+      }
     }
+    return embedding
   }
 
   override fun close() {
@@ -904,6 +974,7 @@ open class SemanticRetrievalService(
     // Release the embedding copies promptly; a rebuilt service loads its own.
     memoryRecords = emptyList()
     memoryRecordIds = emptySet()
+    synchronized(textEmbeddingCacheLock) { textEmbeddingCache.clear() }
     try {
       semanticRetriever?.close()
     } catch (e: Exception) {

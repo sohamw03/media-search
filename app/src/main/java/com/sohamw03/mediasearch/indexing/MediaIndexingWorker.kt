@@ -217,14 +217,17 @@ constructor(
     val mediaIds = allAssets.map { it.id }
     val documentIds = allDocuments.map { it.id }
     val allIds = mediaIds + documentIds
-    var indexedSet = semanticRetrievalService.fetchRecordIdentifiers()
+    val indexedRecords = semanticRetrievalService.fetchRecordIdentifiers()
+    // Windowed audio keeps one row per window; the reconcile pass still works on raw rows.
+    var indexedAssetIds: Set<String> =
+      indexedRecords.mapTo(HashSet()) { recordBaseAssetId(it) }
     // Files deleted outside the app never pass through the in-app removal paths, so their vectors
     // used to stay in the store forever: search kept returning them and the Indexes page kept their
     // count. Reconcile at the start of every run, but only against sources that were actually read
     // completely; a failed enumeration must not look like a deleted library.
     val missingAssetIds =
       missingRecordAssetIds(
-        recordIds = indexedSet,
+        recordIds = indexedRecords,
         mediaIds = mediaIds.toSet(),
         documentIds = documentIds.toSet(),
         // An empty media library is far more likely to be a failed MediaStore query than a user who
@@ -243,7 +246,7 @@ constructor(
           "Pruned $removedRecords record(s) for ${missingAssetIds.size} file(s) deleted outside the app",
         )
       }
-      indexedSet = indexedSet.filterNotTo(HashSet()) { recordBaseAssetId(it) in missingAssetIds }
+      indexedAssetIds = indexedAssetIds - missingAssetIds
     }
     // ID membership alone treated an edited file as done forever. Compare the timestamp/size the
     // file had when it was embedded against what the provider reports now (documents keep it in
@@ -252,7 +255,8 @@ constructor(
     // Documents indexed before edit detection existed have vectors but no fingerprint. Record
     // their current metadata once so later edits are noticed; re-embedding all of them now would
     // be a needless full pass.
-    val missingDocumentMeta = allDocuments.filter { it.id in indexedSet && it.id !in documentMeta }
+    val missingDocumentMeta =
+      allDocuments.filter { it.id in indexedAssetIds && it.id !in documentMeta }
     if (missingDocumentMeta.isNotEmpty()) {
       DocumentIndexMetaStore.writeAll(
         applicationContext,
@@ -269,7 +273,7 @@ constructor(
       allDocuments
         .asSequence()
         .filter { document ->
-          if (document.id !in indexedSet) return@filter false
+          if (document.id !in indexedAssetIds) return@filter false
           val previous = documentMeta[document.id] ?: return@filter false
           previous.lastModified != document.lastModified || previous.sizeBytes != document.sizeBytes
         }
@@ -277,7 +281,7 @@ constructor(
         .toSet()
     var mediaFingerprints = MediaFingerprintStore.read(applicationContext)
     val missingMediaFingerprints =
-      allAssets.filter { it.id in indexedSet && it.id !in mediaFingerprints }
+      allAssets.filter { it.id in indexedAssetIds && it.id !in mediaFingerprints }
     if (missingMediaFingerprints.isNotEmpty()) {
       mediaFingerprints =
         mediaFingerprints +
@@ -288,7 +292,7 @@ constructor(
       allAssets
         .asSequence()
         .filter { asset ->
-          if (asset.id !in indexedSet) return@filter false
+          if (asset.id !in indexedAssetIds) return@filter false
           val previous = mediaFingerprints[asset.id] ?: return@filter false
           previous != asset.fingerprint
         }
@@ -304,10 +308,10 @@ constructor(
     // Files that already failed are skipped until the user explicitly retries them. Otherwise a
     // handful of unreadable files would start a worker (and load the embedding model) on every
     // launch. An ID that has since become indexed is dropped from the failure list.
-    runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - indexedSet
+    runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - indexedAssetIds
     val unindexedIds =
       allIds.filter {
-        (!indexedSet.contains(it) || it in changedIds) && it !in runPreviouslyUnavailable
+        (!indexedAssetIds.contains(it) || it in changedIds) && it !in runPreviouslyUnavailable
       }
     val totalCount = allIds.size
     var processedCount = allIds.size - unindexedIds.size
@@ -425,6 +429,7 @@ constructor(
 
       try {
         runAttemptedIds.add(id)
+        var indexedRecordIds = listOf(id)
         if (id.startsWith(DOCUMENT_ID_PREFIX)) {
           val document = documentById[id]
           if (document == null) {
@@ -473,17 +478,18 @@ constructor(
               publishProgress()
               continue
             }
-            semanticRetrievalService.addMultimodalRecord(
-              id = id,
-              parts = audio.windows.map { EmbedPart.Audio(it.samples) },
-              metadata =
-                mapOf(
-                  "displayName" to asset.displayName,
-                  "locationName" to "",
-                  "isVideo" to "false",
-                  "isAudio" to "true",
-                ),
-            )
+            indexedRecordIds =
+              semanticRetrievalService.addAudioWindowRecords(
+                assetId = id,
+                windows = audio.windows,
+                metadata =
+                  mapOf(
+                    "displayName" to asset.displayName,
+                    "locationName" to "",
+                    "isVideo" to "false",
+                    "isAudio" to "true",
+                  ),
+              )
           } else {
             val imageDataList = photoLibraryService.loadKeyframeImages(asset, targetDimension = 1024)
             if (imageDataList.isEmpty()) {
@@ -506,12 +512,13 @@ constructor(
           }
           runMediaFingerprintUpdates[asset.id] = asset.fingerprint
         }
+        recentIds.addAll(indexedRecordIds)
 
         processedCount++
         addedCount++
-        recentIds.add(id)
-        if (recentIds.size > MAX_RECENT_INDEXED_IDS) {
-          recentIds.removeAt(0)
+        val overflow = recentIds.size - MAX_RECENT_INDEXED_IDS
+        if (overflow > 0) {
+          recentIds.subList(0, overflow).clear()
         }
         publishProgress()
       } catch (e: Exception) {
@@ -686,8 +693,8 @@ constructor(
   companion object {
     private const val TAG = "MediaIndexingWork"
 
-    /** Maximum number of recently indexed photo IDs kept in progress updates for UI preview. */
-    private const val MAX_RECENT_INDEXED_IDS = 12
+    /** Maximum number of recent record IDs kept in progress updates for the UI. */
+    private const val MAX_RECENT_INDEXED_IDS = 64
 
     const val KEY_MODEL_PATH = "key_media_indexing_model_path"
     const val KEY_ACCELERATOR = "key_media_indexing_accelerator"

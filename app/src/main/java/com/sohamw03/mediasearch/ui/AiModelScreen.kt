@@ -115,7 +115,7 @@ fun AiModelScreen(
             DetailRow("Embedding size", "${ModelProvider.EMBEDDING_DIMENSION} dimensions")
             DetailRow("Max input tokens", "${ModelProvider.DEFAULT_MAX_INPUT_SEQUENCE_LENGTH}")
             DetailRow("Vision tokens / image", "${ModelProvider.DEFAULT_VISION_TOKEN_BUDGET}")
-            DetailRow("Indexed records", formatCount(indexedCount), showDivider = false)
+            DetailRow("Indexed items", formatCount(indexedCount), showDivider = false)
           }
         }
       }

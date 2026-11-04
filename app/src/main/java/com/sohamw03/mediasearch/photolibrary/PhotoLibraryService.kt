@@ -20,13 +20,8 @@ import com.sohamw03.mediasearch.common.ImageUtils
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.roundToInt
-import kotlin.math.sign
-import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.job
@@ -40,48 +35,11 @@ private const val MAX_CONCURRENT_THUMBNAIL_DECODES = 4
 private const val PREFS_NAME = "media_search_library_prefs"
 private const val KEY_REMOVED_ASSET_IDS = "removed_asset_ids"
 private const val KEY_EXCLUDED_BUCKET_IDS = "excluded_bucket_ids"
-private const val COLUMN_BUCKET_ID = "bucket_id"
 private const val COLUMN_BUCKET_DISPLAY_NAME = "bucket_display_name"
-/** Duration (minutes) at which a video's keyframe count curve reaches half of its headroom. */
-private const val KEYFRAME_COUNT_HALF_SATURATION_MINUTES = 12.0
-/** Fewest keyframes sampled from a video with a known duration. */
-private const val MIN_VIDEO_KEYFRAMES = 3
-/** Most keyframes sampled from any single video. */
-private const val MAX_VIDEO_KEYFRAMES = 14
-
-/**
- * Length of one audio window handed to the embedder. The model consumes roughly 25 tokens per
- * second of 16 kHz mono audio inside a 256 token signature, so an eight second window (~208
- * tokens including its markers) is the longest window that reliably fits a single embedding call.
- */
-private const val AUDIO_WINDOW_MS = 8_000L
 
 /** Shown for audio the platform cannot decode, so the drawer can explain why retrying won't help. */
 private const val UNREADABLE_AUDIO_REASON =
   "No readable audio track (the device decoder can't open this container)"
-/** Audio up to this length uses the covering plan instead of the sparser sampled one. */
-private const val AUDIO_FULL_COVERAGE_MAX_MS = 5 * 60_000L
-/**
- * Most windows embedded from a track in the covering plan. Shorter tracks whose full-coverage
- * count fits are tiled end to end; longer ones up to [AUDIO_FULL_COVERAGE_MAX_MS] spread this
- * many windows evenly instead, roughly halving the model calls of a typical song.
- */
-private const val MAX_AUDIO_COVERAGE_WINDOWS = 16
-/** RMS (16-bit scale) below which a window counts as silence and is dropped. */
-private const val AUDIO_SILENCE_RMS = 100.0
-
-/** MediaStore media types the library reads: images, videos, and audio. */
-private val MEDIA_TYPE_ARGS =
-  arrayOf(
-    MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-    MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-    MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO.toString(),
-  )
-
-/** Selection matching exactly the media types in [MEDIA_TYPE_ARGS]. */
-private val MEDIA_TYPE_SELECTION =
-  "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ? OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?" +
-    " OR ${MediaStore.Files.FileColumns.MEDIA_TYPE} = ?"
 
 data class PhotoAsset(
   val id: String,
@@ -170,10 +128,10 @@ interface PhotoLibraryService {
    * Loads the audio windows to embed for [asset], as 16 kHz mono PCM.
    *
    * Tracks up to five minutes get their windows spread evenly with a budget of
-   * [MAX_AUDIO_COVERAGE_WINDOWS] windows, so shorter tracks are still covered end to end at
-   * eight second steps; longer ones are sampled with a handful of windows. Near-silent windows
-   * are dropped, so the result may be shorter than the plan and is empty when nothing audible
-   * could be decoded.
+   * [MediaWindowPlanner.MAX_AUDIO_COVERAGE_WINDOWS] windows, so shorter tracks are still covered
+   * end to end at eight second steps; longer ones are sampled with a handful of windows.
+   * Near-silent windows are dropped, so the result may be shorter than the plan and is empty when
+   * nothing audible could be decoded.
    */
   suspend fun loadAudioWindows(asset: PhotoAsset): AudioLoadResult = AudioLoadResult()
 
@@ -362,9 +320,7 @@ class DefaultPhotoLibraryService(
     withContext(ioDispatcher) {
       if (bucketIds.isEmpty()) return@withContext emptyList()
       val ids = mutableListOf<String>()
-      val placeholders = bucketIds.joinToString(",") { "?" }
-      val selection = "$MEDIA_TYPE_SELECTION AND $COLUMN_BUCKET_ID IN ($placeholders)"
-      val selectionArgs = MEDIA_TYPE_ARGS + bucketIds.toList()
+      val (selection, selectionArgs) = bucketMediaQuery(bucketIds)
       try {
         context.contentResolver
           .query(
@@ -1104,11 +1060,20 @@ class DefaultPhotoLibraryService(
 
   override suspend fun loadKeyframes(asset: PhotoAsset, targetDimension: Int): List<Bitmap> =
     withContext(ioDispatcher) {
-      if (asset.isVideo) {
-        extractVideoKeyframes(asset, targetDimension)
-      } else {
-        loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
+      if (!asset.isVideo) {
+        return@withContext loadBitmap(asset, targetDimension)?.let { listOf(it) } ?: emptyList()
       }
+      val frames = ArrayList<Bitmap>()
+      try {
+        extractVideoKeyframes(asset, targetDimension) { frames += it }
+      } catch (t: Throwable) {
+        frames.forEach { it.recycle() }
+        throw t
+      }
+      if (targetDimension > 0) {
+        frames.firstOrNull()?.let { bitmapLruCache.put("${asset.id}_$targetDimension", it) }
+      }
+      frames
     }
 
   override suspend fun loadKeyframeImages(
@@ -1121,9 +1086,10 @@ class DefaultPhotoLibraryService(
         val bitmap = loadBitmap(asset, targetDimension) ?: return@withContext emptyList()
         return@withContext listOf(ImageUtils.encodeTga(bitmap))
       }
-      val frames = extractVideoKeyframes(asset, targetDimension, cacheFirstFrame = false)
-      val images = ArrayList<ByteArray>(frames.size)
-      for (frame in frames) {
+      // Encode and release each frame before decoding the next; only the TGA buffers need to
+      // survive for the embedder.
+      val images = ArrayList<ByteArray>()
+      extractVideoKeyframes(asset, targetDimension) { frame ->
         try {
           images += ImageUtils.encodeTga(frame)
         } finally {
@@ -1133,13 +1099,19 @@ class DefaultPhotoLibraryService(
       images
     }
 
+  /**
+   * Streams sampled keyframes to [onFrame], holding only the frame being compared with the next.
+   * The callback owns and recycles each frame.
+   */
   private suspend fun extractVideoKeyframes(
     asset: PhotoAsset,
     targetDimension: Int = 1024,
-    cacheFirstFrame: Boolean = true,
-  ): List<Bitmap> =
+    onFrame: suspend (Bitmap) -> Unit,
+  ): Unit =
     withContext(ioDispatcher) {
       val retriever = MediaMetadataRetriever()
+      var pending: Bitmap? = null
+      var emitted = 0
       try {
         if (
           asset.contentUri.scheme == "file" || asset.contentUri.toString().startsWith("file://")
@@ -1153,38 +1125,47 @@ class DefaultPhotoLibraryService(
         val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
         val durationMs = durationStr?.toLongOrNull() ?: (asset.durationMs ?: 0L)
 
-        val keyframes = mutableListOf<Bitmap>()
-        if (durationMs <= 0L) {
-          // Unknown duration: fall back to a single opening frame.
-          retriever.frameAtTime(0L, targetDimension)?.let { keyframes.add(it) }
-        } else {
-          val frameCount = keyframeCountFor(durationMs)
-          for (index in 0 until frameCount) {
-            val timeUs = keyframeTimeUs(index, frameCount, durationMs)
-            val frame = retriever.frameAtTime(timeUs, targetDimension) ?: continue
-            // OPTION_CLOSEST_SYNC can return the same frame for nearby times; skip consecutive
-            // duplicates, which also collapses videos showing a single static frame.
-            if (keyframes.lastOrNull()?.sameAs(frame) != true) {
-              keyframes.add(frame)
-            }
+        // Hold one frame back so a run of identical frames is collapsed to one.
+        suspend fun emit(frame: Bitmap) {
+          val previous = pending
+          if (previous != null && previous.sameAs(frame)) {
+            frame.recycle()
+            return
           }
-          Log.d(TAG, "Extracted ${keyframes.size}/$frameCount keyframes for video ${asset.id}")
+          pending = frame
+          emitted++
+          previous?.let { onFrame(it) }
         }
-        if (targetDimension > 0 && cacheFirstFrame) {
-          keyframes.firstOrNull()?.let { bitmapLruCache.put("${asset.id}_$targetDimension", it) }
+
+        if (durationMs <= 0L) {
+          retriever.frameAtTime(0L, targetDimension)?.let { emit(it) }
+        } else {
+          val frameCount = MediaWindowPlanner.keyframeCountFor(durationMs)
+          for (index in 0 until frameCount) {
+            val timeUs = MediaWindowPlanner.keyframeTimeUs(index, frameCount, durationMs)
+            retriever.frameAtTime(timeUs, targetDimension)?.let { emit(it) }
+          }
+          Log.d(TAG, "Extracted $emitted/$frameCount keyframes for video ${asset.id}")
         }
-        keyframes
+        pending?.let { onFrame(it); pending = null }
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
         Log.e(
           TAG,
           "Error extracting keyframes from video ${asset.id}: ${e.javaClass.simpleName}: ${e.message}",
         )
-        val fallback = loadBitmap(asset, targetDimension) ?: return@withContext emptyList()
-        // loadBitmap caches what it decodes; when the caller recycles the frames it must get its
-        // own copy instead of the shared cache entry.
-        val owned = if (cacheFirstFrame) fallback else fallback.copy(Bitmap.Config.ARGB_8888, false)
-        owned?.let { listOf(it) } ?: emptyList()
+        pending?.recycle()
+        pending = null
+        if (emitted == 0) {
+          // Only substitute an opening frame when the extractor produced nothing; mixing a
+          // fallback into an already-delivered sequence would misrepresent the clip.
+          loadBitmap(asset, targetDimension)?.copy(Bitmap.Config.ARGB_8888, false)?.let {
+            onFrame(it)
+          }
+        }
       } finally {
+        pending?.recycle()
         try {
           retriever.release()
         } catch (e: Exception) {
@@ -1192,46 +1173,6 @@ class DefaultPhotoLibraryService(
         }
       }
     }
-
-  /**
-   * Returns how many keyframes to sample from a video of [durationMs]: a smooth saturating curve
-   * that yields [MIN_VIDEO_KEYFRAMES] for very short clips, about 5 for a 2-minute video, and
-   * approaches [MAX_VIDEO_KEYFRAMES] for very long ones.
-   */
-  private fun keyframeCountFor(durationMs: Long): Int {
-    val minutes = durationMs / 60_000.0
-    val target =
-      MIN_VIDEO_KEYFRAMES +
-        (MAX_VIDEO_KEYFRAMES - MIN_VIDEO_KEYFRAMES) * minutes /
-          (minutes + KEYFRAME_COUNT_HALF_SATURATION_MINUTES)
-    return target.roundToInt().coerceIn(MIN_VIDEO_KEYFRAMES, MAX_VIDEO_KEYFRAMES)
-  }
-
-  /**
-   * Timestamp (µs) of the keyframe at [index] out of [count] for a video of [durationMs].
-   *
-   * The first frame is pinned to the very start and the last to half a second before the end,
-   * matching the original sampling. The frames in between are spread across evenly spaced
-   * quantiles of the arcsine distribution, whose U-shaped density clusters them toward both ends
-   * of the video (title cards, outros) instead of bridging the middle uniformly. The quantiles
-   * are additionally squeezed toward the ends by the square root of the distance from the middle,
-   * which compounds the edge bias so the second frame lands within the opening seconds and the
-   * frames keep crowding the head and tail.
-   */
-  private fun keyframeTimeUs(index: Int, count: Int, durationMs: Long): Long {
-    val durationUs = durationMs * 1000L
-    return when (index) {
-      0 -> 0L
-      count - 1 -> maxOf(0L, durationUs - 500_000L)
-      else -> {
-        val u = index.toDouble() / (count - 1)
-        val centered = 2.0 * u - 1.0
-        val squeezed = 0.5 + 0.5 * sign(centered) * sqrt(abs(centered))
-        val sine = sin(PI * squeezed / 2.0)
-        (durationUs * sine * sine).toLong()
-      }
-    }
-  }
 
   /** Extracts a frame near [timeUs], scaled to [targetDimension] pixels when positive. */
   private fun MediaMetadataRetriever.frameAtTime(timeUs: Long, targetDimension: Int): Bitmap? =
@@ -1251,8 +1192,9 @@ class DefaultPhotoLibraryService(
       // An unreadable duration is treated as a full-coverage plan: reads that reach past the real
       // end of the file simply come back empty.
       val durationMs =
-        resolveAudioDurationMs(asset).takeIf { it > 0 } ?: AUDIO_FULL_COVERAGE_MAX_MS
-      val plannedWindows = planAudioWindows(durationMs)
+        resolveAudioDurationMs(asset).takeIf { it > 0 }
+          ?: MediaWindowPlanner.AUDIO_FULL_COVERAGE_MAX_MS
+      val plannedWindows = MediaWindowPlanner.planAudioWindows(durationMs)
       if (plannedWindows.isEmpty()) return@withContext AudioLoadResult()
 
       // Some downloads are FLAC inside a fragmented MP4 that the platform extractor cannot even
@@ -1274,7 +1216,7 @@ class DefaultPhotoLibraryService(
         var silentCount = 0
         for ((startMs, endMs) in plannedWindows) {
           val samples = extractor.readWindow(startMs, endMs) ?: continue
-          if (isSilentAudio(samples)) {
+          if (MediaWindowPlanner.isSilentAudio(samples)) {
             silentCount++
             continue
           }
@@ -1314,54 +1256,6 @@ class DefaultPhotoLibraryService(
         // Ignored
       }
     }
-  }
-
-  /**
-   * Times of the windows to embed from an audio file of [durationMs]: short tracks are covered end
-   * to end, tracks up to [AUDIO_FULL_COVERAGE_MAX_MS] use at most [MAX_AUDIO_COVERAGE_WINDOWS]
-   * windows spread evenly, and longer ones use a duration-scaled handful from the same saturating
-   * count curve as video keyframes. Windows past the real end of a file that turns out shorter
-   * than planned decode to nothing and are skipped, and the spread makes the decoder seek past
-   * the stretches between windows instead of decoding them.
-   */
-  private fun planAudioWindows(durationMs: Long): List<Pair<Long, Long>> {
-    if (durationMs <= 0) return emptyList()
-    val windowCount =
-      if (durationMs <= AUDIO_FULL_COVERAGE_MAX_MS) {
-        // Integer ceiling division: the window count that would tile the track.
-        val coveringCount = ((durationMs + AUDIO_WINDOW_MS - 1) / AUDIO_WINDOW_MS).toInt()
-        minOf(coveringCount, MAX_AUDIO_COVERAGE_WINDOWS)
-      } else {
-        keyframeCountFor(durationMs)
-      }
-    return spreadAudioWindows(durationMs, windowCount)
-  }
-
-  /**
-   * [windowCount] windows of up to [AUDIO_WINDOW_MS] spread evenly from the start of the file to
-   * its end. Counts large enough to cover the whole track tile it; smaller counts sample it, and
-   * runs of adjacent windows may overlap slightly when the count nearly covers the track.
-   */
-  private fun spreadAudioWindows(durationMs: Long, windowCount: Int): List<Pair<Long, Long>> {
-    val count = maxOf(1, windowCount)
-    if (count == 1) {
-      return listOf(0L to minOf(durationMs, AUDIO_WINDOW_MS))
-    }
-    val spanMs = (durationMs - AUDIO_WINDOW_MS).coerceAtLeast(0L)
-    return (0 until count).map { index ->
-      val startMs = spanMs * index / (count - 1)
-      startMs to minOf(startMs + AUDIO_WINDOW_MS, durationMs)
-    }
-  }
-
-  /** Whether [samples] are effectively silent (below [AUDIO_SILENCE_RMS] on the 16-bit scale). */
-  private fun isSilentAudio(samples: ShortArray): Boolean {
-    if (samples.isEmpty()) return true
-    var sumOfSquares = 0.0
-    for (sample in samples) {
-      sumOfSquares += sample.toDouble() * sample
-    }
-    return sqrt(sumOfSquares / samples.size) < AUDIO_SILENCE_RMS
   }
 
   /** Best-effort album artwork for an audio asset: MediaStore's thumbnail, then embedded art. */
