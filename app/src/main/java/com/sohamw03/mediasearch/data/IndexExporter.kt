@@ -50,7 +50,7 @@ object IndexExporter {
         if (!temp.exists() || temp.length() == 0L) {
           return@withContext ExportResult.Failure("Couldn't create a complete copy of the index.")
         }
-        if (IndexCatalog.readDbStats(temp).recordCount <= 0) {
+        if (IndexCatalog.readDbStats(temp).itemCount <= 0) {
           return@withContext ExportResult.Failure("The active index contains no usable vectors.")
         }
 

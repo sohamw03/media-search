@@ -145,61 +145,81 @@ class DocumentLibraryService(
    * temporarily unavailable provider as an empty folder.
    */
   suspend fun fetchDocuments(): DocumentLoadResult =
+    withContext(ioDispatcher) { readDocuments(sourceStore.loadSources(), applyExclusions = true) }
+
+  /**
+   * Lists documents under [sourceUris] even when a source is currently switched off.
+   *
+   * Removing a source has to delete the records it created while it was included, but
+   * [fetchDocuments] cannot see the contents of an excluded source. This pass deliberately ignores
+   * both source and individual-document exclusions so nothing can hide from the cleanup.
+   */
+  suspend fun fetchDocumentsInSources(sourceUris: Set<String>): DocumentLoadResult =
     withContext(ioDispatcher) {
-      val sources = sourceStore.loadSources()
-      if (sources.isEmpty()) {
+      if (sourceUris.isEmpty()) {
         return@withContext DocumentLoadResult(emptyList(), allSourcesReadable = true)
       }
-
-      val documents = LinkedHashMap<String, DocumentAsset>()
-      val errors = mutableListOf<String>()
-      var allReadable = true
-
-      for (source in sources) {
-        try {
-          val sourceUri = Uri.parse(source.uri)
-          if (source.isTree) {
-            val rootId = DocumentsContract.getTreeDocumentId(sourceUri)
-            collectTree(sourceUri, rootId, source, documents, visited = HashSet())
-          } else {
-            buildFileDocument(sourceUri, source)?.let { doc ->
-              documents[doc.uri.toString()] = doc
-            }
-          }
-        } catch (t: Throwable) {
-          allReadable = false
-          // A source whose persisted grant is gone looks exactly like an empty folder when the
-          // provider answers with a null cursor. Say what the user has to do about it.
-          errors +=
-            if (!hasReadGrant(Uri.parse(source.uri))) {
-              "${source.displayName}: access expired, select the folder again"
-            } else {
-              "${source.displayName}: ${t.message ?: "could not be opened"}"
-            }
-          Log.w(TAG, "Could not read document source ${source.uri}: ${t.message}")
-        }
-      }
-
-      val metadata = DocumentIndexMetaStore.read(appContext)
-      val excluded = sourceStore.loadExcludedDocuments().keys
-      val excludedSources = sourceStore.loadExcludedSources()
-      val result =
-        documents.values
-          .filterNot { it.id in excluded || it.sourceUri in excludedSources }
-          .map { doc ->
-            val meta = metadata[doc.id]
-            if (meta == null) doc
-            else
-              doc.copy(
-                isScanned = meta.scanned,
-                isTruncated = meta.truncated,
-                pageCount = meta.pageCount,
-              )
-          }
-          .sortedWith(compareByDescending<DocumentAsset> { it.lastModified }.thenBy { it.displayName })
-
-      DocumentLoadResult(result, allReadable, errors)
+      val sources = sourceStore.loadSources().filter { it.uri in sourceUris }
+      readDocuments(sources, applyExclusions = false)
     }
+
+  private fun readDocuments(
+    sources: List<DocumentSource>,
+    applyExclusions: Boolean,
+  ): DocumentLoadResult {
+    if (sources.isEmpty()) {
+      return DocumentLoadResult(emptyList(), allSourcesReadable = true)
+    }
+
+    val documents = LinkedHashMap<String, DocumentAsset>()
+    val errors = mutableListOf<String>()
+    var allReadable = true
+
+    for (source in sources) {
+      try {
+        val sourceUri = Uri.parse(source.uri)
+        if (source.isTree) {
+          val rootId = DocumentsContract.getTreeDocumentId(sourceUri)
+          collectTree(sourceUri, rootId, source, documents, visited = HashSet())
+        } else {
+          buildFileDocument(sourceUri, source)?.let { doc ->
+            documents[doc.uri.toString()] = doc
+          }
+        }
+      } catch (t: Throwable) {
+        allReadable = false
+        // A source whose persisted grant is gone looks exactly like an empty folder when the
+        // provider answers with a null cursor. Say what the user has to do about it.
+        errors +=
+          if (!hasReadGrant(Uri.parse(source.uri))) {
+            "${source.displayName}: access expired, select the folder again"
+          } else {
+            "${source.displayName}: ${t.message ?: "could not be opened"}"
+          }
+        Log.w(TAG, "Could not read document source ${source.uri}: ${t.message}")
+      }
+    }
+
+    val metadata = DocumentIndexMetaStore.read(appContext)
+    val excluded = if (applyExclusions) sourceStore.loadExcludedDocuments().keys else emptySet()
+    val excludedSources = if (applyExclusions) sourceStore.loadExcludedSources() else emptySet()
+    val result =
+      documents.values
+        .filterNot { it.id in excluded || it.sourceUri in excludedSources }
+        .map { doc ->
+          val meta = metadata[doc.id]
+          if (meta == null) doc
+          else
+            doc.copy(
+              isScanned = meta.scanned,
+              isTruncated = meta.truncated,
+              pageCount = meta.pageCount,
+            )
+        }
+        .sortedWith(compareByDescending<DocumentAsset> { it.lastModified }.thenBy { it.displayName })
+
+    return DocumentLoadResult(result, allReadable, errors)
+  }
 
   private fun collectTree(
     treeUri: Uri,

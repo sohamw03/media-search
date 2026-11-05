@@ -18,10 +18,10 @@ import com.google.mediapipe.tasks.retrieval.components.VectorStore
 import com.google.mediapipe.tasks.retrieval.model.RetrievalRecord
 import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetriever
 import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetrieverComponents
+import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
-import com.sohamw03.mediasearch.indexing.recordBaseAssetId
 import com.sohamw03.mediasearch.photolibrary.AudioWindow
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -438,9 +438,6 @@ open class SemanticRetrievalService(
     }
     _indexedIds.update { it + idSet }
   }
-
-  /** Raw stored record count, including per-window and keyframe rows. */
-  fun getIndexedRecordCount(): Int = _indexedIds.value.size
 
   /** Raw record IDs as stored, including window/keyframe rows. */
   suspend fun fetchRecordIdentifiers(): Set<String> {

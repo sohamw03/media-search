@@ -230,7 +230,7 @@ fun IndexesScreen(
       onDismissRequest = { pendingDelete = null },
       title = { Text("Delete this index?") },
       text = {
-        Text("${delete.label} (${formatCount(delete.recordCount)} records) is removed from this device.")
+        Text("${delete.label} (${formatCount(delete.itemCount)} items) is removed from this device.")
       },
       confirmButton = {
         TextButton(
@@ -470,7 +470,7 @@ private fun IndexVersionCard(
 
       Spacer(modifier = Modifier.height(8.dp))
       Text(
-        text = "${formatCount(version.recordCount)} records · ${formatBytes(version.sizeBytes)}",
+        text = "${formatCount(version.itemCount)} items · ${formatBytes(version.sizeBytes)}",
         style = MaterialTheme.typography.bodySmall,
         color =
           if (isActive) MaterialTheme.colorScheme.onPrimaryContainer

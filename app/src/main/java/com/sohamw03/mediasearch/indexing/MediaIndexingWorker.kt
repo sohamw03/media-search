@@ -15,7 +15,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.sohamw03.mediasearch.R
+import com.sohamw03.mediasearch.common.hasCompleteMediaAccess
 import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentIndexMeta
@@ -110,6 +112,20 @@ constructor(
       }
       runToken = inputData.getLong(KEY_RUN_TOKEN, 0L)
 
+      // Promote to the foreground immediately, before creating the embedder or scanning the
+      // library. WorkManager starts the foreground service with startForegroundService(); on
+      // Android 12+ that call is denied when it happens from the background. Doing it here keeps
+      // the first promotion inside the window where the user just started indexing from the app,
+      // and gives the notification something to show while the model and library load.
+      val foregroundStarted =
+        safeSetForeground(
+          createForegroundInfo(processedCount = 0, totalCount = 0, isInitializing = true)
+        )
+      if (!foregroundStarted && !MediaIndexingCoordinator.isScreenVisible) {
+        Log.e(TAG, "Cannot promote indexing to the foreground from the background; stopping")
+        return@withContext Result.failure()
+      }
+
       val dbPath = ModelProvider.databasePath(applicationContext)
 
       val accelerator =
@@ -188,8 +204,10 @@ constructor(
     embedder: OnDeviceEmbedder,
   ): Int {
     // One MediaStore pass supplies both the IDs and the metadata the loop needs, instead of a
-    // fetchAsset() query per item. A missing media permission must not prevent document indexing.
-    var mediaLibraryReadable = true
+    // fetchAsset() query per item. A missing media permission must not prevent document indexing,
+    // and a partial grant returns a smaller list without an error, so only a complete grant makes
+    // this pass safe to use as "the whole library" for pruning and fingerprint replacement.
+    var mediaLibraryReadable = hasCompleteMediaAccess(applicationContext)
     val allAssets =
       try {
         photoLibraryService.fetchAllAssets()
@@ -642,14 +660,23 @@ constructor(
     runFailedReasons[id] = reason.take(MAX_FAILURE_REASON_CHARS)
   }
 
-  private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo) {
+  /**
+   * Requests foreground-service status, returning false when the system refuses it.
+   *
+   * A refusal is normal on Android 12+ when the app is in the background: WorkManager's
+   * startForegroundService() call throws and is caught here. The run must not continue invisibly in
+   * that case, because the process can then be frozen while WorkManager still reports it as running.
+   */
+  private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo): Boolean =
     try {
       setForeground(foregroundInfo)
+      true
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
-      if (e is CancellationException) throw e
-      Log.w(TAG, "Unable to run as foreground service: ${e.message}")
+      Log.w(TAG, "Unable to run as foreground service: ${e.message}", e)
+      false
     }
-  }
 
   private fun createForegroundInfo(
     processedCount: Int,

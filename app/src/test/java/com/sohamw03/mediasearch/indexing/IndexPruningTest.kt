@@ -1,5 +1,6 @@
 package com.sohamw03.mediasearch.indexing
 
+import com.sohamw03.mediasearch.data.recordBaseAssetId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

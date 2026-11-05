@@ -806,7 +806,9 @@ private fun MediaSearchHomeContent(
           // the title feel low.
           Spacer(modifier = Modifier.height(12.dp))
           // The header uses the same 12 dp item inset + 16 dp content inset as every drawer row, so
-          // the title lines up with the icons instead of floating closer to the edge.
+          // the title lines up with the icons instead of floating closer to the edge. The indexing
+          // summary now lives only in the card below, so the header keeps just the title and a
+          // tighter bottom inset to avoid a dead gap above that card.
           Column(
             modifier =
               Modifier.fillMaxWidth()
@@ -816,18 +818,12 @@ private fun MediaSearchHomeContent(
                   drawerScope.launch { drawerState.close() }
                   goHome()
                 }
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp),
           ) {
             Text(
               text = "Media Search",
               style = MaterialTheme.typography.titleLarge,
               fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-              text = indexingSummary,
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
           // 8 dp keeps the heading close to the first group; the heading is already a distinct
@@ -1315,8 +1311,17 @@ private fun MediaSearchHomeContent(
           Text(
             when (status) {
               is IndexImportStatus.Success ->
-                "${status.recordCount} searchable items are ready and this index is now " +
-                  "active. Indexing continues in the background for anything it doesn't cover."
+                buildString {
+                  append("${status.itemCount} searchable items are ready and this index is now ")
+                  append("active. Indexing continues in the background for anything it doesn't ")
+                  append("cover.")
+                  if (status.removedMissingCount > 0) {
+                    append(
+                      " ${status.removedMissingCount} items whose files aren't on this device " +
+                        "were removed."
+                    )
+                  }
+                }
               is IndexImportStatus.Failure -> status.message
             }
           )

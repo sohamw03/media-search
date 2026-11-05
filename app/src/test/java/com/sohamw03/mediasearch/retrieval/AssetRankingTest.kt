@@ -1,6 +1,6 @@
 package com.sohamw03.mediasearch.retrieval
 
-import com.sohamw03.mediasearch.indexing.recordBaseAssetId
+import com.sohamw03.mediasearch.data.recordBaseAssetId
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

@@ -6,6 +6,7 @@ import android.util.Log
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -15,6 +16,9 @@ import org.json.JSONObject
 
 private const val TAG = "IndexCatalog"
 
+/** Keeps DELETE statements below SQLite's bound-parameter limit. */
+private const val SQLITE_DELETE_BATCH_SIZE = 900
+
 /** One selectable index: an imported database or the index built on this device. */
 data class IndexVersion(
   val id: String,
@@ -22,7 +26,7 @@ data class IndexVersion(
   val source: String,
   val createdAtMillis: Long,
   val updatedAtMillis: Long,
-  val recordCount: Int,
+  val itemCount: Int,
   val sizeBytes: Long,
 ) {
   val isImported: Boolean
@@ -33,7 +37,7 @@ data class IndexVersion(
 data class IndexDbStats(
   val fileBytes: Long,
   val lastModifiedMillis: Long,
-  val recordCount: Int,
+  val itemCount: Int,
 )
 
 /**
@@ -81,37 +85,49 @@ object IndexCatalog {
   // ---------------------------------------------------------------------------------------------
 
   /**
-   * Reads the catalog, creating it on first use, and refreshes the active entry's record count and
-   * size from the live database without opening a competing SQLite connection while the native
-   * vector store holds the WAL shared-memory mapping.
+   * Reads the catalog, creating it on first use, and refreshes every entry's item count and size
+   * from its database. The active entry's count comes from [activeItemCount] rather than opening
+   * the live WAL database, which the native vector store holds open.
    */
-  suspend fun read(context: Context, activeRecordCount: Int? = null): Snapshot =
-    withContext(Dispatchers.IO) { mutex.withLock { snapshotLocked(context, activeRecordCount) } }
+  suspend fun read(context: Context, activeItemCount: Int? = null): Snapshot =
+    withContext(Dispatchers.IO) { mutex.withLock { snapshotLocked(context, activeItemCount) } }
 
-  private fun snapshotLocked(context: Context, activeRecordCount: Int?): Snapshot {
+  private fun snapshotLocked(context: Context, activeItemCount: Int?): Snapshot {
     var catalog = readLocked(context)
     val activeId = catalog.activeId
-    if (activeId != null) {
-      val active = catalog.versions.find { it.id == activeId }
-      if (active != null) {
-        val stats =
-          readLiveFileStats(
-            live = liveFile(context),
-            fallbackRecordCount = active.recordCount,
-            activeRecordCount = activeRecordCount,
-          )
-        if (stats.recordCount != active.recordCount || stats.fileBytes != active.sizeBytes) {
-          val refreshed =
-            active.copy(
-              recordCount = stats.recordCount,
-              sizeBytes = stats.fileBytes,
-              updatedAtMillis = maxOf(active.updatedAtMillis, stats.lastModifiedMillis),
+    var changed = false
+    val refreshed =
+      catalog.versions.map { version ->
+        if (version.id == activeId) {
+          val stats =
+            readLiveFileStats(
+              live = liveFile(context),
+              fallbackItemCount = version.itemCount,
+              activeItemCount = activeItemCount,
             )
-          catalog =
-            catalog.copy(versions = catalog.versions.map { if (it.id == activeId) refreshed else it })
-          writeLocked(context, catalog)
+          if (stats.itemCount != version.itemCount || stats.fileBytes != version.sizeBytes) {
+            changed = true
+            version.copy(
+              itemCount = stats.itemCount,
+              sizeBytes = stats.fileBytes,
+              updatedAtMillis = maxOf(version.updatedAtMillis, stats.lastModifiedMillis),
+            )
+          } else {
+            version
+          }
+        } else {
+          val stats = readDbStats(versionFile(context, version.id))
+          if (stats.itemCount != version.itemCount || stats.fileBytes != version.sizeBytes) {
+            changed = true
+            version.copy(itemCount = stats.itemCount, sizeBytes = stats.fileBytes)
+          } else {
+            version
+          }
         }
       }
+    if (changed) {
+      catalog = catalog.copy(versions = refreshed)
+      writeLocked(context, catalog)
     }
     return Snapshot(
       activeId = catalog.activeId,
@@ -129,14 +145,14 @@ object IndexCatalog {
    */
   private fun readLiveFileStats(
     live: File,
-    fallbackRecordCount: Int,
-    activeRecordCount: Int?,
+    fallbackItemCount: Int,
+    activeItemCount: Int?,
   ): IndexDbStats {
     if (!live.exists()) {
       return IndexDbStats(
         fileBytes = 0L,
         lastModifiedMillis = 0L,
-        recordCount = activeRecordCount ?: 0,
+        itemCount = activeItemCount ?: 0,
       )
     }
     val wal = File(live.absolutePath + "-wal")
@@ -145,7 +161,7 @@ object IndexCatalog {
     return IndexDbStats(
       fileBytes = live.length() + walBytes,
       lastModifiedMillis = maxOf(live.lastModified(), walModified),
-      recordCount = activeRecordCount ?: fallbackRecordCount,
+      itemCount = activeItemCount ?: fallbackItemCount,
     )
   }
 
@@ -192,7 +208,7 @@ object IndexCatalog {
     val stats = readDbStats(dest)
     val updated =
       entry.copy(
-        recordCount = stats.recordCount,
+        itemCount = stats.itemCount,
         sizeBytes = dest.length(),
         updatedAtMillis = System.currentTimeMillis(),
       )
@@ -306,7 +322,7 @@ object IndexCatalog {
   }
 
   /** Records a freshly imported database as the new active index. */
-  suspend fun registerImported(context: Context, recordCount: Int, sizeBytes: Long) {
+  suspend fun registerImported(context: Context, itemCount: Int, sizeBytes: Long) {
     withContext(Dispatchers.IO) {
       mutex.withLock {
         val catalog = readLocked(context)
@@ -318,7 +334,7 @@ object IndexCatalog {
             source = SOURCE_IMPORT,
             createdAtMillis = now,
             updatedAtMillis = now,
-            recordCount = recordCount,
+            itemCount = itemCount,
             sizeBytes = sizeBytes,
           )
         writeLocked(
@@ -354,7 +370,7 @@ object IndexCatalog {
             source = SOURCE_DEVICE,
             createdAtMillis = now,
             updatedAtMillis = now,
-            recordCount = 0,
+            itemCount = 0,
             sizeBytes = 0,
           )
         writeLocked(
@@ -410,28 +426,129 @@ object IndexCatalog {
   }
 
   /**
-   * Reads the on-disk database stats: file size, last-modified time, and the number of stored
-   * records that carry an embedding. Never throws; a locked or missing database yields zeros.
+   * Deletes every row that belongs to [assetIds] directly from the active index file.
+   *
+   * This is a fallback for when the embedding model is not downloaded, so
+   * [SemanticRetrievalService] cannot open the store. It must only be called while no retrieval
+   * service holds the database open and the caller holds the exclusive database lock; opening a
+   * competing SQLite connection next to the native store can crash the process.
+   *
+   * Also refreshes the active catalog entry, because no service is open to report the new count.
+   * Returns the number of rows removed.
    */
-  private data class DbStatsCacheKey(val path: String, val length: Long, val modified: Long)
+  suspend fun deleteRecordsForAssets(context: Context, assetIds: Set<String>): Int =
+    withContext(Dispatchers.IO) {
+      if (assetIds.isEmpty()) return@withContext 0
+      val file = liveFile(context)
+      if (!file.exists()) return@withContext 0
+      var removed = 0
+      var remainingItems = 0
+      try {
+        val db =
+          SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+          val recordIds = mutableListOf<String>()
+          val rows = mutableListOf<String>()
+          db.rawQuery("SELECT record_id FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
+            .use { cursor ->
+              while (cursor.moveToNext()) {
+                val recordId = cursor.getString(0) ?: continue
+                recordIds.add(recordId)
+                if (recordBaseAssetId(recordId) in assetIds) rows.add(recordId)
+              }
+            }
+          if (rows.isNotEmpty()) {
+            db.beginTransaction()
+            try {
+              for (batch in rows.chunked(SQLITE_DELETE_BATCH_SIZE)) {
+                val placeholders = batch.joinToString(",") { "?" }
+                db.delete(VECTOR_TABLE, "record_id IN ($placeholders)", batch.toTypedArray())
+              }
+              db.setTransactionSuccessful()
+            } finally {
+              db.endTransaction()
+            }
+            removed = rows.size
+            remainingItems =
+              recordIds
+                .asSequence()
+                .map { recordBaseAssetId(it) }
+                .filter { it !in assetIds }
+                .toHashSet()
+                .size
+          }
+        } finally {
+          db.close()
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (t: Throwable) {
+        Log.w(TAG, "Could not delete index records without the embedding model", t)
+        return@withContext 0
+      }
+      if (removed > 0) {
+        try {
+          updateActiveItemCount(context, remainingItems, file.length())
+        } catch (e: CancellationException) {
+          throw e
+        } catch (t: Throwable) {
+          // The rows are gone either way; the next catalog refresh corrects the count.
+          Log.w(TAG, "Could not update the catalog after deleting records", t)
+        }
+      }
+      removed
+    }
 
-  @Volatile private var cachedStatsKey: DbStatsCacheKey? = null
-  @Volatile private var cachedStats: IndexDbStats? = null
+  /** Writes a count computed from direct database edits back to the active catalog entry. */
+  private suspend fun updateActiveItemCount(context: Context, itemCount: Int, sizeBytes: Long) {
+    mutex.withLock {
+      val catalog = readLocked(context)
+      val activeId = catalog.activeId ?: return@withLock
+      val updated =
+        catalog.versions.map { version ->
+          if (version.id == activeId) {
+            version.copy(itemCount = itemCount.coerceAtLeast(0), sizeBytes = sizeBytes)
+          } else {
+            version
+          }
+        }
+      writeLocked(context, catalog.copy(versions = updated))
+    }
+  }
 
+  private data class DbStatsCacheKey(val length: Long, val modified: Long)
+
+  private val statsCacheLock = Any()
+  private val statsCache = HashMap<String, Pair<DbStatsCacheKey, IndexDbStats>>()
+
+  /**
+   * Reads the on-disk database stats: file size, last-modified time, and the number of distinct
+   * items that carry an embedding. Window records and keyframes fold into their asset. Never
+   * throws; a locked or missing database yields zeros.
+   */
   fun readDbStats(file: File): IndexDbStats {
     if (!file.exists()) return IndexDbStats(0L, 0L, 0)
-    // count(*) over the embeddings column scans the whole table and the Indexes screen can ask
-    // for it repeatedly, so reuse the last result until the file itself changes.
-    val cacheKey = DbStatsCacheKey(file.absolutePath, file.length(), file.lastModified())
-    cachedStats?.let { cached -> if (cachedStatsKey == cacheKey) return cached }
-    var count = 0
+    // Counting items scans the whole table and the Indexes screen can ask repeatedly, so reuse
+    // the last result until the file itself changes.
+    val cacheKey = DbStatsCacheKey(file.length(), file.lastModified())
+    synchronized(statsCacheLock) {
+      statsCache[file.absolutePath]?.let { (cachedKey, cached) ->
+        if (cachedKey == cacheKey) return cached
+      }
+    }
+    var itemCount = 0
     try {
       val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
       try {
-        db.rawQuery("SELECT count(*) FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
+        val items = HashSet<String>()
+        db.rawQuery("SELECT record_id FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
           .use { cursor ->
-            if (cursor.moveToFirst()) count = cursor.getInt(0)
+            while (cursor.moveToNext()) {
+              val recordId = cursor.getString(0) ?: continue
+              items.add(recordBaseAssetId(recordId))
+            }
           }
+        itemCount = items.size
       } finally {
         db.close()
       }
@@ -442,10 +559,9 @@ object IndexCatalog {
       IndexDbStats(
         fileBytes = file.length(),
         lastModifiedMillis = file.lastModified(),
-        recordCount = count,
+        itemCount = itemCount,
       )
-    cachedStats = stats
-    cachedStatsKey = cacheKey
+    synchronized(statsCacheLock) { statsCache[file.absolutePath] = cacheKey to stats }
     return stats
   }
 
@@ -474,7 +590,7 @@ object IndexCatalog {
                 source = item.optString("source").ifEmpty { SOURCE_DEVICE },
                 createdAtMillis = item.optLong("createdAt"),
                 updatedAtMillis = item.optLong("updatedAt"),
-                recordCount = item.optInt("recordCount"),
+                itemCount = item.optInt("itemCount"),
                 sizeBytes = item.optLong("sizeBytes"),
               )
             )
@@ -497,7 +613,7 @@ object IndexCatalog {
         source = SOURCE_DEVICE,
         createdAtMillis = now,
         updatedAtMillis = now,
-        recordCount = 0,
+        itemCount = 0,
         sizeBytes = 0,
       )
     val catalog = Catalog(activeId = entry.id, versions = listOf(entry))
@@ -518,7 +634,7 @@ object IndexCatalog {
             put("source", version.source)
             put("createdAt", version.createdAtMillis)
             put("updatedAt", version.updatedAtMillis)
-            put("recordCount", version.recordCount)
+            put("itemCount", version.itemCount)
             put("sizeBytes", version.sizeBytes)
           }
         )

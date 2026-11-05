@@ -4,12 +4,17 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.util.Log
+import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val TAG = "IndexImporter"
+
+/** Keeps DELETE statements below SQLite's bound-parameter limit. */
+private const val SQLITE_DELETE_BATCH_SIZE = 900
 
 /**
  * Installs an existing vector index database into the app.
@@ -26,7 +31,7 @@ object IndexImporter {
   private const val VECTOR_TABLE = "rag_vector_store"
 
   sealed interface ImportResult {
-    data class Success(val recordCount: Int, val sizeBytes: Long) : ImportResult
+    data class Success(val itemCount: Int, val sizeBytes: Long) : ImportResult
 
     data class Failure(val message: String) : ImportResult
   }
@@ -123,14 +128,14 @@ object IndexImporter {
           deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure("That file is too small to be an index database.")
         }
-        val recordCount = countVectorRecords(tmp)
-        if (recordCount == null) {
+        val rowCount = countVectorRows(tmp)
+        if (rowCount == null) {
           deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure(
             "That file isn't a Media Search index (no vector data found)."
           )
         }
-        if (recordCount == 0) {
+        if (rowCount == 0) {
           deleteWithSidecars(tmp)
           return@withContext ImportResult.Failure("That index contains no usable vectors.")
         }
@@ -176,13 +181,101 @@ object IndexImporter {
         }
 
         val stats = IndexCatalog.readDbStats(target)
-        Log.d(TAG, "Imported index: ${stats.recordCount} records, ${stats.fileBytes} bytes")
-        ImportResult.Success(recordCount = stats.recordCount, sizeBytes = stats.fileBytes)
+        Log.d(TAG, "Imported index: ${stats.itemCount} items, ${stats.fileBytes} bytes")
+        ImportResult.Success(itemCount = stats.itemCount, sizeBytes = stats.fileBytes)
       } catch (t: Throwable) {
         Log.e(TAG, "Index import failed", t)
         deleteWithSidecars(tmp)
         ImportResult.Failure("Import failed: ${t.message ?: "unknown error"}")
       }
+    }
+
+  /** Result of dropping imported rows whose files are not on this device. */
+  data class LibraryPruneResult(
+    val removedAssetIds: Set<String>,
+    /** Distinct items left after the deletion, or null when the check itself failed. */
+    val itemCount: Int?,
+    val sizeBytes: Long,
+  )
+
+  /**
+   * Deletes rows in the active index whose asset is not in the current library.
+   *
+   * An imported index can come from another install (or from this device before files were
+   * deleted), so some of its records point at media or documents that are not here. They must not
+   * survive the import: search would offer files that cannot be opened, and the Indexes page would
+   * count items this device does not have.
+   *
+   * This runs while the import holds the exclusive database lock and before the retrieval service
+   * opens the file, so a plain SQLite write is safe. [pruneMedia] and [pruneDocuments] must only be
+   * true when the caller read the corresponding library completely; a failed enumeration must
+   * never look like "every file was deleted".
+   */
+  suspend fun pruneRecordsNotInLibrary(
+    context: Context,
+    mediaIds: Set<String>,
+    documentIds: Set<String>,
+    pruneMedia: Boolean,
+    pruneDocuments: Boolean,
+  ): LibraryPruneResult =
+    withContext(Dispatchers.IO) {
+      val file = File(ModelProvider.databasePath(context))
+      if (!file.exists()) return@withContext LibraryPruneResult(emptySet(), 0, 0)
+      var removed = emptySet<String>()
+      var remaining: Int? = null
+      try {
+        val db =
+          SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+        try {
+          val recordIds = LinkedHashSet<String>()
+          db.rawQuery("SELECT record_id FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
+            .use { cursor ->
+              while (cursor.moveToNext()) cursor.getString(0)?.let(recordIds::add)
+            }
+          val missing =
+            missingRecordAssetIds(
+              recordIds = recordIds,
+              mediaIds = mediaIds,
+              documentIds = documentIds,
+              pruneMedia = pruneMedia,
+              pruneDocuments = pruneDocuments,
+            )
+          if (missing.isNotEmpty()) {
+            val rows = recordIds.filter { recordBaseAssetId(it) in missing }
+            db.beginTransaction()
+            try {
+              for (batch in rows.chunked(SQLITE_DELETE_BATCH_SIZE)) {
+                val placeholders = batch.joinToString(",") { "?" }
+                db.delete(VECTOR_TABLE, "record_id IN ($placeholders)", batch.toTypedArray())
+              }
+              db.setTransactionSuccessful()
+            } finally {
+              db.endTransaction()
+            }
+            removed = missing
+          }
+          remaining =
+            recordIds
+              .asSequence()
+              .map { recordBaseAssetId(it) }
+              .filter { it !in removed }
+              .toHashSet()
+              .size
+        } finally {
+          db.close()
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (t: Throwable) {
+        Log.w(TAG, "Could not check the imported index against the device library", t)
+        return@withContext LibraryPruneResult(emptySet(), null, file.length())
+      }
+      val result = LibraryPruneResult(removed, remaining, file.length())
+      Log.d(
+        TAG,
+        "Imported index covers ${result.itemCount} item(s); removed ${removed.size} missing file(s)",
+      )
+      result
     }
 
   /** Deletes a scratch database and any SQLite sidecar files it may have created. */
@@ -198,7 +291,7 @@ object IndexImporter {
   }
 
   /** Returns the number of embedded records in [file], or `null` when it is not a vector database. */
-  private fun countVectorRecords(file: File): Int? =
+  private fun countVectorRows(file: File): Int? =
     try {
       val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
       try {

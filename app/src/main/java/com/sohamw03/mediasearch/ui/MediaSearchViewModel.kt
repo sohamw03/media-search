@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
+import com.sohamw03.mediasearch.common.hasCompleteMediaAccess
 import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexCatalog
 import com.sohamw03.mediasearch.data.IndexExporter
@@ -18,18 +19,19 @@ import com.sohamw03.mediasearch.data.IndexImporter
 import com.sohamw03.mediasearch.data.IndexVersion
 import com.sohamw03.mediasearch.data.AppPreferences
 import com.sohamw03.mediasearch.data.ModelStore
+import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.DocumentSource
+import com.sohamw03.mediasearch.documents.documentIdFor
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
-import com.sohamw03.mediasearch.indexing.recordBaseAssetId
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.MediaBucket
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
@@ -345,33 +347,63 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       try {
         // Enumerate before removing the sources: deriving IDs only from the in-memory list missed
         // vectors whenever it was stale or a refresh was in flight, and those rows then stayed in
-        // the store forever.
+        // the store forever. fetchDocumentsInSources() also sees sources that are currently
+        // switched off, which the normal document pass skips.
+        val sources = documentLibraryService.fetchSources()
         val removedIds =
-          documentLibraryService
-            .fetchDocuments()
-            .documents
-            .asSequence()
-            .filter { it.sourceUri in sourceUris }
-            .map { it.id }
-            .toSet()
+          buildSet {
+            addAll(
+              _allDocuments.value
+                .filter { it.sourceUri in sourceUris }
+                .map { it.id }
+            )
+            // An individually selected file keeps a deterministic ID, so it can still be removed
+            // when its provider has stopped answering.
+            for (source in sources) {
+              if (!source.isTree && source.uri in sourceUris) {
+                add(documentIdFor(Uri.parse(source.uri)))
+              }
+            }
+            val sourceDocuments =
+              try {
+                documentLibraryService.fetchDocumentsInSources(sourceUris).documents
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                Log.w(TAG, "Could not enumerate the document sources being removed", e)
+                emptyList()
+              }
+            addAll(sourceDocuments.map { it.id })
+          }
         for (uri in sourceUris) documentLibraryService.removeSource(uri)
         _allDocuments.update { documents -> documents.filterNot { it.sourceUri in sourceUris } }
         _documentSources.value = documentLibraryService.fetchSources()
-        DocumentIndexMetaStore.remove(getApplication(), removedIds)
+        val app = getApplication<Application>()
+        DocumentIndexMetaStore.remove(app, removedIds)
         // A run that started before the removal may still recreate the document records. Stop it
         // before deleting, and hold the database lock so a worker enqueued just before the
         // cancellation cannot insert rows behind the deletion pass.
-        MediaIndexingWorker.bumpRunToken(getApplication())
-        MediaIndexingWorker.cancel(getApplication())
+        MediaIndexingWorker.bumpRunToken(app)
+        MediaIndexingWorker.cancel(app)
         if (removedIds.isNotEmpty()) {
-          MediaIndexingCoordinator.withExclusiveDatabase {
-            val service = awaitRetrievalService()
-            if (service != null) {
-              service.loadFromDatabase()
-              service.deleteRecordsForAssets(removedIds)
+          val removed =
+            MediaIndexingCoordinator.withExclusiveDatabase {
+              val service = awaitRetrievalService()
+              if (service != null) {
+                service.loadFromDatabase()
+                service.deleteRecordsForAssets(removedIds)
+              } else if (ModelStore.modelPathOrNull() == null) {
+                // Removing a source must also work when the model is not downloaded and the
+                // native store cannot be opened.
+                IndexCatalog.deleteRecordsForAssets(app, removedIds)
+              } else {
+                0
+              }
             }
+          if (removed > 0) {
+            _indexedIds.update { it - removedIds }
           }
-          MediaIndexingWorker.forgetUnavailableIds(getApplication(), removedIds)
+          MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
           refreshUnavailableIds()
           clearSearch()
         }
@@ -554,7 +586,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         recordIds = indexed,
         mediaIds = assets.mapTo(HashSet(), PhotoAsset::id),
         documentIds = _allDocuments.value.mapTo(HashSet(), DocumentAsset::id),
-        pruneMedia = true,
+        pruneMedia = hasCompleteMediaAccess(getApplication<Application>()),
         pruneDocuments = documentLibraryComplete,
       )
     if (missing.isEmpty()) return
@@ -878,10 +910,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Re-reads the index catalog (the active index plus the parked ones) with live stats. */
   fun refreshIndexVersions() {
     viewModelScope.launch {
-      // The catalog counts stored rows, not assets.
-      val activeRecordCount =
-        if (_isIndexReady.value) retrievalService?.getIndexedRecordCount() else null
-      val snapshot = IndexCatalog.read(getApplication<Application>(), activeRecordCount)
+      val activeItemCount = if (_isIndexReady.value) _indexedIds.value.size else null
+      val snapshot = IndexCatalog.read(getApplication<Application>(), activeItemCount)
       _indexVersions.value = snapshot.versions
       _activeIndexVersionId.value = snapshot.activeId
     }
@@ -952,6 +982,63 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
+  /** Library contents used to validate an imported index against the files on this device. */
+  private data class DeviceLibrary(
+    val mediaIds: Set<String>,
+    val documentIds: Set<String>,
+    val mediaReadable: Boolean,
+    val documentsReadable: Boolean,
+  )
+
+  /**
+   * Re-reads media and documents and updates the screen state, so an imported index can be checked
+   * against what is actually on the device right now. A failed read is reported as "not readable"
+   * rather than as an empty library, so a provider outage can never wipe valid records.
+   */
+  private suspend fun readDeviceLibrary(): DeviceLibrary {
+    val assets =
+      try {
+        photoLibraryService.fetchAllAssets()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not read the media library while checking an imported index", e)
+        null
+      }
+    if (assets != null) {
+      _allAssets.value = assets
+      lastAssetRefreshAtMillis = SystemClock.elapsedRealtime()
+    }
+    val documentLoad =
+      try {
+        documentLibraryService.fetchDocuments()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not read document sources while checking an imported index", e)
+        null
+      }
+    if (documentLoad != null) {
+      _allDocuments.value = documentLoad.documents
+      _documentSources.value = documentLibraryService.fetchSources()
+      _documentSourceError.value = documentLoad.errors.firstOrNull()
+      documentLibraryComplete = documentLoad.allSourcesReadable
+      _isDocumentLibraryLoaded.value = true
+    } else {
+      documentLibraryComplete = false
+    }
+    return DeviceLibrary(
+      mediaIds = assets?.mapTo(HashSet(), PhotoAsset::id) ?: emptySet(),
+      documentIds = documentLoad?.documents?.mapTo(HashSet(), DocumentAsset::id) ?: emptySet(),
+      // An empty read is far more likely to be a failed query than a device with no media, and a
+      // partial permission grant returns a smaller list without an error. Both must look
+      // unreadable, not like "every file was deleted"; the same guard protects the worker.
+      mediaReadable =
+        !assets.isNullOrEmpty() && hasCompleteMediaAccess(getApplication<Application>()),
+      documentsReadable = documentLoad?.allSourcesReadable == true,
+    )
+  }
+
   /**
    * Installs the file the user picked as a new index and makes it active.
    *
@@ -990,8 +1077,30 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 )
               }
 
+            var removedMissingCount = 0
             if (result is IndexImporter.ImportResult.Success) {
-              IndexCatalog.registerImported(app, result.recordCount, result.sizeBytes)
+              // An imported index may have been built on another device (or before files here were
+              // deleted). Read the live library first and drop every record whose file is absent,
+              // before the catalog and the UI count it.
+              val library = readDeviceLibrary()
+              val pruned =
+                IndexImporter.pruneRecordsNotInLibrary(
+                  context = app,
+                  mediaIds = library.mediaIds,
+                  documentIds = library.documentIds,
+                  pruneMedia = library.mediaReadable,
+                  pruneDocuments = library.documentsReadable,
+                )
+              removedMissingCount = pruned.removedAssetIds.size
+              if (removedMissingCount > 0) {
+                DocumentIndexMetaStore.remove(app, pruned.removedAssetIds)
+                MediaIndexingWorker.forgetUnavailableIds(app, pruned.removedAssetIds)
+              }
+              IndexCatalog.registerImported(
+                app,
+                itemCount = pruned.itemCount ?: result.itemCount,
+                sizeBytes = pruned.sizeBytes,
+              )
             }
 
             // Reopen the retrieval service either way: on success it must read the imported
@@ -1008,12 +1117,24 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 if (service == null) {
                   _indexImportStatus.value =
                     IndexImportStatus.Failure(
-                      "The index file was installed, but the embedding model isn't downloaded " +
-                        "yet. Download the model, then import again if search stays empty."
+                      buildString {
+                        append("The index file was installed, but the embedding model isn't ")
+                        append("downloaded yet. Download the model, then import again if search ")
+                        append("stays empty.")
+                        if (removedMissingCount > 0) {
+                          append(
+                            " $removedMissingCount items whose files aren't on this device were " +
+                              "removed."
+                          )
+                        }
+                      }
                     )
                 } else {
                   if (identifiers.isNotEmpty()) {
-                    _indexImportStatus.value = IndexImportStatus.Success(identifiers.size)
+                    _indexImportStatus.value =
+                      IndexImportStatus.Success(identifiers.size, removedMissingCount)
+                  } else if (removedMissingCount > 0) {
+                    _indexImportStatus.value = IndexImportStatus.Success(0, removedMissingCount)
                   } else {
                     _indexImportStatus.value =
                       IndexImportStatus.Failure(
@@ -1204,18 +1325,34 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
         photoLibraryService.setExcludedBucketIds(current)
 
-        val service = retrievalService
         val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
-        if (service != null && newlyExcluded.isNotEmpty()) {
+        if (newlyExcluded.isNotEmpty()) {
           // Stop any running worker before deleting excluded records so it cannot write rows from
           // its start-of-run snapshot after the deletion pass, and hold the database lock so a
           // worker enqueued just before the cancellation cannot slip in behind it.
-          MediaIndexingWorker.cancel(getApplication())
+          val app = getApplication<Application>()
+          MediaIndexingWorker.cancel(app)
           MediaIndexingCoordinator.withExclusiveDatabase {
             searchJob?.cancelAndJoin()
-            service.loadFromDatabase()
             val assetIds = photoLibraryService.fetchAssetIdsInBuckets(newlyExcluded).toSet()
-            val removed = service.deleteRecordsForAssets(assetIds)
+            // awaitRetrievalService() opens the store on demand. Using the nullable field here
+            // used to skip the deletion when the service had not been created yet, leaving the
+            // excluded folder's rows searchable.
+            val service = awaitRetrievalService()
+            val removed =
+              if (service != null) {
+                service.loadFromDatabase()
+                service.deleteRecordsForAssets(assetIds)
+              } else if (ModelStore.modelPathOrNull() == null) {
+                // No model means the store is not open, so the file can be edited directly even
+                // though search itself is unavailable.
+                IndexCatalog.deleteRecordsForAssets(app, assetIds)
+              } else {
+                0
+              }
+            if (removed > 0) {
+              _indexedIds.update { it - assetIds }
+            }
             Log.d(TAG, "Removed $removed record(s) for ${newlyExcluded.size} excluded folder(s)")
           }
         }
@@ -1296,18 +1433,31 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         val newlyExcluded = current - previous
         val newlyIncluded = previous - current
         // Enumerate before persisting the new set: fetchDocuments() skips excluded sources, so
-        // their IDs would be invisible afterwards.
+        // their IDs would be invisible afterwards. The in-memory list and the deterministic IDs
+        // of individually selected files keep the cleanup working even if that read is incomplete.
         val removedIds =
           if (newlyExcluded.isEmpty()) {
             emptySet()
           } else {
-            documentLibraryService
-              .fetchDocuments()
-              .documents
-              .asSequence()
-              .filter { it.sourceUri in newlyExcluded }
-              .map { it.id }
-              .toSet()
+            buildSet {
+              addAll(
+                _allDocuments.value
+                  .filter { it.sourceUri in newlyExcluded }
+                  .map { it.id }
+              )
+              for (source in _documentSources.value) {
+                if (!source.isTree && source.uri in newlyExcluded) {
+                  add(documentIdFor(Uri.parse(source.uri)))
+                }
+              }
+              addAll(
+                documentLibraryService
+                  .fetchDocuments()
+                  .documents
+                  .filter { it.sourceUri in newlyExcluded }
+                  .map { it.id }
+              )
+            }
           }
 
         documentLibraryService.setExcludedSourceUris(current)
@@ -1319,17 +1469,27 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         if (removedIds.isNotEmpty()) {
           // Stop a run that may still insert rows from its start-of-run snapshot before deleting,
           // and hold the database lock so a run enqueued just before cancellation cannot slip in.
-          MediaIndexingWorker.bumpRunToken(getApplication())
-          MediaIndexingWorker.cancel(getApplication())
-          MediaIndexingCoordinator.withExclusiveDatabase {
-            val service = awaitRetrievalService()
-            if (service != null) {
-              service.loadFromDatabase()
-              service.deleteRecordsForAssets(removedIds)
+          val app = getApplication<Application>()
+          MediaIndexingWorker.bumpRunToken(app)
+          MediaIndexingWorker.cancel(app)
+          val removed =
+            MediaIndexingCoordinator.withExclusiveDatabase {
+              val service = awaitRetrievalService()
+              if (service != null) {
+                service.loadFromDatabase()
+                service.deleteRecordsForAssets(removedIds)
+              } else if (ModelStore.modelPathOrNull() == null) {
+                // The model is gone, so the store is closed and the rows can be removed directly.
+                IndexCatalog.deleteRecordsForAssets(app, removedIds)
+              } else {
+                0
+              }
             }
+          if (removed > 0) {
+            _indexedIds.update { it - removedIds }
           }
-          DocumentIndexMetaStore.remove(getApplication(), removedIds)
-          MediaIndexingWorker.forgetUnavailableIds(getApplication(), removedIds)
+          DocumentIndexMetaStore.remove(app, removedIds)
+          MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
         }
 
         clearSearch()
@@ -2084,7 +2244,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun hideIds(ids: Set<String>) {
     if (ids.isEmpty()) return
     val documents = _allDocuments.value.filter { it.id in ids }
-    val documentIds = documents.map { it.id }.toSet()
+    // Derive document IDs from the IDs themselves, not from the current document list: a result
+    // can outlive a library refresh, and its vector must still be deleted when the user hides it.
+    val documentIds = ids.filterTo(HashSet()) { it.startsWith(DOCUMENT_ID_PREFIX) }
     val mediaIds = ids.filterNot { it.startsWith(DOCUMENT_ID_PREFIX) }.toSet()
     _allAssets.update { assets -> assets.filterNot { it.id in ids } }
     _allDocuments.update { assets -> assets.filterNot { it.id in ids } }
@@ -2109,10 +2271,24 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         _allDocuments.update { assets -> assets.filterNot { it.id in documentIds } }
         val removedIds = mediaIds + documentIds
         if (removedIds.isNotEmpty()) {
-          awaitRetrievalService()?.let { service ->
-            // Re-read the store first so rows added since the last sync are removed too.
-            service.loadFromDatabase()
-            service.deleteRecordsForAssets(removedIds)
+          // Hold the same lock the worker uses so a cancelled run cannot insert a row after the
+          // deletion pass has swept these items.
+          val removed =
+            MediaIndexingCoordinator.withExclusiveDatabase {
+              val service = awaitRetrievalService()
+              if (service != null) {
+                // Re-read the store first so rows added since the last sync are removed too.
+                service.loadFromDatabase()
+                service.deleteRecordsForAssets(removedIds)
+              } else if (ModelStore.modelPathOrNull() == null) {
+                // Removing items must not depend on the embedding model being downloaded.
+                IndexCatalog.deleteRecordsForAssets(app, removedIds)
+              } else {
+                0
+              }
+            }
+          if (removed > 0) {
+            _indexedIds.update { it - removedIds }
           }
           MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
           refreshUnavailableIds()
@@ -2145,8 +2321,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
 /** Outcome of an index file import, surfaced to the UI. */
 sealed interface IndexImportStatus {
-  /** The imported database replaced the current index; [recordCount] records are searchable. */
-  data class Success(val recordCount: Int) : IndexImportStatus
+  /**
+   * The imported database replaced the current index; [itemCount] items are searchable and
+   * [removedMissingCount] entries for files that are not on this device were dropped.
+   */
+  data class Success(val itemCount: Int, val removedMissingCount: Int = 0) : IndexImportStatus
 
   /** Nothing was changed; [message] explains why. */
   data class Failure(val message: String) : IndexImportStatus
