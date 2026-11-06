@@ -100,6 +100,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.MusicNote
@@ -629,6 +630,7 @@ private fun MediaSearchHomeContent(
   var showIndexes by remember { mutableStateOf(false) }
   var showMediaSources by remember { mutableStateOf(false) }
   var showAiModel by remember { mutableStateOf(false) }
+  var showAbout by remember { mutableStateOf(false) }
   var showUnavailableDetails by remember { mutableStateOf(false) }
 
   // The navigation drawer hosts the maintenance actions and the indexing toggle.
@@ -640,6 +642,7 @@ private fun MediaSearchHomeContent(
     showIndexes = false
     showMediaSources = false
     showAiModel = false
+    showAbout = false
   }
 
   // "Media Search" in the drawer header: back to the plain home grid.
@@ -843,10 +846,11 @@ private fun MediaSearchHomeContent(
         !isSelectionMode &&
         !showIndexes &&
         !showMediaSources &&
-        !showAiModel,
+        !showAiModel &&
+        !showAbout,
     drawerContent = {
       ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+        Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
           // 12 dp keeps the header's rounded press target off the sheet's top edge without making
           // the title feel low.
           Spacer(modifier = Modifier.height(12.dp))
@@ -934,6 +938,12 @@ private fun MediaSearchHomeContent(
 
           Spacer(modifier = Modifier.height(16.dp))
         }
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+        DrawerItem(Icons.Outlined.Info, "About") {
+          closeAllPages()
+          showAbout = true
+        }
+        Spacer(modifier = Modifier.height(8.dp))
       }
     },
   ) {
@@ -1563,6 +1573,14 @@ private fun MediaSearchHomeContent(
       indexedCount = indexedCount,
       onDismiss = { showAiModel = false },
     )
+  }
+
+  PredictiveBackOverlay(
+    visible = showAbout,
+    motion = OverlayMotion.FadeThrough,
+    onDismiss = { showAbout = false },
+  ) {
+    AboutScreen(onDismiss = { showAbout = false })
   }
 }
 
