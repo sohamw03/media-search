@@ -2,10 +2,12 @@ package com.sohamw03.mediasearch.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -52,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -92,6 +96,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
   var viewerSnapshotAssets by remember { mutableStateOf<List<PhotoAsset>>(emptyList()) }
 
   val carouselListState = rememberLazyListState()
+  val captureController = remember { LiveCameraCaptureController() }
 
   // Freeze live updates once a drag actually starts, and for a short while after it settles.
   // Nothing here touches the list before touch slop, so a slow drag is never cancelled.
@@ -208,6 +213,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             skipFramesWhilePaused = true,
             onError = viewModel::closeLiveCameraSearch,
             fallBackToAvailableCamera = true,
+            captureController = captureController,
             modifier = Modifier.fillMaxSize(),
           )
 
@@ -239,7 +245,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             )
           }
 
-          // Pause / switch camera controls.
+          // Pause, shutter, and switch-camera controls.
           Row(
             modifier =
               Modifier.align(Alignment.BottomCenter)
@@ -266,6 +272,19 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
                 )
               }
             }
+
+            CaptureButton(
+              isReady = captureController.isReady,
+              isCapturing = captureController.isCapturing,
+              onCapture = {
+                captureController.capture(
+                  onCaptured = viewModel::searchWithCapturedPhoto,
+                  onFailure = {
+                    Toast.makeText(context, "Could not capture a photo", Toast.LENGTH_SHORT).show()
+                  },
+                )
+              },
+            )
 
             Surface(
               shape = CircleShape,
@@ -365,6 +384,46 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             viewModel.searchSimilarImages(asset)
           },
           loadEmbedding = viewModel::fetchRecordEmbedding,
+        )
+      }
+    }
+  }
+}
+
+/** Shutter button between the pause and switch-camera controls. */
+@Composable
+private fun CaptureButton(isReady: Boolean, isCapturing: Boolean, onCapture: () -> Unit) {
+  val canCapture = isReady && !isCapturing
+  Box(
+    modifier =
+      Modifier.size(76.dp)
+        .border(
+          width = 3.dp,
+          color = Color.White.copy(alpha = if (isReady) 0.95f else 0.4f),
+          shape = CircleShape,
+        )
+        .clip(CircleShape)
+        .background(Color.Black.copy(alpha = 0.18f))
+        .clickable(
+          enabled = canCapture,
+          role = Role.Button,
+          onClickLabel = "Capture photo",
+          onClick = onCapture,
+        ),
+    contentAlignment = Alignment.Center,
+  ) {
+    Box(
+      modifier =
+        Modifier.size(58.dp)
+          .clip(CircleShape)
+          .background(Color.White.copy(alpha = if (canCapture) 1f else 0.45f)),
+      contentAlignment = Alignment.Center,
+    ) {
+      if (isCapturing) {
+        CircularProgressIndicator(
+          color = Color.Black.copy(alpha = 0.7f),
+          strokeWidth = 2.5.dp,
+          modifier = Modifier.size(24.dp),
         )
       }
     }

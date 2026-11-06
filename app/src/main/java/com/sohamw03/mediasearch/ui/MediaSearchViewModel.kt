@@ -45,9 +45,13 @@ import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
 import com.sohamw03.mediasearch.search.SearchAttachment
 import com.sohamw03.mediasearch.search.SearchAttachmentKind
 import com.sohamw03.mediasearch.search.SearchAttachmentLoader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +75,9 @@ private const val SEARCH_DEBOUNCE_MS = 300L
 
 /** Longest typed query text; attached document text is split by the multimodal embedder. */
 private const val MAX_QUERY_CHARS = 256
+
+/** Longest side of a live-camera capture saved for the attachment loader and its chip preview. */
+private const val CAMERA_CAPTURE_MAX_DIMENSION = 1024
 
 /** Common extensions used only when a document provider does not return a useful MIME type. */
 private val IMAGE_EXTENSIONS =
@@ -753,22 +760,43 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   val mediaTypeFilters: StateFlow<Set<MediaTypeFilter>> = _mediaTypeFilters.asStateFlow()
 
-  fun toggleMediaTypeFilter(filter: MediaTypeFilter) {
-    val current = _mediaTypeFilters.value
-    val next =
+  /**
+   * Tap on a filter: that type becomes the only active filter, like a radio button. "All" clears
+   * the selection.
+   */
+  fun selectMediaTypeFilter(filter: MediaTypeFilter) {
+    applyMediaTypeFilters(
       when (filter) {
         MediaTypeFilter.All -> emptySet()
-        else -> {
-          val toggled = if (filter in current) current - filter else current + filter
-          // Selecting every concrete type is the same as "All"; collapse it so the All chip stays
-          // the single source of truth instead of leaving four chips all lit.
-          if (toggled.size == MediaTypeFilter.entries.count { it != MediaTypeFilter.All }) emptySet()
-          else toggled
-        }
+        else -> setOf(filter)
       }
-    if (next == current) return
-    _mediaTypeFilters.value = next
-    AppPreferences.setMediaTypeFilters(getApplication(), next.map { it.name }.toSet())
+    )
+  }
+
+  /**
+   * Long-press on a filter: add that type to the current selection. "All" is a reset rather than
+   * a type, so it has no combine behaviour.
+   */
+  fun addMediaTypeFilter(filter: MediaTypeFilter) {
+    if (filter == MediaTypeFilter.All) return
+    val current = _mediaTypeFilters.value
+    if (filter in current) return
+    val combined = current + filter
+    // Every concrete type is the same as "All"; collapse it so All stays the single source of
+    // truth instead of leaving four chips lit at once.
+    applyMediaTypeFilters(
+      if (combined.size == MediaTypeFilter.entries.count { it != MediaTypeFilter.All }) {
+        emptySet()
+      } else {
+        combined
+      }
+    )
+  }
+
+  private fun applyMediaTypeFilters(filters: Set<MediaTypeFilter>) {
+    if (filters == _mediaTypeFilters.value) return
+    _mediaTypeFilters.value = filters
+    AppPreferences.setMediaTypeFilters(getApplication(), filters.map { it.name }.toSet())
   }
 
   /**
@@ -1611,9 +1639,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Removes one attached file and re-runs the query with whatever is left. */
   fun removeSearchAttachment(id: Long) {
     val current = _searchAttachments.value
-    if (current.none { it.id == id }) return
+    val removed = current.firstOrNull { it.id == id } ?: return
     _searchAttachments.value = current.filterNot { it.id == id }
     attachmentParts.remove(id)
+    deleteCachedCameraCapture(removed)
     if (_searchAttachments.value.isEmpty() && _searchText.value.isBlank()) {
       searchJob?.cancel()
       searchJob = null
@@ -1645,9 +1674,113 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         sourceUri = asset.contentUri,
         seedAssetId = asset.id,
       )
-    _searchAttachments.value.toList().forEach { attachmentParts.remove(it.id) }
+    _searchAttachments.value.toList().forEach {
+      attachmentParts.remove(it.id)
+      deleteCachedCameraCapture(it)
+    }
     _searchAttachments.value = listOf(attachment)
     launchSearch(immediate = true)
+  }
+
+  /**
+   * Searches with a still captured from the live camera.
+   *
+   * The capture is bounded to the same 1024 px the attachment loader would decode and written to
+   * the cache, so it previews and embeds exactly like a picked photo. The live camera closes and
+   * the new query runs on the main screen.
+   */
+  fun searchWithCapturedPhoto(bitmap: Bitmap) {
+    exitSelectionMode()
+    viewModelScope.launch {
+      if (_searchAttachments.value.size >= MAX_SEARCH_ATTACHMENTS) {
+        bitmap.recycle()
+        Toast.makeText(
+            getApplication(),
+            "Up to $MAX_SEARCH_ATTACHMENTS files can be attached",
+            Toast.LENGTH_SHORT,
+          )
+          .show()
+        return@launch
+      }
+      val attachment =
+        try {
+          withContext(Dispatchers.IO) {
+            try {
+              saveCameraCapture(bitmap)
+            } finally {
+              bitmap.recycle()
+            }
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.w(TAG, "Could not save the camera capture", e)
+          Toast.makeText(getApplication(), "Could not capture a photo", Toast.LENGTH_SHORT).show()
+          return@launch
+        }
+      _searchAttachments.value = _searchAttachments.value + attachment
+      closeLiveCameraSearch()
+      launchSearch(immediate = true)
+    }
+  }
+
+  /**
+   * Writes [bitmap] to the camera capture cache at [CAMERA_CAPTURE_MAX_DIMENSION] and returns the
+   * attachment that points at it. The caller owns and recycles [bitmap].
+   */
+  private fun saveCameraCapture(bitmap: Bitmap): SearchAttachment {
+    if (!cameraCaptureDir.exists() && !cameraCaptureDir.mkdirs()) {
+      throw IOException("Could not create ${cameraCaptureDir.absolutePath}")
+    }
+    val file = File.createTempFile("camera-capture-", ".jpg", cameraCaptureDir)
+    try {
+      val longestSide = maxOf(bitmap.width, bitmap.height)
+      val scaled =
+        if (longestSide > CAMERA_CAPTURE_MAX_DIMENSION) {
+          val scale = CAMERA_CAPTURE_MAX_DIMENSION.toFloat() / longestSide
+          Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).roundToInt().coerceAtLeast(1),
+            (bitmap.height * scale).roundToInt().coerceAtLeast(1),
+            true,
+          )
+        } else {
+          bitmap
+        }
+      try {
+        FileOutputStream(file).use { output ->
+          if (!scaled.compress(Bitmap.CompressFormat.JPEG, 92, output)) {
+            throw IOException("Could not encode the camera capture")
+          }
+        }
+      } finally {
+        if (scaled !== bitmap) scaled.recycle()
+      }
+    } catch (e: Exception) {
+      file.delete()
+      throw e
+    }
+    return SearchAttachment(
+      id = nextAttachmentId.getAndIncrement(),
+      displayName = "Camera photo",
+      mimeType = "image/jpeg",
+      kind = SearchAttachmentKind.Image,
+      sourceUri = Uri.fromFile(file),
+    )
+  }
+
+  /** Camera captures live in the cache; a user-picked file must never be deleted with a chip. */
+  private val cameraCaptureDir: File by lazy {
+    File(getApplication<Application>().cacheDir, "camera-captures")
+  }
+
+  private fun deleteCachedCameraCapture(attachment: SearchAttachment) {
+    val uri = attachment.sourceUri ?: return
+    if (uri.scheme != "file") return
+    val path = uri.path ?: return
+    if (path.startsWith(cameraCaptureDir.absolutePath + File.separator)) {
+      runCatching { File(path).delete() }
+    }
   }
 
   /**
@@ -2074,6 +2207,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     audioClipRecorder.cancel()
     _isSearching.value = false
     _searchText.value = ""
+    _searchAttachments.value.forEach(::deleteCachedCameraCapture)
     _searchAttachments.value = emptyList()
     attachmentParts.clear()
     _isRecording.value = false
@@ -2311,6 +2445,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     ++voiceSearchGeneration
     recordingCompletionJob?.cancel()
     audioClipRecorder.cancel()
+    _searchAttachments.value.forEach(::deleteCachedCameraCapture)
     // MakeService always creates a new instance, so finishing the activity used to leave one open
     // database handle (and eventually a full in-memory index) behind per recreation.
     retrievalService?.let { ModelProvider.releaseService(it) }

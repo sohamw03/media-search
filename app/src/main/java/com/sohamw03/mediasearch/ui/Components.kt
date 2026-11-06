@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -104,6 +105,28 @@ internal fun formatDuration(durationMs: Long): String {
 
 internal fun formatDate(dateTakenMs: Long): String =
   SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(Date(dateTakenMs))
+
+/**
+ * Tiny corner badge for an item still waiting to be indexed. Dimming alone disappears on tiles
+ * with no thumbnail (audio, documents), so the hourglass carries the pending state on its own.
+ */
+@Composable
+private fun PendingIndexBadge(modifier: Modifier = Modifier) {
+  Surface(
+    shape = CircleShape,
+    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
+    modifier = modifier.size(20.dp),
+  ) {
+    Box(contentAlignment = Alignment.Center) {
+      Icon(
+        imageVector = Icons.Rounded.HourglassEmpty,
+        contentDescription = "Not indexed yet",
+        tint = Color.White,
+        modifier = Modifier.size(12.dp),
+      )
+    }
+  }
+}
 
 /** A square grid tile for a library or search-result asset. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -197,6 +220,10 @@ fun MediaGridTile(
 
     // Fade out to black at the bottom of the photo.
     Box(modifier = Modifier.fillMaxSize().background(TILE_SCRIM))
+
+    if (isDimmed) {
+      PendingIndexBadge(modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
+    }
 
     if (isSelected) {
       Box(
@@ -340,6 +367,10 @@ fun DocumentGridTile(
         maxLines = 2,
         overflow = TextOverflow.Ellipsis,
       )
+    }
+
+    if (isDimmed) {
+      PendingIndexBadge(modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
     }
 
     if (isSelected) {

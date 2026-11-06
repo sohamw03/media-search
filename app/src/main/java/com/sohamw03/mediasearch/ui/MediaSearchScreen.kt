@@ -36,9 +36,11 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -166,9 +168,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -279,13 +283,19 @@ private fun Set<MediaTypeFilter>.emptyMessage(): String =
     else -> "No matching items in the selected types."
   }
 
-/** Multi-choice row of file-type chips; scrolls when it outgrows the screen. */
+/**
+ * Radio-style file-type chips: a tap selects exactly one type, while a long-press adds a type to
+ * the current selection. "All" is the reset and has no long-press behaviour.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MediaTypeFilterRow(
   selected: Set<MediaTypeFilter>,
-  onToggle: (MediaTypeFilter) -> Unit,
+  onSelect: (MediaTypeFilter) -> Unit,
+  onAdd: (MediaTypeFilter) -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val haptics = LocalHapticFeedback.current
   Row(
     modifier = modifier.horizontalScroll(rememberScrollState()),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -294,18 +304,48 @@ private fun MediaTypeFilterRow(
     MediaTypeFilter.entries.forEach { option ->
       // "All" is the absence of a concrete filter; selecting every type collapses back to it.
       val isSelected = if (option == MediaTypeFilter.All) selected.isEmpty() else option in selected
-      FilterChip(
-        selected = isSelected,
-        onClick = { onToggle(option) },
-        label = { Text(option.label) },
-        leadingIcon = {
-          Icon(
-            imageVector = option.icon,
-            contentDescription = null,
-            modifier = Modifier.size(FilterChipDefaults.IconSize),
-          )
-        },
-      )
+      val interactionSource = remember { MutableInteractionSource() }
+      val combine = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        onAdd(option)
+      }
+      Box {
+        FilterChip(
+          selected = isSelected,
+          // The transparent overlay below owns both gestures because FilterChip has no
+          // long-click callback. The shared interaction source keeps the chip's ripple.
+          onClick = {},
+          label = { Text(option.label) },
+          leadingIcon = {
+            Icon(
+              imageVector = option.icon,
+              contentDescription = null,
+              modifier = Modifier.size(FilterChipDefaults.IconSize),
+            )
+          },
+          interactionSource = interactionSource,
+          // The overlay owns accessibility too, so the chip's dummy click isn't announced.
+          modifier = Modifier.clearAndSetSemantics {},
+        )
+        Box(
+          modifier =
+            Modifier.matchParentSize()
+              .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = if (option == MediaTypeFilter.All) Role.Button else Role.Checkbox,
+                onClickLabel = "Show only ${option.label}",
+                onLongClickLabel =
+                  if (option == MediaTypeFilter.All) null else "Add ${option.label}",
+                onLongClick = if (option == MediaTypeFilter.All) null else combine,
+                onClick = { onSelect(option) },
+              )
+              .semantics {
+                contentDescription = option.label
+                this.selected = isSelected
+              }
+        )
+      }
     }
   }
 }
@@ -753,6 +793,11 @@ private fun MediaSearchHomeContent(
   // File-type filters (persisted) shared by the grids below and the viewer carousel they open
   // into.
   val selectedFilters by viewModel.mediaTypeFilters.collectAsState()
+  // A filter swap shows a different slice of the library. Start that slice at the top instead of
+  // keeping a scroll position that belonged to the previous, unrelated set of tiles.
+  LaunchedEffect(selectedFilters) {
+    runCatching { gridState.scrollToItem(0) }
+  }
   val filterEmptyMessage = remember(selectedFilters) { selectedFilters.emptyMessage() }
   val libraryItems =
     remember(allAssets, allDocuments) {
@@ -940,7 +985,8 @@ private fun MediaSearchHomeContent(
           if (canReadMedia || allDocuments.isNotEmpty()) {
             MediaTypeFilterRow(
               selected = selectedFilters,
-              onToggle = viewModel::toggleMediaTypeFilter,
+              onSelect = viewModel::selectMediaTypeFilter,
+              onAdd = viewModel::addMediaTypeFilter,
               modifier = Modifier.padding(horizontal = 12.dp),
             )
           }
@@ -2136,9 +2182,9 @@ private fun SearchAttachmentRow(
           .coerceAtLeast(ATTACHMENT_CHIP_MIN_WIDTH)
       }
     // The viewport is a stadium that matches the search bar's rounding. The 36 dp chips sit
-    // inside a 44 dp viewport with 4 dp of breathing room, and that 4 dp inset is repeated at
-    // both scroll extremes. The chip cap and the viewport cap therefore share a centre
-    // (4 + 18 dp = 22 dp from the edge), so the gap stays visually concentric at either end.
+    // 4 dp below the viewport top so their caps stay concentric with the bar's corners; the
+    // bottom inset is 0 so the strip meets the input row directly. The 4 dp inset is repeated
+    // at both scroll extremes horizontally.
     Box(
       modifier =
         Modifier.fillMaxWidth()
@@ -2171,7 +2217,7 @@ private fun SearchAttachmentRow(
         modifier =
           Modifier.fillMaxWidth()
             .horizontalScroll(scrollState)
-            .padding(vertical = viewportPadding),
+            .padding(top = viewportPadding),
         horizontalArrangement = Arrangement.spacedBy(ATTACHMENT_CHIP_GAP),
         verticalAlignment = Alignment.CenterVertically,
       ) {
