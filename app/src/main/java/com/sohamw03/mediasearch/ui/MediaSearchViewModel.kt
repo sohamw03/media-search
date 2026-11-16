@@ -141,6 +141,9 @@ sealed interface SearchUiState {
 
   /** Search completed with [matches] (possibly empty). */
   data class Results(val matches: List<LibraryGridItem>) : SearchUiState
+
+  /** The current query could not be embedded or retrieved; there are no valid results to show. */
+  data class Error(val message: String) : SearchUiState
 }
 
 /**
@@ -1937,7 +1940,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           if (service == null) {
             Log.w(TAG, "Search model is unavailable")
             if (generation == searchGeneration) {
-              _searchState.value = SearchUiState.Results(emptyList())
+              _searchState.value =
+                SearchUiState.Error("Search isn't available right now. Try again.")
             }
             return@launch
           }
@@ -1978,8 +1982,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           throw e
         } catch (e: Exception) {
           Log.e(TAG, "Search failed", e)
-          if (generation == searchGeneration && _searchState.value !is SearchUiState.Results) {
-            _searchState.value = SearchUiState.Results(emptyList())
+          // Never leave the previous query's matches on screen: they would look like hits for the
+          // query that just failed.
+          if (generation == searchGeneration) {
+            _searchState.value = SearchUiState.Error("Search failed. Try again.")
           }
         } finally {
           if (generation == searchGeneration) _isSearching.value = false
@@ -2207,6 +2213,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
     _searchState.value = SearchUiState.Results(matched)
     _searchRevision.update { it + 1 }
+  }
+
+  /** Re-runs the current query after [SearchUiState.Error]. */
+  fun retrySearch() {
+    if (_searchText.value.isBlank() && _searchAttachments.value.isEmpty()) return
+    launchSearch(immediate = true)
   }
 
   fun clearSearch() {

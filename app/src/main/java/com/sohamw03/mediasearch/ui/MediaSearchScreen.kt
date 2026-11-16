@@ -185,6 +185,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.sohamw03.mediasearch.common.hasAudioAccess
+import com.sohamw03.mediasearch.common.hasImagesAccess
+import com.sohamw03.mediasearch.common.hasSelectedVisualAccess
+import com.sohamw03.mediasearch.common.hasVideoAccess
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -353,29 +357,11 @@ private fun MediaTypeFilterRow(
 }
 
 private fun hasFullMediaAccess(context: Context): Boolean =
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) ==
-      PackageManager.PERMISSION_GRANTED
-  } else {
-    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
-      PackageManager.PERMISSION_GRANTED
-  }
+  hasImagesAccess(context) && hasVideoAccess(context)
 
-private fun hasPartialMediaAccess(context: Context): Boolean =
-  Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-    ContextCompat.checkSelfPermission(
-      context,
-      Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
-    ) == PackageManager.PERMISSION_GRANTED
+private fun hasPartialMediaAccess(context: Context): Boolean = hasSelectedVisualAccess(context)
 
-private fun hasAudioMediaAccess(context: Context): Boolean =
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) ==
-      PackageManager.PERMISSION_GRANTED
-  } else {
-    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
-      PackageManager.PERMISSION_GRANTED
-  }
+private fun hasAudioMediaAccess(context: Context): Boolean = hasAudioAccess(context)
 
 private fun mediaPermissionRequest(): Array<String> =
   when {
@@ -564,19 +550,38 @@ private fun MediaSearchHomeContent(
   // -------------------------------------------------------------------------------------------
   // Media access
   // -------------------------------------------------------------------------------------------
+  var hasImagesPermission by remember { mutableStateOf(hasImagesAccess(context)) }
   var hasFullAccess by remember { mutableStateOf(hasFullMediaAccess(context)) }
   var hasPartialAccess by remember { mutableStateOf(hasPartialMediaAccess(context)) }
+  var hasAudioPermission by remember { mutableStateOf(hasAudioMediaAccess(context)) }
   val permissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+      hasImagesPermission = hasImagesAccess(context)
       hasFullAccess = hasFullMediaAccess(context)
       hasPartialAccess = hasPartialMediaAccess(context)
-      if (hasFullAccess || hasPartialAccess) {
+      hasAudioPermission = hasAudioMediaAccess(context)
+      if (hasImagesPermission || hasPartialAccess) {
         viewModel.ensureRetrievalService()
         viewModel.refreshAssets()
       }
     }
   val requestAccess: () -> Unit = { permissionLauncher.launch(mediaPermissionRequest()) }
-  val canReadMedia = hasFullAccess || hasPartialAccess
+  val canReadMedia = hasImagesPermission || hasPartialAccess
+  val missingMediaLabel =
+    buildList {
+        // Selected-photos access is already covered by its own banner; only report videos when
+        // photos are fully granted but the video grant is missing.
+        if (canReadMedia && hasImagesPermission && !hasFullAccess) add("videos")
+        if (canReadMedia && !hasAudioPermission) add("audio")
+      }
+      .joinToString(" and ")
+  val missingMediaMessage =
+    when (missingMediaLabel) {
+      "" -> ""
+      "videos" -> "Videos aren't accessible."
+      "audio" -> "Audio isn't accessible."
+      else -> "Videos and audio aren't accessible."
+    }
 
   // Installs that granted photos and videos before audio indexing existed never get the audio
   // permission prompt, so ask for it once per launch while it is still missing.
@@ -792,6 +797,7 @@ private fun MediaSearchHomeContent(
     totalCount > 0 && (isIndexingRunning || pendingCount > 0 || unavailableCount > 0)
 
   val currentResults = (searchState as? SearchUiState.Results)?.matches
+  val searchError = searchState as? SearchUiState.Error
 
   // File-type filters (persisted) shared by the grids below and the viewer carousel they open
   // into.
@@ -984,8 +990,13 @@ private fun MediaSearchHomeContent(
     ) { padding ->
       Box(modifier = Modifier.padding(padding).fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-          if (hasPartialAccess && !hasFullAccess) {
-            LimitedAccessBanner(onManage = requestAccess)
+          if (hasPartialAccess && !hasImagesPermission) {
+            LimitedAccessBanner(
+              message = "You're sharing selected photos only.",
+              onManage = requestAccess,
+            )
+          } else if (missingMediaMessage.isNotEmpty()) {
+            LimitedAccessBanner(message = missingMediaMessage, onManage = requestAccess)
           }
 
           if (indexStoreFallback) {
@@ -1010,6 +1021,30 @@ private fun MediaSearchHomeContent(
               contentAlignment = Alignment.Center,
             ) {
               CircularProgressIndicator()
+            }
+          }
+
+          searchError != null -> {
+            Box(
+              modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                  "Search failed",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                  text = searchError.message,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                TextButton(onClick = viewModel::retrySearch) { Text("Retry") }
+              }
             }
           }
 
@@ -1711,14 +1746,14 @@ private fun IndexStoreFallbackBanner() {
 }
 
 @Composable
-private fun LimitedAccessBanner(onManage: () -> Unit) {
+private fun LimitedAccessBanner(message: String, onManage: () -> Unit) {
   Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
     Row(
       modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = "You're sharing selected photos only.",
+        text = message,
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSecondaryContainer,
         modifier = Modifier.weight(1f),
