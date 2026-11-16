@@ -132,6 +132,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -604,7 +605,6 @@ private fun MediaSearchHomeContent(
   val isSearching by viewModel.isSearching.collectAsState()
   val searchAttachments by viewModel.searchAttachments.collectAsState()
   val isRecording by viewModel.isRecording.collectAsState()
-  val recordingElapsedMs by viewModel.recordingElapsedMs.collectAsState()
   val selectedIds by viewModel.selectedIds.collectAsState()
   val isSelectionMode by viewModel.isSelectionModeActive.collectAsState()
   val unavailableIds by viewModel.unavailableIds.collectAsState()
@@ -1080,7 +1080,11 @@ private fun MediaSearchHomeContent(
                       onSetSelected = viewModel::setItemsSelected,
                     ),
               ) {
-                items(shownResults, key = { it.id }) { item ->
+                items(
+                  shownResults,
+                  key = { it.id },
+                  contentType = { if (it is DocumentGridItem) 1 else 0 },
+                ) { item ->
                   when (item) {
                     is MediaGridItem -> {
                       val asset = item.asset
@@ -1180,7 +1184,11 @@ private fun MediaSearchHomeContent(
                     onSetSelected = viewModel::setItemsSelected,
                   ),
             ) {
-              items(visibleItems, key = { it.id }) { item ->
+              items(
+                visibleItems,
+                key = { it.id },
+                contentType = { if (it is DocumentGridItem) 1 else 0 },
+              ) { item ->
                 when (item) {
                   is MediaGridItem -> {
                     val asset = item.asset
@@ -1264,7 +1272,7 @@ private fun MediaSearchHomeContent(
             searchText = searchText,
             searchAttachments = searchAttachments,
             isRecording = isRecording,
-            recordingElapsedMs = recordingElapsedMs,
+            recordingElapsedMsFlow = viewModel.recordingElapsedMs,
             canReadMedia = canReadMedia || allDocuments.isNotEmpty(),
             canSearchMedia = canReadMedia,
             onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
@@ -1846,7 +1854,7 @@ private fun FloatingSearchBar(
   searchText: String,
   searchAttachments: List<SearchAttachment>,
   isRecording: Boolean,
-  recordingElapsedMs: Long,
+  recordingElapsedMsFlow: StateFlow<Long>,
   canReadMedia: Boolean,
   canSearchMedia: Boolean = canReadMedia,
   onSearchTextChanged: (String) -> Unit,
@@ -1859,6 +1867,8 @@ private fun FloatingSearchBar(
   onSearchNow: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  // The 10 Hz recording timer is collected here so it recomposes only the bar, not the whole home.
+  val recordingElapsedMs by recordingElapsedMsFlow.collectAsState()
   var focused by remember { mutableStateOf(false) }
   // BasicTextField edits selection through TextFieldValue; the query itself still lives in the
   // ViewModel as a plain String.

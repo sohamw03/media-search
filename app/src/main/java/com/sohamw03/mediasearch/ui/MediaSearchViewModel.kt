@@ -73,6 +73,9 @@ import kotlinx.coroutines.withContext
 private const val TAG = "MediaSearchVM"
 private const val SEARCH_DEBOUNCE_MS = 300L
 
+/** Minimum spacing between live-camera inferences; frames are dropped, never queued. */
+private const val CAMERA_FRAME_MIN_INTERVAL_MS = 400L
+
 /** Longest typed query text; attached document text is split by the multimodal embedder. */
 private const val MAX_QUERY_CHARS = 256
 
@@ -1951,16 +1954,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 if (input.attachedText.isNotEmpty()) add(EmbedPart.Text(input.attachedText))
               }
             val results =
-              when {
-                textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
-                input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
-                  service.retrieveEntities(input.typedText, limit = 1000)
-                else ->
-                  service.retrieveEntities(
-                    parts = textParts + input.mediaParts,
-                    excludeIds = input.seedIds,
-                    limit = 1000,
-                  )
+              try {
+                // Tell background embedding to yield while this query needs the shared engine.
+                MediaIndexingCoordinator.isForegroundQueryActive = true
+                when {
+                  textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
+                  input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
+                    service.retrieveEntities(input.typedText, limit = 1000)
+                  else ->
+                    service.retrieveEntities(
+                      parts = textParts + input.mediaParts,
+                      excludeIds = input.seedIds,
+                      limit = 1000,
+                    )
+                }
+              } finally {
+                MediaIndexingCoordinator.isForegroundQueryActive = false
               }
             if (generation != searchGeneration) return@launch
             updateSearchResults(results)
@@ -2237,6 +2246,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   val isCameraSearching: StateFlow<Boolean> = _isCameraSearching.asStateFlow()
 
   private var cameraSearchJob: Job? = null
+  private var lastCameraFrameAtMs = 0L
 
   fun openLiveCameraSearch() {
     exitSelectionMode()
@@ -2262,10 +2272,16 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (_isCameraSearchPaused.value || !_isLiveCameraSearchActive.value) {
       return
     }
+    // A typed query owns the shared engine; never make it wait behind a camera frame.
+    if (MediaIndexingCoordinator.isForegroundQueryActive) return
+    // Backpressure: at most one inference per interval, with no queue of stale frames.
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastCameraFrameAtMs < CAMERA_FRAME_MIN_INTERVAL_MS) return
     // Only one in-flight frame at a time; frames that arrive meanwhile are dropped.
     if (!_isCameraSearching.compareAndSet(expect = false, update = true)) {
       return
     }
+    lastCameraFrameAtMs = now
     cameraSearchJob =
       viewModelScope.launch {
         try {

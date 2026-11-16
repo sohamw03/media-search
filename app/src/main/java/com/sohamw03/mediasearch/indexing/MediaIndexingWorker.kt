@@ -439,9 +439,15 @@ constructor(
         Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
         break
       }
-      while (MediaIndexingCoordinator.isScrollInProgress) {
+      // Yield the shared embedder to a foreground query as well as to scrolling. The worker
+      // releases the engine lock between items, so pausing here lets a query get in instead of
+      // waiting behind the rest of a document or audio track.
+      while (
+        MediaIndexingCoordinator.isScrollInProgress ||
+          MediaIndexingCoordinator.isForegroundQueryActive
+      ) {
         if (isStopped) break
-        delay(100)
+        delay(50)
       }
       if (isStopped) break
 

@@ -14,6 +14,12 @@ object MediaIndexingCoordinator {
   /** Indicates whether the main screen is currently in the foreground. */
   @Volatile var isScreenVisible: Boolean = false
 
+  /**
+   * True while a foreground search is waiting on the shared embedder. Background embedding pauses
+   * on this so a typed query does not queue behind an entire document or audio track.
+   */
+  @Volatile var isForegroundQueryActive: Boolean = false
+
   private val databaseMutex = Mutex()
 
   /** True while a [MediaIndexingWorker] holds an open retrieval service / vector database handle. */
