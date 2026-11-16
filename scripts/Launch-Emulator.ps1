@@ -4,46 +4,46 @@
 
 .DESCRIPTION
   The emulator is test infrastructure, not the owner's phone. Always launched with a window
-  (no -no-window). A detached Python launcher is used because WSL reaps plain `&` jobs when the
-  wsl.exe call exits. Use `adb devices` to confirm it is online.
+  (no -no-window). Runs in the foreground by default so the calling shell keeps WSL alive; use
+  the harness' background execution for this script. -Clean removes stale emulator processes,
+  AVD locks and adb state before launching.
 #>
 [CmdletBinding()]
 param(
   [string]$Distro = "arch",
   [string]$Avd = "media_test_api35",
   [int]$Port = 5554,
+  [int]$MemoryMb = 3072,
+  [switch]$Clean,
+  [switch]$NoSnapshot,
   [switch]$Wait
 )
 
 $ErrorActionPreference = "Stop"
 
-$python = @"
-import os
-import subprocess
-
-env = os.environ.copy()
-env["JAVA_HOME"] = "/usr/lib/jvm/java-21-openjdk"
-env["PATH"] = "/usr/lib/jvm/java-21-openjdk/bin:/opt/android-sdk/emulator:/opt/android-sdk/platform-tools:" + env.get("PATH", "")
-log = open("/tmp/media-emulator.log", "w")
-p = subprocess.Popen(
-    ["/opt/android-sdk/emulator/emulator", "-avd", "$Avd", "-noaudio", "-no-boot-anim",
-     "-gpu", "swiftshader", "-memory", "2048", "-port", "$Port"],
-    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-    start_new_session=True, env=env,
-)
-print("emulator pid:", p.pid)
-"@
-
-$encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($python))
-wsl -d $Distro -- zsh -c "echo $encoded | base64 -d > /tmp/media_launch_emu.py && python3 /tmp/media_launch_emu.py"
-if ($LASTEXITCODE -ne 0) { throw "Could not launch emulator in $Distro" }
-
-if ($Wait) {
-  adb wait-for-device
-  for ($i = 0; $i -lt 90; $i++) {
-    $boot = (adb shell getprop sys.boot_completed 2>$null | Out-String).Trim()
-    if ($boot -eq "1") { Write-Output "emulator booted"; break }
-    Start-Sleep -Seconds 5
+if ($Clean) {
+  Write-Output "==> cleaning stale emulator state"
+  # Wait for the old process to actually exit before clearing its AVD locks; otherwise it recreates
+  # multiinstance.lock after us and the new launch fails with "multiple emulators with the same AVD".
+  wsl -d $Distro -- zsh -c 'pkill -f qemu-system-x86_64 >/dev/null 2>&1 || true'
+  for ($i = 0; $i -lt 30; $i++) {
+    $alive = wsl -d $Distro -- zsh -c 'pgrep -f qemu-system-x86_64 >/dev/null 2>&1 && echo ALIVE || echo GONE'
+    if (($alive | Out-String).Trim() -eq "GONE") { break }
+    Start-Sleep -Seconds 1
   }
+  wsl -d $Distro -- zsh -c 'rm -f ~/.android/avd/*.avd/*.lock'
+  & adb kill-server 2>$null | Out-Null
+  Start-Sleep -Seconds 2
 }
-adb devices
+
+$snapshotArg = if ($NoSnapshot) { "-no-snapshot" } else { "" }
+$emuArgs = @(
+  "/opt/android-sdk/emulator/emulator", "-avd", $Avd, "-noaudio", "-no-boot-anim",
+  "-gpu", "swiftshader", "-memory", "$MemoryMb", "-port", "$Port", $snapshotArg
+) | Where-Object { $_ -ne "" }
+
+$env:JAVA_HOME = "/usr/lib/jvm/java-21-openjdk"
+$env:PATH = "/usr/lib/jvm/java-21-openjdk/bin:/opt/android-sdk/emulator:/opt/android-sdk/platform-tools:$env:PATH"
+Write-Output "==> launching $Avd on port $Port (${MemoryMb} MB)"
+& wsl -d $Distro -- zsh -c ($emuArgs -join " ")
+if ($LASTEXITCODE -ne 0) { throw "Emulator exited with $LASTEXITCODE" }

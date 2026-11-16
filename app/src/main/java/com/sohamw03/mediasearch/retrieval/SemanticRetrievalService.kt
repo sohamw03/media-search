@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 private const val TAG = "SemanticRetrievalService"
@@ -585,6 +586,43 @@ open class SemanticRetrievalService(
     val embedder = onDeviceEmbedder ?: return null
     if (!embedder.isAvailable()) return null
     return embedder.supportsAudio()
+  }
+
+  /** A copy of the rows that belonged to one asset before an edit re-index replaced them. */
+  data class RecordSnapshot(val records: List<RetrievalRecord>)
+
+  /**
+   * Snapshots the current rows of [assetIds], grouped by base asset ID. The caller deletes them,
+   * then restores only the snapshot of an item whose replacement embedding failed.
+   */
+  suspend fun snapshotRecordsForAssets(assetIds: Set<String>): Map<String, RecordSnapshot> {
+    if (assetIds.isEmpty()) return emptyMap()
+    ensureIndexLoaded()
+    return withContext(ioDispatcher) {
+      val matches = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
+      val grouped = HashMap<String, MutableList<RetrievalRecord>>()
+      for (batch in matches.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
+        for (record in vectorStore.get(batch)) {
+          grouped.getOrPut(baseAssetIdOf(record.id)) { mutableListOf() }.add(record)
+        }
+      }
+      grouped.mapValues { (_, records) -> RecordSnapshot(records) }
+    }
+  }
+
+  /** Puts a snapshot back after a failed re-index so the previous embedding stays searchable. */
+  suspend fun restoreRecords(snapshot: RecordSnapshot) {
+    if (snapshot.records.isEmpty()) return
+    // Restoration must finish even when the worker is being cancelled, or the old vector is lost.
+    withContext(ioDispatcher + NonCancellable) {
+      for (batch in snapshot.records.chunked(STORE_DELETE_BATCH_SIZE)) {
+        vectorStore.upsert(batch)
+      }
+      val ids = snapshot.records.map { it.id }.toSet()
+      _indexedIds.update { it + ids }
+      // Next query re-fetches these rows into the in-memory index; no need to copy embeddings here.
+      forgetMemoryRecords(ids)
+    }
   }
 
   /**

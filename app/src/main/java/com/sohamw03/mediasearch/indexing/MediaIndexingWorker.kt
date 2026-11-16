@@ -270,63 +270,54 @@ constructor(
     // file had when it was embedded against what the provider reports now (documents keep it in
     // DocumentIndexMetaStore; media uses a compact TSV beside the index).
     val documentMeta = DocumentIndexMetaStore.read(applicationContext)
-    // Documents indexed before edit detection existed have vectors but no fingerprint. Record
-    // their current metadata once so later edits are noticed; re-embedding all of them now would
-    // be a needless full pass.
-    val missingDocumentMeta =
-      allDocuments.filter { it.id in indexedAssetIds && it.id !in documentMeta }
-    if (missingDocumentMeta.isNotEmpty()) {
-      DocumentIndexMetaStore.writeAll(
-        applicationContext,
-        missingDocumentMeta.associate { document ->
-          document.id to
-            DocumentIndexMeta(
-              lastModified = document.lastModified,
-              sizeBytes = document.sizeBytes,
-            )
-        },
-      )
-    }
+    // Compare against the fingerprints actually on disk. Writing a missing baseline before this
+    // comparison made imported or older installations look unchanged forever.
+    val mediaFingerprints = MediaFingerprintStore.read(applicationContext)
+
+    // Files that already failed are skipped until the user explicitly retries them. Only an ID with
+    // a stored baseline counts as successfully indexed: a failed edit keeps its restored old vector
+    // but still has no fingerprint, so it stays on the skip list instead of retrying on every run.
+    val successfullyIndexedIds =
+      indexedAssetIds.filterTo(HashSet()) { it in mediaFingerprints || it in documentMeta }
+    runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - successfullyIndexedIds
+
+    // An indexed document with no stored metadata cannot be compared to the file it was built from.
+    // Treat it as changed instead of accepting its current metadata as the baseline. Skipped items
+    // are excluded here because their old rows must not be deleted when there is no replacement.
     val changedDocumentIds =
       allDocuments
         .asSequence()
         .filter { document ->
           if (document.id !in indexedAssetIds) return@filter false
-          val previous = documentMeta[document.id] ?: return@filter false
+          if (document.id in runPreviouslyUnavailable) return@filter false
+          val previous = documentMeta[document.id] ?: return@filter true
           previous.lastModified != document.lastModified || previous.sizeBytes != document.sizeBytes
         }
         .map { it.id }
         .toSet()
-    var mediaFingerprints = MediaFingerprintStore.read(applicationContext)
-    val missingMediaFingerprints =
-      allAssets.filter { it.id in indexedAssetIds && it.id !in mediaFingerprints }
-    if (missingMediaFingerprints.isNotEmpty()) {
-      mediaFingerprints =
-        mediaFingerprints +
-          missingMediaFingerprints.associate { asset -> asset.id to asset.fingerprint }
-      MediaFingerprintStore.write(applicationContext, mediaFingerprints)
-    }
     val changedMediaIds =
       allAssets
         .asSequence()
         .filter { asset ->
           if (asset.id !in indexedAssetIds) return@filter false
-          val previous = mediaFingerprints[asset.id] ?: return@filter false
+          if (asset.id in runPreviouslyUnavailable) return@filter false
+          val previous = mediaFingerprints[asset.id] ?: return@filter true
           previous != asset.fingerprint
         }
         .map { it.id }
         .toSet()
     val changedIds = changedDocumentIds + changedMediaIds
-    if (changedIds.isNotEmpty()) {
-      // The store may append on insert; drop the old row first so an edited item cannot match
-      // through its stale embedding.
-      semanticRetrievalService.deleteRecordsForAssets(changedIds)
-      Log.d(TAG, "Re-indexing ${changedIds.size} edited item(s)")
-    }
-    // Files that already failed are skipped until the user explicitly retries them. Otherwise a
-    // handful of unreadable files would start a worker (and load the embedding model) on every
-    // launch. An ID that has since become indexed is dropped from the failure list.
-    runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - indexedAssetIds
+    // Keep a copy of the old rows so a failed replacement can put them back. Deleting before the
+    // new embedding is produced is still required because the store may append on insert.
+    val reindexSnapshots =
+      if (changedIds.isNotEmpty()) {
+        val snapshots = semanticRetrievalService.snapshotRecordsForAssets(changedIds)
+        semanticRetrievalService.deleteRecordsForAssets(changedIds)
+        Log.d(TAG, "Re-indexing ${changedIds.size} edited item(s)")
+        snapshots
+      } else {
+        emptyMap()
+      }
     val unindexedIds =
       allIds.filter {
         (!indexedAssetIds.contains(it) || it in changedIds) && it !in runPreviouslyUnavailable
@@ -344,6 +335,10 @@ constructor(
         for (asset in allAssets) {
           if (asset.id in runFailedIds) continue
           if (asset.id in runPreviouslyUnavailable && asset.id !in runAttemptedIds) continue
+          // A changed item whose old rows were deleted must not get its new baseline unless the
+          // replacement actually succeeded; otherwise a stopped/cancelled run would mark it done
+          // with no searchable vector.
+          if (asset.id in changedIds && asset.id !in runMediaFingerprintUpdates) continue
           put(asset.id, asset.fingerprint)
         }
       }
@@ -434,6 +429,22 @@ constructor(
     // it finished embedding.
     val documentMetaUpdates = runDocumentMetaUpdates
 
+    suspend fun restoreChangedSnapshot(id: String) {
+      reindexSnapshots[id]?.let { snapshot ->
+        runCatching { semanticRetrievalService.restoreRecords(snapshot) }
+          .onFailure { Log.w(TAG, "Could not restore the previous embedding for $id", it) }
+      }
+    }
+
+    // Every early exit after the old rows were deleted goes through here, so a changed item that
+    // cannot be re-embedded keeps its previous vector instead of disappearing from search.
+    suspend fun failItem(id: String, reason: String?) {
+      restoreChangedSnapshot(id)
+      if (reason != null) recordFailure(id, reason)
+      processedCount++
+      publishProgress()
+    }
+
     for (id in unindexedIds) {
       if (isStopped) {
         Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
@@ -458,9 +469,7 @@ constructor(
           val document = documentById[id]
           if (document == null) {
             Log.d(TAG, "Skipping $id: document is no longer in the library")
-            recordFailure(id, "No longer in the library (removed or unreadable)")
-            processedCount++
-            publishProgress()
+            failItem(id, "No longer in the library (removed or unreadable)")
             continue
           }
           indexDocument(
@@ -473,9 +482,7 @@ constructor(
           val asset = assetById[id]
           if (asset == null) {
             Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
-            recordFailure(id, "No longer in the library (removed or excluded)")
-            processedCount++
-            publishProgress()
+            failItem(id, "No longer in the library (removed or excluded)")
             continue
           }
           // Re-check exclusions and hidden IDs before embedding so a folder excluded while this
@@ -484,22 +491,17 @@ constructor(
             id in photoLibraryService.getRemovedAssetIdentifiers() ||
               (asset.bucketId != null && asset.bucketId in photoLibraryService.getExcludedBucketIds())
           ) {
-            processedCount++
-            publishProgress()
+            failItem(id, null)
             continue
           }
           if (asset.isAudio) {
             if (!embedder.supportsAudio()) {
-              recordFailure(id, "The embedding model build on this device cannot embed audio")
-              processedCount++
-              publishProgress()
+              failItem(id, "The embedding model build on this device cannot embed audio")
               continue
             }
             val audio = photoLibraryService.loadAudioWindows(asset)
             if (audio.windows.isEmpty()) {
-              recordFailure(id, audio.failureReason ?: "No audible audio could be decoded")
-              processedCount++
-              publishProgress()
+              failItem(id, audio.failureReason ?: "No audible audio could be decoded")
               continue
             }
             indexedRecordIds =
@@ -517,9 +519,7 @@ constructor(
           } else {
             val imageDataList = photoLibraryService.loadKeyframeImages(asset, targetDimension = 1024)
             if (imageDataList.isEmpty()) {
-              recordFailure(id, "No readable frames could be extracted")
-              processedCount++
-              publishProgress()
+              failItem(id, "No readable frames could be extracted")
               continue
             }
 
@@ -546,6 +546,8 @@ constructor(
         }
         publishProgress()
       } catch (e: Exception) {
+        // A failed replacement must not leave the item unsearchable: put its old rows back first.
+        restoreChangedSnapshot(id)
         if (e is CancellationException) throw e
         val reason = "${e.javaClass.simpleName}: ${e.message}"
         Log.w(TAG, "*** Failed to index $id: $reason", e)
