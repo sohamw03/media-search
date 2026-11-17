@@ -18,13 +18,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,7 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.ModelStore
@@ -51,9 +48,8 @@ import java.text.NumberFormat
 import java.util.Locale
 
 /**
- * Everything about the on-device embedder that powers search: what it is, how it runs, and the
- * one action that removes it. Split out of the drawer so model details and model deletion live in
- * a single, inspectable place.
+ * A small dashboard for the embedder behind search: its identity, the numbers that describe it,
+ * how it runs, and the one destructive action. Kept visually calm so the details are easy to scan.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,7 +69,7 @@ fun AiModelScreen(
           Column {
             Text("AI Model", fontWeight = FontWeight.Bold)
             Text(
-              text = "The embedder behind every search",
+              text = "On-device search engine",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -92,82 +88,34 @@ fun AiModelScreen(
         Modifier.fillMaxSize()
           .padding(padding)
           .verticalScroll(rememberScrollState())
-          .padding(horizontal = 16.dp, vertical = 10.dp),
+          .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-      ModelHeroCard(status = status, accelerator = accelerator)
+      ModelHero(status = status)
 
-      Spacer(modifier = Modifier.height(18.dp))
-      SectionLabel("MODEL DETAILS")
-      Spacer(modifier = Modifier.height(8.dp))
-      Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
-      ) {
-        // Selectable so the file name or revision can be copied out without retyping.
-        SelectionContainer {
-          Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            DetailRow("Model", "EmbeddingGemma 2 · 740M")
-            DetailRow("File", ModelStore.MODEL_FILE_NAME)
-            DetailRow("Source", "HuggingFace · litert-community")
-            DetailRow("Revision", ModelStore.HF_COMMIT.take(8))
-            DetailRow("Accelerator", accelerator.label)
-            DetailRow("Embedding size", "${ModelProvider.EMBEDDING_DIMENSION} dimensions")
-            DetailRow("Max input tokens", "${ModelProvider.DEFAULT_MAX_INPUT_SEQUENCE_LENGTH}")
-            DetailRow("Vision tokens / image", "${ModelProvider.DEFAULT_VISION_TOKEN_BUDGET}")
-            DetailRow("Indexed items", formatCount(indexedCount), showDivider = false)
-          }
-        }
-      }
+      Spacer(modifier = Modifier.height(16.dp))
+      StatsGrid(indexedCount = indexedCount)
 
-      Spacer(modifier = Modifier.height(18.dp))
-      SectionLabel("STORAGE")
-      Spacer(modifier = Modifier.height(8.dp))
-      Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.errorContainer,
-        modifier = Modifier.fillMaxWidth(),
+      Spacer(modifier = Modifier.height(16.dp))
+      RuntimeCard(accelerator = accelerator)
+
+      Spacer(modifier = Modifier.height(16.dp))
+      ModelFileCard()
+
+      Spacer(modifier = Modifier.height(24.dp))
+      TextButton(
+        onClick = { showDeleteConfirm = true },
+        modifier = Modifier.align(Alignment.End),
       ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-          Row(verticalAlignment = Alignment.Top) {
-            Icon(
-              imageVector = Icons.Outlined.DeleteOutline,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.size(22.dp),
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "Delete model",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-              )
-              Text(
-                text =
-                  "Frees 462 MB on this device. Search stays unavailable until you download it " +
-                    "again.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-              )
-            }
-          }
-          Spacer(modifier = Modifier.height(12.dp))
-          Button(
-            onClick = { showDeleteConfirm = true },
-            colors =
-              ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError,
-              ),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Text("Delete model")
-          }
-        }
+        Icon(
+          imageVector = Icons.Outlined.DeleteOutline,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.error,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text("Delete model", color = MaterialTheme.colorScheme.error)
       }
-      Spacer(modifier = Modifier.height(8.dp))
+      Spacer(modifier = Modifier.height(16.dp))
     }
   }
 
@@ -183,113 +131,207 @@ fun AiModelScreen(
             viewModel.deleteModel()
           }
         ) {
-          Text("Delete")
+          Text("Delete", color = MaterialTheme.colorScheme.error)
         }
       },
-      dismissButton = {
-        TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
-      },
+      dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") } },
     )
   }
 }
 
 @Composable
-private fun ModelHeroCard(status: ModelStore.Status, accelerator: Accelerator) {
+private fun ModelHero(status: ModelStore.Status) {
   Surface(
-    shape = RoundedCornerShape(28.dp),
+    shape = RoundedCornerShape(32.dp),
     color = MaterialTheme.colorScheme.primaryContainer,
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Column(modifier = Modifier.padding(20.dp)) {
+    Column(modifier = Modifier.padding(22.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Surface(
           shape = CircleShape,
-          color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.10f),
-          modifier = Modifier.size(56.dp),
+          color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f),
+          modifier = Modifier.size(64.dp),
         ) {
           Box(contentAlignment = Alignment.Center) {
             Icon(
-              imageVector = Icons.Outlined.Memory,
+              imageVector = Icons.Default.Memory,
               contentDescription = null,
               tint = MaterialTheme.colorScheme.onPrimaryContainer,
-              modifier = Modifier.size(28.dp),
+              modifier = Modifier.size(32.dp),
             )
           }
         }
-        Spacer(modifier = Modifier.width(14.dp))
+        Spacer(modifier = Modifier.width(16.dp))
         Column(modifier = Modifier.weight(1f)) {
           Text(
             text = "EmbeddingGemma 2",
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onPrimaryContainer,
           )
           Text(
             text = "740M parameters · LiteRT-LM",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
           )
         }
       }
-
-      Spacer(modifier = Modifier.height(16.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        HeroChip(statusLabel(status))
-        HeroChip(accelerator.label)
-        HeroChip("462 MB")
+      Spacer(modifier = Modifier.height(18.dp))
+      Surface(
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Default.CheckCircle,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = statusLabel(status),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+        }
       }
     }
   }
 }
 
 @Composable
-private fun HeroChip(label: String) {
+private fun StatsGrid(indexedCount: Int) {
+  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      StatTile(
+        value = "${ModelProvider.EMBEDDING_DIMENSION}",
+        caption = "dimensions",
+        modifier = Modifier.weight(1f),
+      )
+      StatTile(
+        value = "${ModelProvider.DEFAULT_MAX_INPUT_SEQUENCE_LENGTH}",
+        caption = "max tokens",
+        modifier = Modifier.weight(1f),
+      )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      StatTile(
+        value = "${ModelProvider.DEFAULT_VISION_TOKEN_BUDGET}",
+        caption = "vision tokens",
+        modifier = Modifier.weight(1f),
+      )
+      StatTile(
+        value = formatCount(indexedCount),
+        caption = "items indexed",
+        modifier = Modifier.weight(1f),
+      )
+    }
+  }
+}
+
+@Composable
+private fun StatTile(value: String, caption: String, modifier: Modifier = Modifier) {
   Surface(
-    shape = RoundedCornerShape(50),
-    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.10f),
+    shape = RoundedCornerShape(24.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = modifier,
   ) {
-    Text(
-      text = label,
-      style = MaterialTheme.typography.labelMedium,
-      color = MaterialTheme.colorScheme.onPrimaryContainer,
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-    )
+    Column(modifier = Modifier.padding(16.dp)) {
+      Text(
+        text = value,
+        style = MaterialTheme.typography.headlineSmall,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.primary,
+      )
+      Text(
+        text = caption,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
   }
 }
 
 @Composable
-private fun SectionLabel(text: String) {
-  Text(
-    text = text,
-    style = MaterialTheme.typography.labelSmall,
-    color = MaterialTheme.colorScheme.onSurfaceVariant,
-    modifier = Modifier.padding(start = 4.dp),
-  )
+private fun RuntimeCard(accelerator: Accelerator) {
+  Surface(
+    shape = RoundedCornerShape(24.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+      Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.size(44.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Default.Memory,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+      }
+      Spacer(modifier = Modifier.width(14.dp))
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = "Running on ${accelerator.label}",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+          text = "Embeddings are computed on this device. Nothing is sent anywhere.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+  }
 }
 
 @Composable
-private fun DetailRow(label: String, value: String, showDivider: Boolean = true) {
-  Row(
-    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-    verticalAlignment = Alignment.CenterVertically,
+private fun ModelFileCard() {
+  Surface(
+    shape = RoundedCornerShape(24.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = Modifier.fillMaxWidth(),
   ) {
-    Text(
-      text = label,
-      style = MaterialTheme.typography.bodyMedium,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.weight(1f),
-    )
-    Spacer(modifier = Modifier.width(16.dp))
-    Text(
-      text = value,
-      style = MaterialTheme.typography.bodySmall,
-      textAlign = TextAlign.End,
-      color = MaterialTheme.colorScheme.onSurface,
-      modifier = Modifier.weight(1.2f),
-    )
-  }
-  if (showDivider) {
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+    // Selectable so the file name or revision can be copied out without retyping.
+    SelectionContainer {
+      Column(modifier = Modifier.padding(18.dp)) {
+        Text(
+          text = "Model file",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+          text = ModelStore.MODEL_FILE_NAME,
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Medium,
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+          text = "Source",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(text = "HuggingFace · litert-community", style = MaterialTheme.typography.bodySmall)
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+          text = "Revision",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(text = ModelStore.HF_COMMIT.take(8), style = MaterialTheme.typography.bodySmall)
+      }
+    }
   }
 }
 
