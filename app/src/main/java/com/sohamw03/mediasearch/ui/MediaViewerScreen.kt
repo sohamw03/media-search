@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,8 +22,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -57,7 +56,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -77,7 +75,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -170,16 +171,6 @@ fun MediaViewerScreen(
     }
   }
 
-  // The video player's stock controller and the audio page's transport controls both dock at the
-  // bottom of their page, which would otherwise draw them underneath this screen's own bottom
-  // chrome text. The media pages reserve the chrome's height (minus the navigation bar they
-  // already sit above) so the two can never overlap.
-  var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
-  val density = LocalDensity.current
-  val navBarInsetPx = WindowInsets.navigationBars.getBottom(density)
-  val pageBottomInsetPx =
-    if (chromeVisible) (bottomChromeHeightPx - navBarInsetPx).coerceAtLeast(0) else 0
-
   // A single player is reused for every video and audio file in the carousel.
   val player = remember { ExoPlayer.Builder(context).build() }
   DisposableEffect(Unit) {
@@ -238,7 +229,7 @@ fun MediaViewerScreen(
             player = player,
             isCurrentPage = page == pagerState.currentPage,
             photoLibraryService = photoLibraryService,
-            bottomInsetPx = pageBottomInsetPx,
+            bottomInsetPx = 0,
           )
         asset.isVideo ->
           VideoPage(
@@ -246,7 +237,7 @@ fun MediaViewerScreen(
             player = player,
             isCurrentPage = page == pagerState.currentPage,
             photoLibraryService = photoLibraryService,
-            bottomInsetPx = pageBottomInsetPx,
+            bottomInsetPx = 0,
           )
         else ->
           ImagePage(
@@ -260,6 +251,8 @@ fun MediaViewerScreen(
     if (chromeVisible) {
       ViewerTopChrome(
         asset = currentAsset,
+        position = pagerState.currentPage + 1,
+        count = assets.size,
         onClose = onDismiss,
         onFindSimilar = onFindSimilar,
         onShowInfo =
@@ -267,13 +260,6 @@ fun MediaViewerScreen(
             { infoRecordId = currentAsset.id }
           } else null,
         modifier = Modifier.align(Alignment.TopCenter),
-      )
-      ViewerBottomChrome(
-        asset = currentAsset,
-        position = pagerState.currentPage + 1,
-        count = assets.size,
-        modifier =
-          Modifier.align(Alignment.BottomCenter).onSizeChanged { bottomChromeHeightPx = it.height },
       )
     }
   }
@@ -294,9 +280,48 @@ fun MediaViewerScreen(
 // Chrome
 // -----------------------------------------------------------------------------------------------
 
+/** One-line text that ellipsizes from the start, so the deepest folder stays visible. */
+@Composable
+private fun StartEllipsisText(
+  text: String,
+  style: TextStyle,
+  color: Color,
+  modifier: Modifier = Modifier,
+) {
+  val measurer = rememberTextMeasurer()
+  BoxWithConstraints(modifier) {
+    val maxWidth = constraints.maxWidth
+    val display =
+      remember(text, maxWidth, style) {
+        if (maxWidth == Constraints.Infinity) {
+          text
+        } else {
+          val full = measurer.measure(text, style, maxLines = 1, softWrap = false)
+          if (full.size.width <= maxWidth) {
+            text
+          } else {
+            var low = 0
+            var high = text.length
+            while (low < high) {
+              val mid = (low + high + 1) / 2
+              val candidate = "…" + text.takeLast(mid)
+              val width =
+                measurer.measure(candidate, style, maxLines = 1, softWrap = false).size.width
+              if (width <= maxWidth) low = mid else high = mid - 1
+            }
+            "…" + text.takeLast(low)
+          }
+        }
+      }
+    Text(text = display, style = style, color = color, maxLines = 1, overflow = TextOverflow.Clip)
+  }
+}
+
 @Composable
 private fun ViewerTopChrome(
   asset: PhotoAsset?,
+  position: Int,
+  count: Int,
   onClose: () -> Unit,
   onFindSimilar: ((PhotoAsset) -> Unit)?,
   onShowInfo: (() -> Unit)?,
@@ -318,7 +343,32 @@ private fun ViewerTopChrome(
     IconButton(onClick = onClose, colors = buttonColors) {
       Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
     }
-    Spacer(modifier = Modifier.weight(1f))
+    if (asset != null) {
+      val directory = remember(asset.filePath) { asset.filePath.substringBeforeLast('/', "") }
+      Column(modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
+        Text(
+          text = asset.displayName.ifBlank { if (asset.isVideo) "Video" else "Photo" },
+          color = Color.White,
+          style = MaterialTheme.typography.bodyMedium,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (directory.isNotBlank()) {
+          StartEllipsisText(
+            text = directory,
+            color = Color.White.copy(alpha = 0.6f),
+            style = MaterialTheme.typography.labelSmall,
+          )
+        }
+        Text(
+          text = "$position of $count",
+          color = Color.White.copy(alpha = 0.7f),
+          style = MaterialTheme.typography.labelSmall,
+        )
+      }
+    } else {
+      Spacer(modifier = Modifier.weight(1f))
+    }
     if (asset != null && onFindSimilar != null) {
       IconButton(onClick = { onFindSimilar(asset) }, colors = buttonColors) {
         Icon(Icons.Default.Search, contentDescription = "Find similar", tint = Color.White)
@@ -337,49 +387,6 @@ private fun ViewerTopChrome(
         Icon(Icons.Default.Info, contentDescription = "Media details", tint = Color.White)
       }
     }
-  }
-}
-
-@Composable
-private fun ViewerBottomChrome(
-  asset: PhotoAsset?,
-  position: Int,
-  count: Int,
-  modifier: Modifier = Modifier,
-) {
-  Column(
-    modifier =
-      modifier
-        .fillMaxWidth()
-        .background(Color.Black.copy(alpha = 0.45f))
-        .navigationBarsPadding()
-        .padding(horizontal = 16.dp, vertical = 10.dp),
-  ) {
-    if (asset != null) {
-      Text(
-        text = asset.displayName.ifBlank { if (asset.isVideo) "Video" else "Photo" },
-        color = Color.White,
-        style = MaterialTheme.typography.bodyMedium,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      // The file name is already above, so only the folder is worth showing here.
-      val directory = remember(asset.filePath) { asset.filePath.substringBeforeLast('/', "") }
-      if (directory.isNotBlank()) {
-        Text(
-          text = directory,
-          color = Color.White.copy(alpha = 0.6f),
-          style = MaterialTheme.typography.labelSmall,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-    }
-    Text(
-      text = "$position of $count",
-      color = Color.White.copy(alpha = 0.7f),
-      style = MaterialTheme.typography.labelSmall,
-    )
   }
 }
 
