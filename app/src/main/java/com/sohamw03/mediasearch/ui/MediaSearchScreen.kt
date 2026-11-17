@@ -519,6 +519,7 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         viewModel = viewModel,
         gridState = gridState,
         isIndexingRunning = isIndexingRunning,
+        isCameraActive = isCameraActive,
       )
     },
   ) {
@@ -532,8 +533,10 @@ private fun MediaSearchHomeContent(
   viewModel: MediaSearchViewModel,
   gridState: LazyGridState,
   isIndexingRunning: Boolean,
+  isCameraActive: Boolean,
 ) {
   val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
 
   var hasRecordAudioPermission by
     remember {
@@ -637,6 +640,7 @@ private fun MediaSearchHomeContent(
   var showAiModel by remember { mutableStateOf(false) }
   var showAbout by remember { mutableStateOf(false) }
   var showUnavailableDetails by remember { mutableStateOf(false) }
+  var searchBarFocused by remember { mutableStateOf(false) }
 
   // The navigation drawer hosts the maintenance actions and the indexing toggle.
   val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -670,22 +674,38 @@ private fun MediaSearchHomeContent(
     "media-search-index-" + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) + ".db"
   }
 
-  // Back steps back through the gallery before it closes the app: first leave selection mode,
-  // then clear the active search. Fullscreen overlays are composed later, so they take back
-  // first (each with a predictive-back peek).
+  // A page or the camera owns back while it is open; the home handler must not clear the search
+  // underneath it. Composition order alone is too fragile for this, so gate it explicitly.
+  val anyOverlayOpen =
+    isCameraActive ||
+      drawerState.isOpen ||
+      viewerAssetId != null ||
+      showIndexes ||
+      showMediaSources ||
+      showAiModel ||
+      showAbout ||
+      showUnavailableDetails
+
+  BackHandler(enabled = drawerState.isOpen) {
+    drawerScope.launch { drawerState.close() }
+  }
+
+  // Back steps back through the home UI before it closes the app: first drop search focus (which
+  // also dismisses the keyboard), then leave selection mode/recording, then clear the query.
   BackHandler(
     enabled =
-      isSelectionMode ||
-        searchText.isNotEmpty() ||
-        searchAttachments.isNotEmpty() ||
-        isRecording
+      !anyOverlayOpen &&
+        (searchBarFocused ||
+          isSelectionMode ||
+          searchText.isNotEmpty() ||
+          searchAttachments.isNotEmpty() ||
+          isRecording)
   ) {
-    if (isSelectionMode) {
-      viewModel.exitSelectionMode()
-    } else if (isRecording) {
-      viewModel.cancelVoiceSearch()
-    } else {
-      viewModel.clearSearch()
+    when {
+      searchBarFocused -> focusManager.clearFocus()
+      isSelectionMode -> viewModel.exitSelectionMode()
+      isRecording -> viewModel.cancelVoiceSearch()
+      else -> viewModel.clearSearch()
     }
   }
 
@@ -735,7 +755,6 @@ private fun MediaSearchHomeContent(
 
   // Pause embedding inference while the grid is scrolling, and put the keyboard away while the
   // user browses photos.
-  val focusManager = LocalFocusManager.current
   LaunchedEffect(gridState) {
     snapshotFlow { gridState.isScrollInProgress }.collect {
       MediaIndexingCoordinator.isScrollInProgress = it
@@ -1311,6 +1330,7 @@ private fun MediaSearchHomeContent(
             canReadMedia = canReadMedia || allDocuments.isNotEmpty(),
             canSearchMedia = canReadMedia,
             onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
+            onSearchFocusChanged = { searchBarFocused = it },
             onRemoveSearchAttachment = viewModel::removeSearchAttachment,
             onCameraSearch = {
               focusManager.clearFocus()
@@ -1893,6 +1913,7 @@ private fun FloatingSearchBar(
   canReadMedia: Boolean,
   canSearchMedia: Boolean = canReadMedia,
   onSearchTextChanged: (String) -> Unit,
+  onSearchFocusChanged: (Boolean) -> Unit,
   onRemoveSearchAttachment: (Long) -> Unit,
   onCameraSearch: () -> Unit,
   onPickFiles: () -> Unit,
@@ -2058,6 +2079,7 @@ private fun FloatingSearchBar(
                       fieldValue.copy(selection = TextRange(0, fieldValue.text.length))
                   }
                   focused = state.isFocused
+                  onSearchFocusChanged(state.isFocused)
                 },
             enabled = canReadMedia && !isRecording,
             singleLine = true,
