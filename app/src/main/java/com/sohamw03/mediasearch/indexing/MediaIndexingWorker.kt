@@ -472,12 +472,13 @@ constructor(
             failItem(id, "No longer in the library (removed or unreadable)")
             continue
           }
-          indexDocument(
-            document = document,
-            documentTextExtractor = documentTextExtractor,
-            semanticRetrievalService = semanticRetrievalService,
-            metaUpdates = documentMetaUpdates,
-          )
+          indexedRecordIds =
+            indexDocument(
+              document = document,
+              documentTextExtractor = documentTextExtractor,
+              semanticRetrievalService = semanticRetrievalService,
+              metaUpdates = documentMetaUpdates,
+            )
         } else {
           val asset = assetById[id]
           if (asset == null) {
@@ -575,15 +576,16 @@ constructor(
   }
 
   /**
-   * Extracts one document and stores exactly one vector for it. The extractor merges page/section
-   * embeddings inside [SemanticRetrievalService.addMultimodalRecord].
+   * Extracts one document and stores one vector per passage (page, text chunk, or page image).
+   * Child IDs use the indexer's existing `_part_<n>` convention, so search keeps collapsing them
+   * into a single best result per document and edit/prune operations still target the base ID.
    */
   private suspend fun indexDocument(
     document: DocumentAsset,
     documentTextExtractor: DocumentTextExtractor,
     semanticRetrievalService: SemanticRetrievalService,
     metaUpdates: MutableMap<String, DocumentIndexMeta>,
-  ) {
+  ): List<String> {
     val extraction = documentTextExtractor.extract(document)
     if (extraction.textChars == 0 && extraction.parts.none { it is EmbedPart.Image }) {
       throw IllegalStateException("No readable content was found")
@@ -606,11 +608,13 @@ constructor(
         extraction.pageCount?.let { put("pageCount", it.toString()) }
         if (extraction.snippet.isNotBlank()) put("snippet", extraction.snippet)
       }
-    semanticRetrievalService.addMultimodalRecord(
-      id = document.id,
-      parts = extraction.parts,
-      metadata = metadata,
-    )
+    val groups = documentRecordGroups(extraction.parts)
+    val recordIds =
+      groups.mapIndexed { index, parts ->
+        val id = "${document.id}_part_$index"
+        semanticRetrievalService.addMultimodalRecord(id = id, parts = parts, metadata = metadata)
+        id
+      }
     metaUpdates[document.id] =
       DocumentIndexMeta(
         scanned = extraction.scanned,
@@ -620,6 +624,21 @@ constructor(
         lastModified = document.lastModified,
         sizeBytes = document.sizeBytes,
       )
+    return recordIds
+  }
+
+  /**
+   * Groups extracted parts into per-passage records. The title part is folded into the first group
+   * so each document keeps its name in the embedding without spending an inference on it alone.
+   */
+  private fun documentRecordGroups(parts: List<EmbedPart>): List<List<EmbedPart>> {
+    if (parts.isEmpty()) return emptyList()
+    val groups = parts.drop(1).map { listOf(it) }.toMutableList()
+    if (groups.isEmpty()) groups += listOf(parts.first()) else groups[0] = listOf(parts.first()) + groups[0]
+    if (groups.size <= MAX_DOCUMENT_RECORDS) return groups
+    val capped = groups.take(MAX_DOCUMENT_RECORDS - 1).toMutableList()
+    capped += groups.drop(MAX_DOCUMENT_RECORDS - 1).flatten()
+    return capped
   }
 
   /**
@@ -730,6 +749,9 @@ constructor(
 
     /** Maximum number of recent record IDs kept in progress updates for the UI. */
     private const val MAX_RECENT_INDEXED_IDS = 64
+
+    /** Caps rows per document; overflow parts are merged into the last record. */
+    private const val MAX_DOCUMENT_RECORDS = 40
 
     const val KEY_MODEL_PATH = "key_media_indexing_model_path"
     const val KEY_ACCELERATOR = "key_media_indexing_accelerator"
