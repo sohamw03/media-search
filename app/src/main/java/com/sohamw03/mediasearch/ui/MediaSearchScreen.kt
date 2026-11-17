@@ -85,7 +85,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -943,8 +942,8 @@ private fun MediaSearchHomeContent(
             icon = Icons.Default.Sync,
             label = "Index in background",
             supporting =
-              if (backgroundIndexingEnabled) "Keeps indexing while you're away"
-              else "Pauses when you leave the app",
+              if (backgroundIndexingEnabled) "Runs in the background"
+              else "Only while the app is open",
             checked = backgroundIndexingEnabled,
             onCheckedChange = viewModel::setBackgroundIndexingEnabled,
           )
@@ -1077,8 +1076,10 @@ private fun MediaSearchHomeContent(
               Text(
                 text =
                   when {
-                    seedAttachment != null && searchText.isBlank() -> "Similar to"
-                    seedAttachment != null -> "Similar to · \"${searchText.trim()}\""
+                    seedAttachment != null && searchText.isBlank() ->
+                      "Similar to ${seedAttachment.shortLabel}"
+                    seedAttachment != null ->
+                      "Similar to ${seedAttachment.shortLabel} · \"${searchText.trim()}\""
                     searchText.isBlank() ->
                       if (shownResults.size == 1) "1 result" else "${shownResults.size} results"
                     else ->
@@ -1882,7 +1883,7 @@ private fun SelectionBottomBar(
       )
       if (onFindSimilar != null) {
         IconButton(onClick = onFindSimilar) {
-          Icon(Icons.Default.ImageSearch, contentDescription = "Find similar")
+          Icon(Icons.Default.Search, contentDescription = "Find similar")
         }
       }
       IconButton(onClick = onShare, enabled = shareEnabled) {

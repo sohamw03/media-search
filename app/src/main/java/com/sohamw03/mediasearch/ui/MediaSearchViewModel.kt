@@ -1692,12 +1692,29 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     exitSelectionMode()
     // A fresh item query: old text would silently change what the user selected.
     _searchText.value = ""
-    val kind = if (asset.isVideo) SearchAttachmentKind.Video else SearchAttachmentKind.Image
+    val kind =
+      when {
+        asset.isAudio -> SearchAttachmentKind.Audio
+        asset.isVideo -> SearchAttachmentKind.Video
+        else -> SearchAttachmentKind.Image
+      }
     val attachment =
       SearchAttachment(
         id = nextAttachmentId.getAndIncrement(),
-        displayName = asset.displayName.ifBlank { if (asset.isVideo) "Video" else "Photo" },
-        mimeType = if (asset.isVideo) "video/*" else "image/*",
+        displayName =
+          asset.displayName.ifBlank {
+            when (kind) {
+              SearchAttachmentKind.Audio -> "Audio"
+              SearchAttachmentKind.Video -> "Video"
+              else -> "Photo"
+            }
+          },
+        mimeType =
+          when (kind) {
+            SearchAttachmentKind.Audio -> "audio/*"
+            SearchAttachmentKind.Video -> "video/*"
+            else -> "image/*"
+          },
         kind = kind,
         sourceUri = asset.contentUri,
         seedAssetId = asset.id,
@@ -1967,7 +1984,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             }
             return@launch
           }
-          val input = buildQueryInput(query, attachments)
+          val input = buildQueryInput(query, attachments, service)
           if (generation != searchGeneration) return@launch
           // The embed + store scan is blocking, so a cancelled search can't be interrupted.
           // Serialize queries and re-check the generation inside the lock: stale queries queued
@@ -1985,13 +2002,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 // Tell background embedding to yield while this query needs the shared engine.
                 MediaIndexingCoordinator.isForegroundQueryActive = true
                 when {
+                  input.storedEmbedding != null ->
+                    service.retrieveByEmbedding(input.storedEmbedding, limit = 1000, kinds = kinds)
                   textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
                   input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
                     service.retrieveEntities(input.typedText, limit = 1000, kinds = kinds)
                   else ->
                     service.retrieveEntities(
                       parts = textParts + input.mediaParts,
-                      excludeIds = input.seedIds,
+                      excludeIds = emptySet(),
                       limit = 1000,
                       kinds = kinds,
                     )
@@ -2017,21 +2036,28 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       }
   }
 
-  /** One search request: text, attached media parts, and the library items to exclude. */
+  /** One search request: text, attached media parts, or an embedding already in the index. */
   private data class QueryInput(
     val typedText: String,
     val attachedText: String,
     val mediaParts: List<EmbedPart>,
-    val seedIds: Set<String>,
+    val storedEmbedding: FloatArray? = null,
   )
 
-  /** Uses the library's representative bitmap for Find Similar, including audio cover art. */
+  /** Uses the library's cached keyframe for photo/video; other modalities use the attachment loader. */
   private suspend fun partsForAttachment(attachment: SearchAttachment): List<EmbedPart> {
     val seedId = attachment.seedAssetId ?: return attachmentLoader.partsFor(attachment)
     val asset = currentAssetMap()[seedId] ?: photoLibraryService.fetchAsset(seedId) ?: return emptyList()
-    val bitmap = photoLibraryService.loadBitmap(asset, targetDimension = 1024) ?: return emptyList()
-    // PhotoLibraryService owns and caches this bitmap; do not recycle it after encoding.
-    return listOf(EmbedPart.Image(ImageUtils.encodeTga(bitmap)))
+    return when (attachment.kind) {
+      SearchAttachmentKind.Image,
+      SearchAttachmentKind.Video,
+      -> {
+        val bitmap = photoLibraryService.loadBitmap(asset, targetDimension = 1024) ?: return emptyList()
+        // PhotoLibraryService owns and caches this bitmap; do not recycle it after encoding.
+        listOf(EmbedPart.Image(ImageUtils.encodeTga(bitmap)))
+      }
+      else -> attachmentLoader.partsFor(attachment)
+    }
   }
 
   /**
@@ -2043,13 +2069,24 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private suspend fun buildQueryInput(
     typedQuery: String,
     attachments: List<SearchAttachment>,
+    service: SemanticRetrievalService,
   ): QueryInput {
+    // A single "find similar" from a library item already has a vector. Score with it directly
+    // instead of decoding the file and running another inference.
+    if (typedQuery.isBlank() && attachments.size == 1) {
+      val seedId = attachments.first().seedAssetId
+      if (seedId != null) {
+        val stored = service.fetchRecord(seedId)?.embeddings
+        if (stored != null && stored.isNotEmpty()) {
+          return QueryInput("", "", emptyList(), storedEmbedding = stored)
+        }
+      }
+    }
+
     val attachedText = StringBuilder()
     var attachedTextChars = 0
     val mediaParts = mutableListOf<EmbedPart>()
-    val seedIds = mutableSetOf<String>()
     for (attachment in attachments) {
-      attachment.seedAssetId?.let { seedIds += it }
       val parts =
         attachmentParts[attachment.id]
           ?: partsForAttachment(attachment).also { attachmentParts[attachment.id] = it }
@@ -2071,7 +2108,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       typedText = cappedQuery(typedQuery),
       attachedText = attachedText.toString().trim(),
       mediaParts = mediaParts,
-      seedIds = seedIds,
     )
   }
 
@@ -2371,10 +2407,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (assetId != null && !isSelectableItem(assetId)) return
     val alreadyActive = _isSelectionModeActive.value
     _isSelectionModeActive.value = true
-    // Only seed the selection on the first entry; long-pressing again inside selection mode must
-    // not throw away what is already picked (it just starts a new drag anchored on that item).
-    if (assetId != null && (!alreadyActive || _selectedIds.value.isEmpty())) {
-      _selectedIds.value = setOf(assetId)
+    if (assetId != null) {
+      if (!alreadyActive || _selectedIds.value.isEmpty()) {
+        _selectedIds.value = setOf(assetId)
+      } else {
+        // A long press inside selection mode must add the pressed item. Slide-select also does
+        // this, but relying on it alone left a hold-without-drag after a filter change unselected.
+        _selectedIds.update { it + assetId }
+      }
     }
   }
 

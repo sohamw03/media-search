@@ -35,7 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
-import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
@@ -47,6 +47,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -302,6 +303,9 @@ private fun ViewerTopChrome(
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  // The scrim is dark, but the light theme's content color is near-black: the default ripple would
+  // be black on black. Force a white interaction color for every chrome button.
+  val buttonColors = IconButtonDefaults.iconButtonColors(contentColor = Color.White)
   Row(
     modifier =
       modifier
@@ -311,25 +315,25 @@ private fun ViewerTopChrome(
         .padding(horizontal = 6.dp, vertical = 2.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    IconButton(onClick = onClose) {
+    IconButton(onClick = onClose, colors = buttonColors) {
       Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
     }
     Spacer(modifier = Modifier.weight(1f))
     if (asset != null && onFindSimilar != null) {
-      IconButton(onClick = { onFindSimilar(asset) }) {
-        Icon(Icons.Default.ImageSearch, contentDescription = "Find similar", tint = Color.White)
+      IconButton(onClick = { onFindSimilar(asset) }, colors = buttonColors) {
+        Icon(Icons.Default.Search, contentDescription = "Find similar", tint = Color.White)
       }
     }
     if (asset != null) {
-      IconButton(onClick = { ShareUtils.shareAsset(context, asset) }) {
+      IconButton(onClick = { ShareUtils.shareAsset(context, asset) }, colors = buttonColors) {
         Icon(Icons.Default.Share, contentDescription = "Share", tint = Color.White)
       }
-      IconButton(onClick = { ShareUtils.openWith(context, asset) }) {
+      IconButton(onClick = { ShareUtils.openWith(context, asset) }, colors = buttonColors) {
         Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open with", tint = Color.White)
       }
     }
     if (onShowInfo != null) {
-      IconButton(onClick = onShowInfo) {
+      IconButton(onClick = onShowInfo, colors = buttonColors) {
         Icon(Icons.Default.Info, contentDescription = "Media details", tint = Color.White)
       }
     }

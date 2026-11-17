@@ -854,6 +854,13 @@ open class SemanticRetrievalService(
     }
   }
 
+  /** Scores with an embedding already stored in the index, without running the model again. */
+  suspend fun retrieveByEmbedding(
+    queryVec: FloatArray,
+    limit: Int = 1000,
+    kinds: Set<RetrievalKind>? = null,
+  ): List<SemanticRetrievalResult> = searchMemory(queryVec, limit, kinds)
+
   open suspend fun retrieveEntities(
     queryText: String,
     limit: Int = 1000,
