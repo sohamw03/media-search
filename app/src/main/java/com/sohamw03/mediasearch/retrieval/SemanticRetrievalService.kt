@@ -49,6 +49,15 @@ private fun EmbedPart.toTaskPart(defaultImageUri: Uri): Part =
     is EmbedPart.Audio -> AudioPart(toAudioData())
   }
 
+/** Coarse media kind stored alongside each in-memory embedding for filtered search. */
+enum class RetrievalKind {
+  PHOTO,
+  VIDEO,
+  AUDIO,
+  DOCUMENT,
+  UNKNOWN,
+}
+
 data class SemanticRetrievalResult(
   val id: String,
   val embeddings: FloatArray,
@@ -716,7 +725,22 @@ open class SemanticRetrievalService(
    * Kotlin makes a query a plain cosine scan (~4k vectors costs single-digit milliseconds) and
    * leaves the store for inserts, deletes and lookups.
    */
-  private data class MemoryRecord(val id: String, val embedding: FloatArray)
+  private data class MemoryRecord(
+    val id: String,
+    val embedding: FloatArray,
+    val kind: RetrievalKind,
+  )
+
+  private fun recordKind(record: RetrievalRecord): RetrievalKind {
+    val metadata = decodeMetadataFromStore(record.metadata.orEmpty())
+    return when {
+      metadata["isDocument"] == "true" -> RetrievalKind.DOCUMENT
+      metadata["isAudio"] == "true" -> RetrievalKind.AUDIO
+      metadata["isVideo"] == "true" -> RetrievalKind.VIDEO
+      metadata["displayName"] != null -> RetrievalKind.PHOTO
+      else -> RetrievalKind.UNKNOWN
+    }
+  }
 
   private val memoryIndexMutex = Mutex()
   @Volatile private var memoryRecords: List<MemoryRecord> = emptyList()
@@ -749,7 +773,7 @@ open class SemanticRetrievalService(
           for (record in vectorStore.get(batch)) {
             fetched += record.id
             if (record.embeddings.isNotEmpty()) {
-              additions += MemoryRecord(record.id, record.embeddings)
+              additions += MemoryRecord(record.id, record.embeddings, recordKind(record))
             }
           }
         }
@@ -788,9 +812,16 @@ open class SemanticRetrievalService(
   private suspend fun searchMemory(
     queryVec: FloatArray,
     limit: Int,
+    kinds: Set<RetrievalKind>? = null,
   ): List<SemanticRetrievalResult> {
     ensureMemoryIndex()
-    val records = memoryRecords
+    val records =
+      if (kinds == null) {
+        memoryRecords
+      } else {
+        // Unknown records stay visible: an imported index may predate the type metadata.
+        memoryRecords.filter { it.kind in kinds || it.kind == RetrievalKind.UNKNOWN }
+      }
     if (records.isEmpty() || limit <= 0 || queryVec.isEmpty()) return emptyList()
     return withContext(Dispatchers.Default) {
       var queryNorm = 0f
@@ -826,8 +857,9 @@ open class SemanticRetrievalService(
   open suspend fun retrieveEntities(
     queryText: String,
     limit: Int = 1000,
+    kinds: Set<RetrievalKind>? = null,
   ): List<SemanticRetrievalResult> =
-    retrieveEntitiesInternal(queryText, limit, metadataFilter = emptyMap())
+    retrieveEntitiesInternal(queryText, limit, metadataFilter = emptyMap(), kinds = kinds)
 
   /**
    * Retrieves entities matching [queryText], restricted to records whose metadata contains every
@@ -853,6 +885,7 @@ open class SemanticRetrievalService(
     queryText: String,
     limit: Int,
     metadataFilter: Map<String, String> = emptyMap(),
+    kinds: Set<RetrievalKind>? = null,
   ): List<SemanticRetrievalResult> {
     // Trim at the boundary too: surrounding whitespace must never produce a different embedding,
     // even if a future caller forgets to normalize its input.
@@ -861,7 +894,7 @@ open class SemanticRetrievalService(
     if (metadataFilter.isEmpty()) {
       val startedAt = System.nanoTime()
       val queryVec = withContext(ioDispatcher) { generateEmbeddingForText(normalizedQuery) }
-      return searchMemory(queryVec, limit).also {
+      return searchMemory(queryVec, limit, kinds).also {
         Log.d(
           TAG,
           "Text search: ${it.size} hits in ${(System.nanoTime() - startedAt) / 1_000_000} ms",
@@ -945,6 +978,7 @@ open class SemanticRetrievalService(
     parts: List<EmbedPart>,
     excludeIds: Set<String> = emptySet(),
     limit: Int = 1000,
+    kinds: Set<RetrievalKind>? = null,
   ): List<SemanticRetrievalResult> {
     if (limit <= 0) return emptyList()
     val queryParts =
@@ -959,7 +993,7 @@ open class SemanticRetrievalService(
     val queryVec = withContext(ioDispatcher) { generateEmbeddingForParts(queryParts) }
     val candidatesToFetch =
       (limit.toLong() + excludeIds.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-    return searchMemory(queryVec, candidatesToFetch)
+    return searchMemory(queryVec, candidatesToFetch, kinds)
       .asSequence()
       .filterNot { it.id in excludeIds }
       .take(limit)

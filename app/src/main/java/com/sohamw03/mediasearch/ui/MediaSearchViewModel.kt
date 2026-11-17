@@ -36,6 +36,7 @@ import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.MediaBucket
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
+import com.sohamw03.mediasearch.retrieval.RetrievalKind
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
 import com.sohamw03.mediasearch.search.AudioClipRecorder
@@ -803,6 +804,27 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (filters == _mediaTypeFilters.value) return
     _mediaTypeFilters.value = filters
     AppPreferences.setMediaTypeFilters(getApplication(), filters.map { it.name }.toSet())
+    // Filters are applied during scoring, so an active query must run again to reach matches that
+    // were previously below the unfiltered top-1000 cut.
+    if (_searchText.value.isNotBlank() || _searchAttachments.value.isNotEmpty()) {
+      launchSearch(immediate = true)
+    }
+  }
+
+  /** Record kinds for the current chips; null means "All". */
+  private fun activeRetrievalKinds(): Set<RetrievalKind>? {
+    val filters = _mediaTypeFilters.value
+    if (filters.isEmpty()) return null
+    return filters.mapNotNull {
+        when (it) {
+          MediaTypeFilter.All -> null
+          MediaTypeFilter.Photos -> RetrievalKind.PHOTO
+          MediaTypeFilter.Videos -> RetrievalKind.VIDEO
+          MediaTypeFilter.Audio -> RetrievalKind.AUDIO
+          MediaTypeFilter.Documents -> RetrievalKind.DOCUMENT
+        }
+      }
+      .toSet()
   }
 
   /**
@@ -1957,6 +1979,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 if (input.typedText.isNotEmpty()) add(EmbedPart.Text(input.typedText))
                 if (input.attachedText.isNotEmpty()) add(EmbedPart.Text(input.attachedText))
               }
+            val kinds = activeRetrievalKinds()
             val results =
               try {
                 // Tell background embedding to yield while this query needs the shared engine.
@@ -1964,12 +1987,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 when {
                   textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
                   input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
-                    service.retrieveEntities(input.typedText, limit = 1000)
+                    service.retrieveEntities(input.typedText, limit = 1000, kinds = kinds)
                   else ->
                     service.retrieveEntities(
                       parts = textParts + input.mediaParts,
                       excludeIds = input.seedIds,
                       limit = 1000,
+                      kinds = kinds,
                     )
                 }
               } finally {
