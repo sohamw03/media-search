@@ -49,6 +49,7 @@ fun AboutScreen(onDismiss: () -> Unit) {
   val context = LocalContext.current
   val uriHandler = LocalUriHandler.current
   val versionName = remember(context) { packageVersionName(context) }
+  val scrollState = rememberScrollState()
 
   Scaffold(
     topBar = {
@@ -66,7 +67,8 @@ fun AboutScreen(onDismiss: () -> Unit) {
       modifier =
         Modifier.fillMaxSize()
           .padding(padding)
-          .verticalScroll(rememberScrollState())
+          .minusculeScrollbar(scrollState)
+          .verticalScroll(scrollState)
           .padding(horizontal = 24.dp, vertical = 32.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {

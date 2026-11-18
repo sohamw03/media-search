@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -83,6 +84,7 @@ fun IndexesScreen(
   val isBusy by viewModel.isIndexMaintenanceRunning.collectAsState()
   val indexedIds by viewModel.indexedIds.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
+  val listState = rememberLazyListState()
   var pendingAction by remember { mutableStateOf<IndexMaintenanceAction?>(null) }
   var pendingActivate by remember { mutableStateOf<IndexVersion?>(null) }
   var pendingDelete by remember { mutableStateOf<IndexVersion?>(null) }
@@ -109,7 +111,9 @@ fun IndexesScreen(
     }
   ) { padding ->
     LazyColumn(
-      modifier = Modifier.fillMaxSize().padding(padding),
+      state = listState,
+      modifier =
+        Modifier.fillMaxSize().padding(padding).minusculeScrollbar(listState),
       contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {

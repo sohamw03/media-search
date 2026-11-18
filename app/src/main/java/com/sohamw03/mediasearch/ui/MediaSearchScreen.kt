@@ -873,8 +873,14 @@ private fun MediaSearchHomeContent(
         !showAiModel &&
         !showAbout,
     drawerContent = {
+      val drawerScrollState = rememberScrollState()
       ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
-        Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+        Column(
+          modifier =
+            Modifier.weight(1f)
+              .minusculeScrollbar(drawerScrollState)
+              .verticalScroll(drawerScrollState),
+        ) {
           // 12 dp keeps the header's rounded press target off the sheet's top edge without making
           // the title feel low.
           Spacer(modifier = Modifier.height(12.dp))
@@ -1127,6 +1133,7 @@ private fun MediaSearchHomeContent(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier =
                   Modifier.fillMaxSize()
+                    .minusculeScrollbar(gridState)
                     .gridSlideSelect(
                       gridState = gridState,
                       selectionMode = isSelectionMode,
@@ -1231,6 +1238,7 @@ private fun MediaSearchHomeContent(
               verticalArrangement = Arrangement.spacedBy(4.dp),
               modifier =
                 Modifier.fillMaxSize()
+                  .minusculeScrollbar(gridState)
                   .gridSlideSelect(
                     gridState = gridState,
                     selectionMode = isSelectionMode,

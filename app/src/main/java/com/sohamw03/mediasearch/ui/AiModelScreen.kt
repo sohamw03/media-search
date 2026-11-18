@@ -83,11 +83,14 @@ fun AiModelScreen(
       )
     }
   ) { padding ->
+    val scrollState = rememberScrollState()
+
     Column(
       modifier =
         Modifier.fillMaxSize()
           .padding(padding)
-          .verticalScroll(rememberScrollState())
+          .minusculeScrollbar(scrollState)
+          .verticalScroll(scrollState)
           .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
       ModelHero(status = status)

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -275,8 +276,11 @@ private fun FolderSourcesTab(
     return
   }
 
+  val listState = rememberLazyListState()
+
   LazyColumn(
-    modifier = Modifier.fillMaxSize(),
+    state = listState,
+    modifier = Modifier.fillMaxSize().minusculeScrollbar(listState),
     contentPadding = PaddingValues(vertical = 8.dp),
   ) {
     item {
@@ -412,8 +416,11 @@ private fun DocumentSourcesTab(
       counts
     }
 
+  val listState = rememberLazyListState()
+
   LazyColumn(
-    modifier = Modifier.fillMaxSize(),
+    state = listState,
+    modifier = Modifier.fillMaxSize().minusculeScrollbar(listState),
     contentPadding = PaddingValues(vertical = 8.dp),
   ) {
     item {
