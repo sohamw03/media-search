@@ -2,6 +2,8 @@ package com.sohamw03.mediasearch.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,23 +16,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -54,6 +53,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sohamw03.mediasearch.data.IndexVersion
 import java.text.NumberFormat
@@ -61,16 +62,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Maintenance actions that need a confirmation before running. */
-private enum class IndexMaintenanceAction {
-  REBUILD,
-  DELETE_DATA,
-}
-
 /**
- * Lists every index on the device - the active one and the older ones kept aside - so the user can
- * switch between them and carry on indexing from whichever they pick. Also hosts the index
- * maintenance actions: importing a database file, rebuilding, and wiping the active index.
+ * The single index page: the index search uses, the older ones kept aside, and the maintenance
+ * actions that change them.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,14 +72,14 @@ fun IndexesScreen(
   viewModel: MediaSearchViewModel,
   onDismiss: () -> Unit,
   onExport: () -> Unit,
+  isIndexingRunning: Boolean,
 ) {
   val versions by viewModel.indexVersions.collectAsState()
   val activeId by viewModel.activeIndexVersionId.collectAsState()
   val isBusy by viewModel.isIndexMaintenanceRunning.collectAsState()
   val indexedIds by viewModel.indexedIds.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
-  val listState = rememberLazyListState()
-  var pendingAction by remember { mutableStateOf<IndexMaintenanceAction?>(null) }
+  var showRebuildConfirm by remember { mutableStateOf(false) }
   var pendingActivate by remember { mutableStateOf<IndexVersion?>(null) }
   var pendingDelete by remember { mutableStateOf<IndexVersion?>(null) }
 
@@ -96,11 +90,29 @@ fun IndexesScreen(
 
   LaunchedEffect(indexedIds.size, isIndexReady) { viewModel.refreshIndexVersions() }
 
+  val activeVersion = versions.firstOrNull { it.id == activeId }
+  // Without an active entry the list is still loading; showing it as "other" would be wrong.
+  val otherVersions =
+    if (activeVersion == null) emptyList() else versions.filter { it.id != activeId }
+  val statusLabel =
+    when {
+      isBusy -> "Working…"
+      isIndexingRunning -> "Indexing…"
+      else -> "Active"
+    }
+
   Scaffold(
     topBar = {
       TopAppBar(
         title = {
-          Text("Indexes", fontWeight = FontWeight.Bold)
+          Column {
+            Text("Index", fontWeight = FontWeight.Bold)
+            Text(
+              text = "Search data on this device",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         },
         navigationIcon = {
           IconButton(onClick = onDismiss) {
@@ -108,95 +120,135 @@ fun IndexesScreen(
           }
         },
       )
-    }
+    },
   ) { padding ->
-    LazyColumn(
-      state = listState,
+    val scrollState = rememberScrollState()
+    Column(
       modifier =
-        Modifier.fillMaxSize().padding(padding).minusculeScrollbar(listState),
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxSize()
+          .padding(padding)
+          .minusculeScrollbar(scrollState)
+          .verticalScroll(scrollState)
+          .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-      item {
-        MaintenanceActions(
-          isBusy = isBusy,
-          onAction = { pendingAction = it },
-          onImport = { importLauncher.launch(arrayOf("*/*")) },
-          onExport = onExport,
+      if (activeVersion == null) {
+        Text(
+          text = "No index yet.",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
         )
+      } else {
+        ActiveIndexHero(version = activeVersion, statusLabel = statusLabel)
+        AnimatedVisibility(visible = isBusy) {
+          LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+        }
       }
 
-      item {
-        Spacer(modifier = Modifier.height(2.dp))
+      Spacer(modifier = Modifier.height(16.dp))
+
+      if (otherVersions.isNotEmpty()) {
         Text(
-          text = "YOUR INDEXES",
+          text = "Other indexes",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Spacer(modifier = Modifier.height(12.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          for (version in otherVersions) {
+            IndexVersionCard(
+              version = version,
+              isBusy = isBusy,
+              onSwitch = { pendingActivate = version },
+              onDelete = { pendingDelete = version },
+            )
+          }
+        }
+        Spacer(modifier = Modifier.height(16.dp))
       }
 
-      items(versions, key = { it.id }) { version ->
-        IndexVersionCard(
-          version = version,
-          isActive = version.id == activeId,
-          isBusy = isBusy,
-          onActivate = { pendingActivate = version },
-          onDelete = { pendingDelete = version },
-        )
-      }
-
-      if (versions.isEmpty()) {
-        item {
-          Text(
-            text = "No indexes yet. Import an index file, or build one on this device by " +
-              "letting indexing run.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+      Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+          IndexActionRow(
+            icon = Icons.Default.Download,
+            title = "Import index",
+            supporting = "Add a .db from another phone",
+            actionLabel = "Import",
+            onClick = { importLauncher.launch(arrayOf("*/*")) },
+            iconContainer = MaterialTheme.colorScheme.primaryContainer,
+            iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+            buttonContainer = MaterialTheme.colorScheme.primary,
+            buttonContent = MaterialTheme.colorScheme.onPrimary,
+            enabled = !isBusy,
+          )
+          ActionDivider()
+          IndexActionRow(
+            icon = Icons.Default.Upload,
+            title = "Export active index",
+            supporting = "Save a copy of the one you're using",
+            actionLabel = "Export",
+            onClick = onExport,
+            iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+            iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+            buttonContainer = MaterialTheme.colorScheme.secondaryContainer,
+            buttonContent = MaterialTheme.colorScheme.onSecondaryContainer,
+            enabled = !isBusy,
           )
         }
+      }
+
+      Spacer(modifier = Modifier.height(24.dp))
+      TextButton(
+        onClick = { showRebuildConfirm = true },
+        enabled = !isBusy,
+        modifier = Modifier.align(Alignment.End),
+        colors =
+          ButtonDefaults.textButtonColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
+            contentColor = MaterialTheme.colorScheme.error,
+          ),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.DeleteOutline,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.error,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text("Rebuild from scratch", color = MaterialTheme.colorScheme.error)
       }
     }
   }
 
-  val action = pendingAction
-  if (action != null) {
-    val (title, message, confirmLabel) =
-      when (action) {
-        IndexMaintenanceAction.REBUILD ->
-          Triple(
-            "Rebuild the search index?",
-            "Every photo and video will be embedded again in the active index. This can take a " +
-              "while on large libraries.",
-            "Rebuild",
-          )
-        IndexMaintenanceAction.DELETE_DATA ->
-          Triple(
-            "Delete the active index?",
-            "The active index and all of its data are deleted, and a fresh empty index takes its " +
-              "place on this list. Search returns nothing until you rebuild or switch to another " +
-              "index; other indexes are untouched.",
-            "Delete",
-          )
-      }
+  if (showRebuildConfirm) {
     AlertDialog(
-      onDismissRequest = { pendingAction = null },
-      title = { Text(title) },
-      text = { Text(message) },
+      onDismissRequest = { showRebuildConfirm = false },
+      title = { Text("Rebuild from scratch?") },
+      text = {
+        Text(
+          "Everything in the active index is deleted — all vectors, the indexing baseline, the " +
+            "couldn't-read list, and parked embeddings for folders that are turned off. Indexing " +
+            "then starts over for the enabled folders and can take a while. Other indexes are " +
+            "untouched."
+        )
+      },
       confirmButton = {
         TextButton(
           onClick = {
-            pendingAction = null
-            when (action) {
-              IndexMaintenanceAction.REBUILD -> viewModel.clearAndRestartIndexing()
-              IndexMaintenanceAction.DELETE_DATA -> viewModel.deleteIndexData()
-            }
+            showRebuildConfirm = false
+            viewModel.clearAndRestartIndexing()
           }
         ) {
-          Text(confirmLabel)
+          Text("Rebuild", color = MaterialTheme.colorScheme.error)
         }
       },
       dismissButton = {
-        TextButton(onClick = { pendingAction = null }) { Text("Cancel") }
+        TextButton(onClick = { showRebuildConfirm = false }) { Text("Cancel") }
       },
     )
   }
@@ -205,11 +257,12 @@ fun IndexesScreen(
   if (activate != null) {
     AlertDialog(
       onDismissRequest = { pendingActivate = null },
-      title = { Text("Continue with this index?") },
+      title = { Text("Switch to this index?") },
       text = {
         Text(
-          "Search will use this index, and indexing picks up from whatever it already covers. " +
-            "The index you're using now is kept in the list."
+          "Search will use ${activate.label} (${formatCount(activate.itemCount)} items). Indexing " +
+            "picks up from whatever it already covers, and the index you're using now stays in " +
+            "this list."
         )
       },
       confirmButton = {
@@ -219,7 +272,7 @@ fun IndexesScreen(
             viewModel.activateIndexVersion(activate.id)
           }
         ) {
-          Text("Continue")
+          Text("Switch")
         }
       },
       dismissButton = {
@@ -234,7 +287,10 @@ fun IndexesScreen(
       onDismissRequest = { pendingDelete = null },
       title = { Text("Delete this index?") },
       text = {
-        Text("${delete.label} (${formatCount(delete.itemCount)} items) is removed from this device.")
+        Text(
+          "${delete.label} (${formatCount(delete.itemCount)} items) is removed from this device. " +
+            "This can't be undone."
+        )
       },
       confirmButton = {
         TextButton(
@@ -243,7 +299,7 @@ fun IndexesScreen(
             viewModel.deleteIndexVersion(delete.id)
           }
         ) {
-          Text("Delete")
+          Text("Delete", color = MaterialTheme.colorScheme.error)
         }
       },
       dismissButton = {
@@ -253,97 +309,186 @@ fun IndexesScreen(
   }
 }
 
+/**
+ * The active index at the top of the page: what it is, whether it is busy, and its size.
+ */
 @Composable
-private fun MaintenanceActions(
+private fun ActiveIndexHero(version: IndexVersion, statusLabel: String) {
+  val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
+  Surface(
+    shape = RoundedCornerShape(32.dp),
+    color = MaterialTheme.colorScheme.primaryContainer,
+    contentColor = onContainer,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(modifier = Modifier.padding(22.dp)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+          shape = CircleShape,
+          color = onContainer.copy(alpha = 0.12f),
+          modifier = Modifier.size(64.dp),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector =
+                if (version.isImported) Icons.Default.Download
+                else Icons.Outlined.PhotoLibrary,
+              contentDescription = null,
+              tint = onContainer,
+              modifier = Modifier.size(32.dp),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = version.label,
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+          )
+          Text(
+            text = if (version.isImported) "Imported from a file" else "Built on this device",
+            style = MaterialTheme.typography.bodyMedium,
+            color = onContainer.copy(alpha = 0.8f),
+          )
+        }
+      }
+
+      Spacer(modifier = Modifier.height(18.dp))
+      Surface(shape = RoundedCornerShape(50), color = onContainer.copy(alpha = 0.12f)) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Default.CheckCircle,
+            contentDescription = null,
+            tint = onContainer,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Crossfade(targetState = statusLabel, label = "indexStatus") { label ->
+            Text(
+              text = label,
+              style = MaterialTheme.typography.labelLarge,
+              color = onContainer,
+            )
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(18.dp))
+      Row(modifier = Modifier.fillMaxWidth()) {
+        HeroStat(
+          value = formatCount(version.itemCount),
+          caption = "items",
+          modifier = Modifier.weight(1f),
+        )
+        HeroStat(
+          value = formatBytes(version.sizeBytes),
+          caption = "size",
+          modifier = Modifier.weight(1f),
+        )
+        HeroStat(
+          value = formatUpdated(version.updatedAtMillis),
+          caption = "updated",
+          modifier = Modifier.weight(1f),
+        )
+      }
+    }
+  }
+}
+
+/** One value/caption pair in the hero's stat strip. */
+@Composable
+private fun HeroStat(value: String, caption: String, modifier: Modifier = Modifier) {
+  Column(modifier = modifier) {
+    Text(
+      text = value,
+      style = MaterialTheme.typography.titleMedium,
+      fontWeight = FontWeight.Bold,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+    Text(
+      text = caption,
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+    )
+  }
+}
+
+/**
+ * One index kept aside: what it is, how big it is, and the actions that apply to it.
+ */
+@Composable
+private fun IndexVersionCard(
+  version: IndexVersion,
   isBusy: Boolean,
-  onAction: (IndexMaintenanceAction) -> Unit,
-  onImport: () -> Unit,
-  onExport: () -> Unit,
+  onSwitch: () -> Unit,
+  onDelete: () -> Unit,
 ) {
+  val badgeContainer =
+    if (version.isImported) MaterialTheme.colorScheme.tertiaryContainer
+    else MaterialTheme.colorScheme.secondaryContainer
+  val badgeContent =
+    if (version.isImported) MaterialTheme.colorScheme.onTertiaryContainer
+    else MaterialTheme.colorScheme.onSecondaryContainer
   Surface(
     shape = RoundedCornerShape(24.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+    Column(modifier = Modifier.padding(16.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-          imageVector = Icons.Outlined.Tune,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.primary,
-          modifier = Modifier.size(20.dp),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
+        Surface(shape = CircleShape, color = badgeContainer, modifier = Modifier.size(44.dp)) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector =
+                if (version.isImported) Icons.Default.Download
+                else Icons.Outlined.PhotoLibrary,
+              contentDescription = null,
+              tint = badgeContent,
+              modifier = Modifier.size(22.dp),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = version.label,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+          )
+          Text(
+            text =
+              if (version.isImported) "Imported · ${formatTimestamp(version.createdAtMillis)}"
+              else "Built on this device · updated ${formatTimestamp(version.updatedAtMillis)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
         Text(
-          text = "Index tools",
-          style = MaterialTheme.typography.titleSmall,
-          fontWeight = FontWeight.SemiBold,
-          modifier = Modifier.weight(1f),
+          text = "${formatCount(version.itemCount)} items\n${formatBytes(version.sizeBytes)}",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.End,
         )
-        if (isBusy) {
-          CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Button(onClick = onSwitch, enabled = !isBusy) { Text("Switch") }
+        Spacer(modifier = Modifier.weight(1f))
+        IconButton(onClick = onDelete, enabled = !isBusy) {
+          Icon(
+            imageVector = Icons.Outlined.DeleteOutline,
+            contentDescription = "Delete index",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
         }
       }
-
-      if (isBusy) {
-        Spacer(modifier = Modifier.height(10.dp))
-        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-      }
-      Spacer(modifier = Modifier.height(6.dp))
-
-      // Ordered by how much they change the library: bring one in, take a copy out, rebuild the
-      // vectors, then the destructive reset. Each row carries the matching M3 color role.
-      IndexActionRow(
-        icon = Icons.Default.Download,
-        title = "Import index",
-        supporting = "Add a .db from another device",
-        actionLabel = "Import",
-        onClick = onImport,
-        iconContainer = MaterialTheme.colorScheme.primaryContainer,
-        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
-        buttonContainer = MaterialTheme.colorScheme.primary,
-        buttonContent = MaterialTheme.colorScheme.onPrimary,
-        enabled = !isBusy,
-      )
-      ActionDivider()
-      IndexActionRow(
-        icon = Icons.Default.Upload,
-        title = "Export active index",
-        supporting = "Save a copy of the one you're using",
-        actionLabel = "Export",
-        onClick = onExport,
-        iconContainer = MaterialTheme.colorScheme.secondaryContainer,
-        iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
-        buttonContainer = MaterialTheme.colorScheme.secondaryContainer,
-        buttonContent = MaterialTheme.colorScheme.onSecondaryContainer,
-        enabled = !isBusy,
-      )
-      ActionDivider()
-      IndexActionRow(
-        icon = Icons.Default.Refresh,
-        title = "Rebuild index",
-        supporting = "Embed every item again",
-        actionLabel = "Rebuild",
-        onClick = { onAction(IndexMaintenanceAction.REBUILD) },
-        iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
-        iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
-        buttonContainer = MaterialTheme.colorScheme.tertiaryContainer,
-        buttonContent = MaterialTheme.colorScheme.onTertiaryContainer,
-        enabled = !isBusy,
-      )
-      ActionDivider()
-      IndexActionRow(
-        icon = Icons.Default.Delete,
-        title = "Delete active index",
-        supporting = "Start over with an empty index",
-        actionLabel = "Delete",
-        onClick = { onAction(IndexMaintenanceAction.DELETE_DATA) },
-        iconContainer = MaterialTheme.colorScheme.errorContainer,
-        iconTint = MaterialTheme.colorScheme.onErrorContainer,
-        buttonContainer = MaterialTheme.colorScheme.errorContainer,
-        buttonContent = MaterialTheme.colorScheme.onErrorContainer,
-        enabled = !isBusy,
-      )
     }
   }
 }
@@ -407,102 +552,6 @@ private fun IndexActionRow(
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun IndexVersionCard(
-  version: IndexVersion,
-  isActive: Boolean,
-  isBusy: Boolean,
-  onActivate: () -> Unit,
-  onDelete: () -> Unit,
-) {
-  Surface(
-    shape = RoundedCornerShape(16.dp),
-    tonalElevation = if (isActive) 2.dp else 1.dp,
-    color =
-      if (isActive) MaterialTheme.colorScheme.primaryContainer
-      else MaterialTheme.colorScheme.surfaceContainerLow,
-    onClick = { if (!isActive && !isBusy) onActivate() },
-    enabled = !isActive,
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-          imageVector = if (version.isImported) Icons.Default.Download else Icons.Outlined.PhotoLibrary,
-          contentDescription = null,
-          tint =
-            if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
-            else MaterialTheme.colorScheme.primary,
-          modifier = Modifier.size(20.dp),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = version.label,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color =
-              if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
-              else MaterialTheme.colorScheme.onSurface,
-          )
-          Text(
-            text =
-              if (version.isImported) "Imported · ${formatTimestamp(version.createdAtMillis)}"
-              else "Built on this device · updated ${formatTimestamp(version.updatedAtMillis)}",
-            style = MaterialTheme.typography.labelSmall,
-            color =
-              if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
-              else MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-        if (isActive) {
-          Surface(
-            shape = RoundedCornerShape(50),
-            color = MaterialTheme.colorScheme.primary,
-          ) {
-            Text(
-              text = "Active",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onPrimary,
-              fontWeight = FontWeight.SemiBold,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-            )
-          }
-        }
-      }
-
-      Spacer(modifier = Modifier.height(8.dp))
-      Text(
-        text = "${formatCount(version.itemCount)} items · ${formatBytes(version.sizeBytes)}",
-        style = MaterialTheme.typography.bodySmall,
-        color =
-          if (isActive) MaterialTheme.colorScheme.onPrimaryContainer
-          else MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-
-      if (!isActive) {
-        Spacer(modifier = Modifier.height(2.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Text(
-            text = "Continue with this index",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f),
-          )
-          IconButton(onClick = onDelete, enabled = !isBusy) {
-            Icon(
-              Icons.Default.Delete,
-              contentDescription = "Delete index",
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-      }
-    }
-  }
-}
-
 private fun formatCount(value: Int): String = NumberFormat.getInstance(Locale.US).format(value)
 
 private fun formatBytes(bytes: Long): String =
@@ -512,6 +561,18 @@ private fun formatBytes(bytes: Long): String =
     bytes >= 1_000L -> String.format(Locale.US, "%.0f KB", bytes / 1_000.0)
     else -> "$bytes B"
   }
+
+/** Relative "updated" value, with the full timestamp once an index is older than a week. */
+private fun formatUpdated(millis: Long): String {
+  val minutes = (System.currentTimeMillis() - millis) / 60_000
+  return when {
+    minutes < 1 -> "Just now"
+    minutes < 60 -> "$minutes min ago"
+    minutes < 24 * 60 -> "${minutes / 60} h ago"
+    minutes < 7 * 24 * 60 -> "${minutes / (24 * 60)} d ago"
+    else -> formatTimestamp(millis)
+  }
+}
 
 private fun formatTimestamp(millis: Long): String =
   SimpleDateFormat("MMM d · h:mm a", Locale.getDefault()).format(Date(millis))

@@ -19,6 +19,7 @@ import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
 import com.sohamw03.mediasearch.photolibrary.AudioWindow
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
@@ -593,6 +594,62 @@ open class SemanticRetrievalService(
       forgetMemoryRecords(matches.toSet())
       matches.size
     }
+  }
+
+  /**
+   * Moves every row of [assetIds] into [ParkedRecordStore] and returns how many rows were parked.
+   *
+   * Rows are copied verbatim with SQL, because a `RetrievalRecord` rebuilt from a sidecar loses its
+   * content parts and the store rejects it. The copy is written before the ids are deleted from the
+   * active store, so a crash in between leaves the searchable copy in place. Fingerprints and
+   * document metadata are deliberately untouched: restore relies on them to skip re-embedding.
+   */
+  suspend fun parkRecordsForAssets(assetIds: Set<String>): Int {
+    if (assetIds.isEmpty()) return 0
+    ensureIndexLoaded()
+    return withContext(ioDispatcher) {
+      val matches = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
+      if (matches.isEmpty()) return@withContext 0
+      val appContext = checkNotNull(context) { "Parking records requires a database context" }
+      // With the in-memory fallback there is no file to copy from; dropping the rows matches the
+      // delete path until the store can be opened again.
+      val parked =
+        if (isUsingInMemoryStore) 0
+        else ParkedRecordStore.park(appContext, activeDatabaseFile(), matches)
+      if (parked <= 0 && !isUsingInMemoryStore) return@withContext 0
+      deleteIdsBlocking(matches)
+      _indexedIds.update { it - matches.toSet() }
+      forgetMemoryRecords(matches.toSet())
+      parked
+    }
+  }
+
+  /**
+   * Copies parked rows for [assetIds] back into the active store before their folder is indexed
+   * again, then counts them as indexed so the next query loads their embeddings. Returns how many
+   * rows were restored.
+   */
+  suspend fun restoreParkedRecords(assetIds: Set<String>): Int {
+    if (assetIds.isEmpty()) return 0
+    ensureIndexLoaded()
+    return withContext(ioDispatcher) {
+      if (isUsingInMemoryStore) return@withContext 0
+      val appContext = checkNotNull(context) { "Restoring records requires a database context" }
+      val recordIds = ParkedRecordStore.recordIdsFor(appContext, assetIds)
+      if (recordIds.isEmpty()) return@withContext 0
+      val restored = ParkedRecordStore.restore(appContext, activeDatabaseFile(), recordIds)
+      // The copy bypasses the store, so the ids are added by hand; the memory index fetches their
+      // embeddings through the store on the next query, already having been dropped on park.
+      if (restored > 0) addIndexedIds(recordIds)
+      restored
+    }
+  }
+
+  /** The file this service's vector store lives in, matching how [ModelProvider] resolves names. */
+  private fun activeDatabaseFile(): File {
+    if (File(databaseName).isAbsolute) return File(databaseName)
+    val appContext = checkNotNull(context) { "A database context is required" }
+    return File(ModelProvider.databasePath(appContext))
   }
 
   /**

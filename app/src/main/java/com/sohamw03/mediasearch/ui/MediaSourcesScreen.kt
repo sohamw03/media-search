@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -40,18 +41,26 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
@@ -165,13 +174,28 @@ fun MediaSourcesScreen(
   val isApplying by viewModel.isApplyingFolderChanges.collectAsState()
   val applyError by viewModel.folderApplyError.collectAsState()
   val hasStorageAccess by viewModel.allFilesGranted.collectAsState()
+  val hasParkedRecords by viewModel.hasParkedRecords.collectAsState()
   val context = LocalContext.current
 
   // The baseline is captured once per visit, as soon as the first window load has produced tiles:
   // Apply moves it forward. Refreshing the tiles must not erase unapplied toggles.
   var baseline by remember { mutableStateOf<Set<String>?>(null) }
+  var menuExpanded by remember { mutableStateOf(false) }
+  var showPruneConfirm by remember { mutableStateOf(false) }
   val selection = remember { SourceSelectionState() }
   val tileKeys = remember(tiles) { tiles.map { it.key } }
+  val snackbarHostState = remember { SnackbarHostState() }
+
+  // The ViewModel keeps the last Apply error until the next action, so a visit that starts with
+  // one must not replay it; only errors that arrive while this screen is open are announced.
+  var errorWasShowing by remember { mutableStateOf(applyError != null) }
+  LaunchedEffect(applyError) {
+    val message = applyError
+    if (message != null && !errorWasShowing) {
+      snackbarHostState.showSnackbar(message, duration = SnackbarDuration.Long)
+    }
+    errorWasShowing = message != null
+  }
 
   // Settings is a separate activity: re-read the grant and re-walk the device on every resume, so
   // a folder made while the app was away and a newly granted permission both show up.
@@ -190,6 +214,7 @@ fun MediaSourcesScreen(
 
   LaunchedEffect(Unit) {
     viewModel.refreshAllFilesAccess()
+    viewModel.refreshParkedState()
     if (viewModel.allFilesGranted.value) viewModel.loadFolders()
   }
   // Tiles appearing is the "first load done" signal; a fast load cannot be missed the way a
@@ -208,6 +233,7 @@ fun MediaSourcesScreen(
   val allSelected = tileKeys.isNotEmpty() && selection.ids.containsAll(tileKeys)
 
   Scaffold(
+    snackbarHost = { SnackbarHost(snackbarHostState) },
     topBar = {
       TopAppBar(
         title = {
@@ -261,6 +287,26 @@ fun MediaSourcesScreen(
                 modifier = Modifier.size(22.dp),
               )
             }
+          } else if (hasStorageAccess) {
+            // The gate card is the whole page without all-files access, so maintenance hides too.
+            Box {
+              IconButton(onClick = { menuExpanded = true }) {
+                Icon(Icons.Default.MoreVert, contentDescription = "More options")
+              }
+              DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+              ) {
+                DropdownMenuItem(
+                  text = { Text("Prune cached embeddings") },
+                  onClick = {
+                    menuExpanded = false
+                    showPruneConfirm = true
+                  },
+                  enabled = hasParkedRecords,
+                )
+              }
+            }
           }
         },
       )
@@ -285,8 +331,8 @@ fun MediaSourcesScreen(
             summary = if (dirty) "Unapplied changes" else "$onCount of ${tiles.size} folders on",
             dirty = dirty,
             isApplying = isApplying,
-            error = applyError,
             onApply = {
+              snackbarHostState.currentSnackbarData?.dismiss()
               viewModel.applyFolderChanges {
                 baseline = viewModel.persistedFolderKeys.value
               }
@@ -404,6 +450,35 @@ fun MediaSourcesScreen(
       }
     }
   }
+
+  if (showPruneConfirm) {
+    AlertDialog(
+      onDismissRequest = { showPruneConfirm = false },
+      title = { Text("Delete saved embeddings?") },
+      text = {
+        Text(
+          "Embeddings saved for folders that are turned off will be deleted. Turning those " +
+            "folders back on will re-index them from scratch."
+        )
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            showPruneConfirm = false
+            snackbarHostState.currentSnackbarData?.dismiss()
+            viewModel.pruneParkedEmbeddings {
+              Toast.makeText(context, "Cached embeddings deleted", Toast.LENGTH_SHORT).show()
+            }
+          }
+        ) {
+          Text("Delete", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showPruneConfirm = false }) { Text("Cancel") }
+      },
+    )
+  }
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -415,7 +490,6 @@ private fun SourceApplyBar(
   summary: String,
   dirty: Boolean,
   isApplying: Boolean,
-  error: String?,
   onApply: () -> Unit,
 ) {
   Surface(tonalElevation = 3.dp) {
@@ -427,14 +501,11 @@ private fun SourceApplyBar(
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Text(
-        text = error ?: summary,
+        text = summary,
         style = MaterialTheme.typography.bodySmall,
         color =
-          when {
-            error != null -> MaterialTheme.colorScheme.error
-            dirty -> MaterialTheme.colorScheme.primary
-            else -> MaterialTheme.colorScheme.onSurfaceVariant
-          },
+          if (dirty) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.weight(1f),
       )
       Button(
@@ -719,12 +790,20 @@ internal fun AllFilesAccessCard(onOpenSettings: () -> Unit) {
   }
 }
 
-private fun folderMeta(tile: FolderTile): String = buildString {
-  append("${formatCount(tile.imageCount)} photos")
-  append(" · ${formatCount(tile.videoCount)} videos")
-  if (tile.audioCount > 0) append(" · ${formatCount(tile.audioCount)} audio")
-  append(" · ${formatCount(tile.documentCount)} docs")
+/** Non-zero counts only, with singular nouns; a tile normally has content, but "Empty" is safe. */
+private fun folderMeta(tile: FolderTile): String {
+  val parts =
+    buildList {
+      if (tile.imageCount > 0) add(countLabel(tile.imageCount, "photo", "photos"))
+      if (tile.videoCount > 0) add(countLabel(tile.videoCount, "video", "videos"))
+      if (tile.audioCount > 0) add(countLabel(tile.audioCount, "audio", "audio"))
+      if (tile.documentCount > 0) add(countLabel(tile.documentCount, "doc", "docs"))
+    }
+  return if (parts.isEmpty()) "Empty" else parts.joinToString(" · ")
 }
+
+private fun countLabel(count: Int, singular: String, plural: String): String =
+  "${formatCount(count)} ${if (count == 1) singular else plural}"
 
 /** Opens this app's All files access page, falling back to the app details page. */
 internal fun openAllFilesAccessSettings(context: Context) {

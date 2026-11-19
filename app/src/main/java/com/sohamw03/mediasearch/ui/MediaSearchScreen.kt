@@ -861,7 +861,7 @@ private fun MediaSearchHomeContent(
 
           // Pages are drawn above the drawer, so it can stay open underneath: backing out lands on
           // the open drawer with no close/reopen animation in between.
-          DrawerItem(Icons.Default.History, "Indexes") {
+          DrawerItem(Icons.Default.History, "Index") {
             closeAllPages()
             showIndexes = true
           }
@@ -1546,6 +1546,7 @@ private fun MediaSearchHomeContent(
       viewModel = viewModel,
       onDismiss = { showIndexes = false },
       onExport = { exportIndexLauncher.launch(exportIndexFileName) },
+      isIndexingRunning = isIndexingRunning,
     )
   }
 

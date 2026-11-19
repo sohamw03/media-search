@@ -30,6 +30,7 @@ import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.ModelProvider
+import com.sohamw03.mediasearch.retrieval.ParkedRecordStore
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
 import com.sohamw03.mediasearch.sources.SourceMigration
 import kotlinx.coroutines.CancellationException
@@ -350,8 +351,25 @@ constructor(
     // A permission or provider failure must not look like "these files no longer exist". Document
     // edit detection lives in DocumentIndexMetaStore and is unaffected by this map.
     val libraryFullyRead = mediaLibraryReadable
+    // A switched-off folder is absent from allAssets, so the snapshot below would drop its
+    // fingerprints. Carry the stored entries over for parked rows, so restoring a folder skips
+    // re-embedding; failed items stay out, exactly as they would for a live asset.
+    val parkedFingerprints =
+      if (!libraryFullyRead) {
+        emptyMap()
+      } else {
+        val parkedIds = ParkedRecordStore.parkedAssetIds(applicationContext)
+        if (parkedIds.isEmpty()) {
+          emptyMap()
+        } else {
+          MediaFingerprintStore.read(applicationContext).filterKeys {
+            it in parkedIds && it !in runFailedIds && it !in runBaselineRemovals
+          }
+        }
+      }
     fun completeFingerprints(): Map<String, String> =
       buildMap {
+        putAll(parkedFingerprints)
         for (asset in allAssets) {
           if (asset.id in runFailedIds) continue
           if (asset.id in runPreviouslyUnavailable && asset.id !in runAttemptedIds) continue

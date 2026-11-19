@@ -33,6 +33,7 @@ import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
+import com.sohamw03.mediasearch.retrieval.ParkedRecordStore
 import com.sohamw03.mediasearch.retrieval.RetrievalKind
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
@@ -735,8 +736,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         // Create the shared service if it was not open yet: deleting through a null service would
         // leave the old vectors in the database while the UI claimed a rebuild.
         awaitRetrievalService()?.deleteAllRecords()
+        // A rebuild must not resurrect parked rows from before it.
+        ParkedRecordStore.clear(app)
       }
       _indexedIds.value = emptySet()
+      _hasParkedRecords.value = false
       MediaIndexingWorker.clearUnavailableIds(app)
       _unavailableIds.value = emptySet()
       _unavailableReasons.value = emptyMap()
@@ -974,7 +978,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * Installs the file the user picked as a new index and makes it active.
    *
    * The index in use is snapshotted to the versions folder first, so it stays available on the
-   * Indexes screen. Every database handle is closed before the files are touched, so no stale
+   * Index screen. Every database handle is closed before the files are touched, so no stale
    * SQLite sidecar state can leak from the old index into the new one; the retrieval service is
    * reopened afterwards and its own view of the imported records is what the user is told about.
    * Anything the imported index does not cover is indexed in the background.
@@ -1152,40 +1156,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /**
-   * Deletes the active index entirely - data file included - and replaces it with a fresh empty
-   * on-device index, so no stale label or record count survives the deletion.
-   */
-  fun deleteIndexData() {
-    if (_isIndexMaintenanceRunning.value) return
-    viewModelScope.launch {
-      _isIndexMaintenanceRunning.value = true
-      try {
-        val app = getApplication<Application>()
-        exitSelectionMode()
-        MediaIndexingWorker.bumpRunToken(app)
-        MediaIndexingWorker.cancel(app)
-        MediaIndexingCoordinator.withExclusiveDatabase {
-          // Close every open database handle before the files are touched, then reset the catalog
-          // entry alongside the files.
-          searchJob?.cancelAndJoin()
-          shutdownRetrievalService()
-          IndexCatalog.resetActive(app)
-          val (_, identifiers) = openServiceAndReadIdentifiers()
-          _indexedIds.value = identifiers
-        }
-        clearSearch()
-        refreshIndexVersions()
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.e(TAG, "Could not delete index data", e)
-      } finally {
-        _isIndexMaintenanceRunning.value = false
-      }
-    }
-  }
-
   // ---------------------------------------------------------------------------------------------
   // Folder sources
   // ---------------------------------------------------------------------------------------------
@@ -1219,6 +1189,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Explains why the last folder Apply failed; null when there is no error. */
   private val _folderApplyError = MutableStateFlow<String?>(null)
   val folderApplyError: StateFlow<String?> = _folderApplyError.asStateFlow()
+
+  /** True while embeddings of switched-off folders are parked and can be pruned from the menu. */
+  private val _hasParkedRecords = MutableStateFlow(false)
+  val hasParkedRecords: StateFlow<Boolean> = _hasParkedRecords.asStateFlow()
 
   /** Re-reads the All files grant so the home gate and this screen follow Settings. */
   fun refreshAllFilesAccess() {
@@ -1298,8 +1272,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /**
-   * Applies staged folder changes: folders turned off lose their vectors immediately, folders
-   * turned on get a media scan and a queued indexing run.
+   * Applies staged folder changes: rows of folders turned off are parked, rows of folders turned
+   * on are restored, and folders turned on get a media scan and a queued indexing run.
    *
    * @param onApplied invoked on the main thread once the changes are persisted.
    */
@@ -1318,9 +1292,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         _persistedFolderKeys.value = current
 
         val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
-        if (newlyDisabled.isNotEmpty()) {
-          deleteFolderRecords(newlyDisabled)
-        }
+        // Park/restore before the scanner and the indexing run, so a folder turned back on is
+        // already searchable when Apply completes.
+        syncFolderRecords(newlyDisabled, newlyEnabled)
         // The scanner inserts rows for media the walk saw but MediaStore does not know yet (fresh
         // files in a `.nomedia` folder). It stays asynchronous, so Apply never waits on it.
         if (newlyEnabled.isNotEmpty()) {
@@ -1334,6 +1308,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         if (newlyEnabled.isNotEmpty() || (wasWorkerActive && newlyDisabled.isNotEmpty())) {
           startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
         }
+        refreshParkedStateNow()
         // Only acknowledge after everything above succeeded; doing this in `finally` hid failures.
         onApplied()
       } catch (e: CancellationException) {
@@ -1347,43 +1322,88 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** Deletes every vector record in [folderKeys] and forgets their indexed state. */
-  private suspend fun deleteFolderRecords(folderKeys: Set<String>) {
-    if (folderKeys.isEmpty()) return
+  /**
+   * Parks the rows of folders being switched off and restores the rows of folders being switched
+   * on, in one exclusive pass.
+   *
+   * Both directions go through the native store, so the worker is stopped first; otherwise the
+   * exclusive database lock would queue behind a whole indexing run.
+   */
+  private suspend fun syncFolderRecords(disabledKeys: Set<String>, enabledKeys: Set<String>) {
+    if (disabledKeys.isEmpty() && enabledKeys.isEmpty()) return
     val app = getApplication<Application>()
     MediaIndexingWorker.cancel(app)
-    // A cancelled run may still be winding down; its bookkeeping must not overwrite this removal.
+    // A cancelled run may still be winding down; its bookkeeping must not overwrite this change.
     MediaIndexingWorker.bumpRunToken(app)
     MediaIndexingCoordinator.withExclusiveDatabase {
       searchJob?.cancelAndJoin()
       // Both reads see a folder that is already switched off, which normal enumeration skips.
-      val assetIds =
-        photoLibraryService.fetchAssetIdsInFolders(folderKeys).toSet() +
-          documentLibraryService.documentIdsInFolders(folderKeys)
-      if (assetIds.isEmpty()) return@withExclusiveDatabase
+      val disabledAssetIds = assetIdsInFolders(disabledKeys)
+      val enabledAssetIds = assetIdsInFolders(enabledKeys)
+      if (disabledAssetIds.isEmpty() && enabledAssetIds.isEmpty()) return@withExclusiveDatabase
       // awaitRetrievalService() opens the store on demand. Using the nullable field would skip the
-      // deletion when the service had not been created yet, leaving the folder's rows searchable.
+      // change when the service had not been created yet, leaving the folder's rows searchable.
       val service = awaitRetrievalService()
       if (service == null && ModelStore.modelPathOrNull() != null) {
         throw IllegalStateException(
-          "The search index could not be opened; the removed folders' records were left in place"
+          "The search index could not be opened; the folder embeddings were left in place"
         )
       }
-      val removed =
+      if (service != null) service.loadFromDatabase()
+      if (disabledAssetIds.isNotEmpty()) {
         if (service != null) {
-          service.loadFromDatabase()
-          service.deleteRecordsForAssets(assetIds)
+          val parked = service.parkRecordsForAssets(disabledAssetIds)
+          Log.d(TAG, "Parked $parked record(s) for ${disabledKeys.size} folder(s)")
         } else {
-          // No model means the store is not open, so the file can be edited directly even though
-          // search itself is unavailable.
-          IndexCatalog.deleteRecordsForAssets(app, assetIds)
+          // Without the model the native store cannot open, so nothing can be parked: delete the
+          // rows directly, exactly like the old folder-removal path.
+          val removed = IndexCatalog.deleteRecordsForAssets(app, disabledAssetIds)
+          DocumentIndexMetaStore.remove(app, disabledAssetIds)
+          MediaIndexingWorker.forgetUnavailableIds(app, disabledAssetIds)
+          if (removed > 0) _indexedIds.update { it - disabledAssetIds }
+          Log.d(TAG, "Removed $removed record(s) for ${disabledKeys.size} folder(s)")
         }
-      DocumentIndexMetaStore.remove(app, assetIds)
-      MediaIndexingWorker.forgetUnavailableIds(app, assetIds)
-      if (removed > 0) {
-        _indexedIds.update { it - assetIds }
       }
-      Log.d(TAG, "Removed $removed record(s) for ${folderKeys.size} folder(s)")
+      if (service != null && enabledAssetIds.isNotEmpty()) {
+        val restored = service.restoreParkedRecords(enabledAssetIds)
+        Log.d(TAG, "Restored $restored parked record(s) for ${enabledKeys.size} folder(s)")
+      }
+    }
+  }
+
+  /** Media plus document IDs that live directly in [folderKeys]. */
+  private suspend fun assetIdsInFolders(folderKeys: Set<String>): Set<String> {
+    if (folderKeys.isEmpty()) return emptySet()
+    return photoLibraryService.fetchAssetIdsInFolders(folderKeys).toSet() +
+      documentLibraryService.documentIdsInFolders(folderKeys)
+  }
+
+  /** Re-reads whether any parked embeddings exist, for the sources menu. */
+  fun refreshParkedState() {
+    viewModelScope.launch { refreshParkedStateNow() }
+  }
+
+  private suspend fun refreshParkedStateNow() {
+    _hasParkedRecords.value = ParkedRecordStore.hasRecords(getApplication<Application>())
+  }
+
+  /**
+   * Deletes every parked embedding, so folders turned back on are indexed from scratch.
+   *
+   * @param onPruned invoked on the main thread once the parked store is empty.
+   */
+  fun pruneParkedEmbeddings(onPruned: () -> Unit = {}) {
+    viewModelScope.launch {
+      try {
+        ParkedRecordStore.clear(getApplication<Application>())
+        _hasParkedRecords.value = false
+        onPruned()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Could not delete saved embeddings", e)
+        _folderApplyError.value = e.message ?: "Could not delete saved embeddings"
+      }
     }
   }
 
