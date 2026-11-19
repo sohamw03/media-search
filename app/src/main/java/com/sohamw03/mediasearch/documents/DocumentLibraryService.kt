@@ -16,6 +16,18 @@ private const val TAG = "DocumentLibraryService"
 private const val MAX_TREE_DEPTH = 24
 
 /**
+ * What a multi-file pick produced.
+ *
+ * [added] are new sources. [reIncluded] were configured before but switched off, and the pick has
+ * switched them back on. [alreadyIncluded] counts sources that needed no work at all.
+ */
+data class DocumentAddResult(
+  val added: List<DocumentSource> = emptyList(),
+  val reIncluded: List<DocumentSource> = emptyList(),
+  val alreadyIncluded: Int = 0,
+)
+
+/**
  * Reads document sources selected through the Storage Access Framework.
  *
  * A folder tree is walked recursively on every refresh, so files added to a selected folder are
@@ -51,22 +63,37 @@ class DocumentLibraryService(
     }
 
   /**
-   * Adds one or more individually selected files. Unsupported formats are ignored. Returns the
-   * sources that were newly added.
+   * Adds one or more individually selected files. Unsupported formats are ignored. Re-picking an
+   * existing source switches it back on, matching [addFolder]; it never creates a duplicate.
    */
-  suspend fun addFiles(uris: List<Uri>): List<DocumentSource> =
+  suspend fun addFiles(uris: List<Uri>): DocumentAddResult =
     withContext(ioDispatcher) {
-      if (uris.isEmpty()) return@withContext emptyList()
+      if (uris.isEmpty()) return@withContext DocumentAddResult()
       val current = sourceStore.loadSources().toMutableList()
       val added = mutableListOf<DocumentSource>()
+      val reIncluded = mutableListOf<DocumentSource>()
+      var alreadyIncluded = 0
       var lastFailure: Throwable? = null
       for (uri in uris.distinctBy { it.toString() }) {
         try {
+          val existing = current.firstOrNull { it.uri == uri.toString() }
+          if (existing != null) {
+            persistReadPermission(uri)
+            // Re-adding a source is an explicit "include it again" action.
+            if (sourceStore.loadExcludedSources().contains(existing.uri)) {
+              sourceStore.removeExcludedSource(existing.uri)
+              reIncluded += existing
+            } else {
+              alreadyIncluded++
+            }
+            continue
+          }
           val metadata = queryOpenableMetadata(uri)
           val kind = DocumentFormats.kindOf(metadata.displayName, metadata.mimeType)
           if (kind == null) continue
+          // An empty file can never produce text; adding it would only create a permanent failure.
+          if (metadata.hasSize && metadata.sizeBytes == 0L) continue
           persistReadPermission(uri)
-          if (current.any { it.uri == uri.toString() }) continue
           val source =
             DocumentSource(
               uri = uri.toString(),
@@ -85,10 +112,17 @@ class DocumentLibraryService(
       // Distinguish "you picked formats the app does not support" from "the provider refused
       // access"; both used to surface as the same unsupported-file message.
       val failure = lastFailure
-      if (added.isEmpty() && failure != null) {
-        throw IOException(failure.message ?: "Could not read the selected documents", failure)
+      if (added.isEmpty() && reIncluded.isEmpty() && alreadyIncluded == 0) {
+        if (failure != null) {
+          throw IOException(failure.message ?: "Could not read the selected documents", failure)
+        }
+        return@withContext DocumentAddResult()
       }
-      added
+      DocumentAddResult(
+        added = added,
+        reIncluded = reIncluded,
+        alreadyIncluded = alreadyIncluded,
+      )
     }
 
   /**
@@ -264,6 +298,10 @@ class DocumentLibraryService(
           continue
         }
         val kind = DocumentFormats.kindOf(displayName, mimeType) ?: continue
+        val sizeBytes =
+          if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else null
+        // An empty file can never produce text; indexing it would only become a permanent failure.
+        if (sizeBytes == 0L) continue
         val documentUri =
           DocumentsContract.buildDocumentUriUsingTree(treeUri, childId) ?: continue
         val document =
@@ -275,7 +313,7 @@ class DocumentLibraryService(
               mimeType
                 ?.takeUnless { it.isBlank() || it == "application/octet-stream" }
                 ?: DocumentFormats.mimeTypeFor(kind),
-            sizeBytes = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else 0L,
+            sizeBytes = sizeBytes ?: 0L,
             lastModified =
               if (modifiedColumn >= 0 && !cursor.isNull(modifiedColumn)) cursor.getLong(modifiedColumn)
               else 0L,
@@ -310,12 +348,15 @@ class DocumentLibraryService(
   private data class OpenableMetadata(
     val displayName: String,
     val sizeBytes: Long,
+    /** False when the provider reported no size, so a missing SIZE is not read as an empty file. */
+    val hasSize: Boolean,
     val mimeType: String?,
   )
 
   private fun queryOpenableMetadata(uri: Uri): OpenableMetadata {
     var displayName = uri.lastPathSegment ?: ""
     var sizeBytes = 0L
+    var hasSize = false
     resolver
       .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
       ?.use { cursor ->
@@ -327,12 +368,14 @@ class DocumentLibraryService(
           }
           if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
             sizeBytes = cursor.getLong(sizeColumn)
+            hasSize = true
           }
         }
       }
     return OpenableMetadata(
       displayName = displayName,
       sizeBytes = sizeBytes,
+      hasSize = hasSize,
       mimeType = resolver.getType(uri),
     )
   }

@@ -23,8 +23,13 @@ object ModelProvider {
   /** Embedding dimension produced by the shipped model. */
   const val EMBEDDING_DIMENSION = 768
 
-  /** Default max input sequence length for the embedding model. */
-  const val DEFAULT_MAX_INPUT_SEQUENCE_LENGTH = 256
+  /**
+   * Default max input sequence length for the embedding model.
+   *
+   * The shipped model supports signatures up to 8192 tokens; 512 doubles the headroom over the
+   * roughly 400-character text parts the embedder budgets for while keeping inference fast.
+   */
+  const val DEFAULT_MAX_INPUT_SEQUENCE_LENGTH = 512
 
   /** Default vision token budget per image for the embedding model. */
   const val DEFAULT_VISION_TOKEN_BUDGET = 70

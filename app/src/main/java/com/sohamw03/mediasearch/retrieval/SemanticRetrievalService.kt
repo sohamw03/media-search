@@ -7,24 +7,19 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.core.net.toUri
-import com.google.mediapipe.tasks.components.containers.AudioData
 import com.google.mediapipe.tasks.core.AudioPart
-import com.google.mediapipe.tasks.core.EmbeddingProvider
 import com.google.mediapipe.tasks.core.ImagePart
 import com.google.mediapipe.tasks.core.Part
 import com.google.mediapipe.tasks.core.TextPart
 import com.google.mediapipe.tasks.retrieval.components.SqliteVectorStore
 import com.google.mediapipe.tasks.retrieval.components.VectorStore
 import com.google.mediapipe.tasks.retrieval.model.RetrievalRecord
-import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetriever
-import com.google.mediapipe.tasks.retrieval.semanticretriever.SemanticRetrieverComponents
 import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
 import com.sohamw03.mediasearch.photolibrary.AudioWindow
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -148,74 +143,17 @@ private class InMemoryVectorStore : VectorStore {
   }
 }
 
-/** Adapter delegating embedding extraction across diverse content types to [OnDeviceEmbedder]. */
-private class DelegatingEmbeddingProvider(private val embedder: OnDeviceEmbedder?) :
-  EmbeddingProvider {
-  private val pendingMultimodalParts = ThreadLocal<List<EmbedPart>?>()
-
-  fun <T> withMultimodalParts(parts: List<EmbedPart>, block: () -> T): T {
-    pendingMultimodalParts.set(parts)
-    return try {
-      block()
-    } finally {
-      pendingMultimodalParts.remove()
-    }
-  }
-
-  override fun embedContent(content: List<Any>): FloatArray? {
-    val activeEmbedder = checkNotNull(embedder) { "On-device embedder is not configured." }
-    check(activeEmbedder.isAvailable()) { "On-device embedder is not available on device." }
-    pendingMultimodalParts.get()?.let { parts ->
-      return activeEmbedder.generateMultimodalEmbedding(parts)
-    }
-    val embedParts = content.mapNotNull { item ->
-      when (item) {
-        is EmbedPart -> item
-        is String -> EmbedPart.Text(item)
-        is ByteArray -> EmbedPart.Image(item)
-        is AudioData -> audioDataToEmbedPart(item)
-        else -> null
-      }
-    }
-    if (embedParts.isEmpty()) return null
-    if (embedParts.size == 1) {
-      when (val single = embedParts.first()) {
-        is EmbedPart.Text -> return activeEmbedder.generateTextEmbedding(single.text)
-        is EmbedPart.Image -> return activeEmbedder.generateImageEmbedding(single.imageData)
-        is EmbedPart.Audio -> {}
-      }
-    }
-    if (embedParts.all { it is EmbedPart.Image }) {
-      val images = embedParts.map { (it as EmbedPart.Image).imageData }
-      return activeEmbedder.generateImagesEmbedding(images)
-    }
-    return activeEmbedder.generateMultimodalEmbedding(embedParts)
-  }
-
-  private fun audioDataToEmbedPart(audio: AudioData): EmbedPart.Audio? {
-    val floatSamples = audio.buffer
-    if (floatSamples.isEmpty()) return null
-    val pcm =
-      ShortArray(floatSamples.size) { i ->
-        (floatSamples[i] * Short.MAX_VALUE.toFloat())
-          .roundToInt()
-          .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-          .toShort()
-      }
-    return EmbedPart.Audio(pcm, audio.format.sampleRate.roundToInt())
-  }
-}
-
 /**
- * Service providing vector storage and embedding retrieval powered by MediaPipe
- * [SemanticRetriever].
+ * Service providing vector storage and embedding retrieval over an [OnDeviceEmbedder].
+ *
+ * Records are embedded and written straight to the [VectorStore]; there is no second chunking or
+ * child-record layer between the caller and the store.
  */
 open class SemanticRetrievalService(
   val databaseName: String = DEFAULT_DATABASE_NAME,
   private val context: Context? = null,
   private val customEmbedder: OnDeviceEmbedder? = null,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-  private val customSemanticRetriever: SemanticRetriever? = null,
   private val customVectorStore: VectorStore? = null,
 ) : AutoCloseable {
   companion object {
@@ -328,24 +266,6 @@ open class SemanticRetrievalService(
    */
   val isUsingInMemoryStore: Boolean
     get() = vectorStore is InMemoryVectorStore
-
-  private val embeddingProvider: DelegatingEmbeddingProvider by lazy {
-    DelegatingEmbeddingProvider(onDeviceEmbedder)
-  }
-
-  private val semanticRetriever: SemanticRetriever? by lazy {
-    customSemanticRetriever
-      ?: context?.let { ctx ->
-        try {
-          val components =
-            SemanticRetrieverComponents().setVectorStore(vectorStore).addProvider(embeddingProvider)
-          SemanticRetriever.createFromComponents(ctx, components)
-        } catch (t: Throwable) {
-          Log.w(TAG, "SemanticRetriever creation failed: ${t.message}")
-          null
-        }
-      }
-  }
 
   /** Raw record IDs; audio keeps one per window rather than one per asset. */
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
@@ -513,9 +433,7 @@ open class SemanticRetrievalService(
       if (parts.isEmpty()) return@withContext
       val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
       forgetMemoryRecords(setOf(id))
-      embeddingProvider.withMultimodalParts(parts) {
-        insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
-      }
+      insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
       markIndexed(id)
     }
   }
@@ -541,9 +459,7 @@ open class SemanticRetrievalService(
           val id = ids[index]
           val parts = listOf(EmbedPart.Audio(window.samples))
           val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
-          embeddingProvider.withMultimodalParts(parts) {
-            insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
-          }
+          insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
         }
       } catch (t: Throwable) {
         runCatching { deleteIdsBlocking(ids) }
@@ -559,15 +475,10 @@ open class SemanticRetrievalService(
     id: String,
     taskParts: List<Part>,
     metadata: Map<String, String>,
-    fallbackEmbedding: () -> FloatArray,
+    computeEmbedding: () -> FloatArray,
   ) {
     val encodedMetadata = encodeMetadataForStore(metadata)
-    val retriever = semanticRetriever
-    if (retriever != null) {
-      retriever.insertContent(id, taskParts, encodedMetadata)
-      return
-    }
-    val embedding = fallbackEmbedding()
+    val embedding = computeEmbedding()
     val record =
       RetrievalRecord(
         id,
@@ -1051,11 +962,6 @@ open class SemanticRetrievalService(
     memoryRecords = emptyList()
     memoryRecordIds = emptySet()
     synchronized(textEmbeddingCacheLock) { textEmbeddingCache.clear() }
-    try {
-      semanticRetriever?.close()
-    } catch (e: Exception) {
-      Log.w(TAG, "Error closing SemanticRetriever", e)
-    }
     try {
       vectorStore.close()
     } catch (e: Exception) {

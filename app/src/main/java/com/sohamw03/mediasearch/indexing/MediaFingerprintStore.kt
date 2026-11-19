@@ -75,6 +75,20 @@ internal object MediaFingerprintStore {
     write(context, merged)
   }
 
+  /**
+   * Drops [ids] from the stored fingerprints without touching the rest of the map.
+   *
+   * A failed attempt loses its baseline so the next automatic run classifies the item as
+   * previously unavailable instead of retrying it as edited. The TSV has no in-place delete, so
+   * this is one rewrite; callers batch the whole run's removals into a single call.
+   */
+  fun removeAll(context: Context, ids: Set<String>) {
+    if (ids.isEmpty()) return
+    val current = read(context)
+    if (current.none { it.key in ids }) return
+    write(context, current - ids)
+  }
+
   fun clear(context: Context) {
     file(context).delete()
   }

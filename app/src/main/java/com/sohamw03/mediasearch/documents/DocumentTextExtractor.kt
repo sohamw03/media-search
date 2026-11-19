@@ -41,10 +41,14 @@ private const val MAX_TEXT_INPUT_BYTES = 800_000L
 const val MAX_DOCUMENT_TEXT_CHARS = 50_000
 
 /**
- * Text part size, in characters. The embedding model has a 256-token input window; roughly four
- * characters per token keeps a single part comfortably inside it.
+ * Text part granularity, in characters. The embedder budgets and splits text per call against a
+ * script-aware 512-token signature, so this is record granularity, not the token safety net; 720
+ * keeps one embedding per page-sized passage.
  */
 private const val TEXT_PART_CHARS = 720
+
+/** Overlap between adjacent chunks, so a sentence cut at an edge stays findable in both. */
+private const val TEXT_CHUNK_OVERLAP_CHARS = 110
 
 /** A PDF page with less text than this is treated as image-only for matching purposes. */
 private const val MIN_PDF_TEXT_CHARS = 20
@@ -588,10 +592,54 @@ class DocumentTextExtractor(
     return EmbedPart.Text("${document.kind.label}: ${name.ifBlank { "Document" }}")
   }
 
+  /**
+   * Splits [text] into overlapping pieces of at most [maxChars].
+   *
+   * Chunks overlap by [TEXT_CHUNK_OVERLAP_CHARS] so a sentence cut at an edge is still matched by
+   * either part. Cuts never fall between a high and a low surrogate (a lone surrogate cannot be
+   * tokenized), and they prefer the last whitespace in the final tenth of the window when that
+   * still leaves at least half the budget, which keeps words intact without producing tiny chunks
+   * on long unbroken runs (spreadsheet cells, URLs).
+   */
   private fun chunkText(text: String, maxChars: Int): List<String> {
     if (text.isBlank()) return emptyList()
     if (text.length <= maxChars) return listOf(text)
-    return text.chunked(maxChars).filter { it.isNotBlank() }
+    val overlap = minOf(TEXT_CHUNK_OVERLAP_CHARS, maxChars / 2)
+    val chunks = mutableListOf<String>()
+    var start = 0
+    while (start < text.length) {
+      var end = minOf(start + maxChars, text.length)
+      if (end < text.length) {
+        // Never end a chunk between a high and a low surrogate.
+        if (end - start > 1 &&
+          Character.isLowSurrogate(text[end]) &&
+          Character.isHighSurrogate(text[end - 1])
+        ) {
+          end--
+        }
+        // Snap back to the last whitespace within the final tenth of the window.
+        val snapFloor = maxOf(start + maxChars / 2, end - maxChars / 10)
+        var index = end - 1
+        while (index >= snapFloor) {
+          if (text[index].isWhitespace()) {
+            end = index
+            break
+          }
+          index--
+        }
+      }
+      if (end > start) chunks += text.substring(start, end)
+      if (end >= text.length) break
+      start = maxOf(end - overlap, start + 1)
+      // Never begin a chunk with the low half of a pair whose high half ended the previous one.
+      if (start < text.length &&
+        Character.isLowSurrogate(text[start]) &&
+        Character.isHighSurrogate(text[start - 1])
+      ) {
+        start++
+      }
+    }
+    return chunks.filter { it.isNotBlank() }
   }
 
   private fun normalizeText(text: String): String =

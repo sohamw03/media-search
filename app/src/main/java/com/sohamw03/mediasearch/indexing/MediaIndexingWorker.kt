@@ -72,6 +72,12 @@ constructor(
   private var runPreviouslyUnavailable: Set<String> = emptySet()
   private val runDocumentMetaUpdates = LinkedHashMap<String, DocumentIndexMeta>()
   private val runMediaFingerprintUpdates = LinkedHashMap<String, String>()
+
+  /**
+   * Baselines (media fingerprints or document meta) to drop for items whose attempt failed. They
+   * are applied even when the run is superseded, so a failed edit cannot keep looking indexed.
+   */
+  private val runBaselineRemovals = linkedSetOf<String>()
   private var runCompleted = false
   private var runCompleteFingerprints: Map<String, String>? = null
 
@@ -647,6 +653,13 @@ constructor(
    */
   private suspend fun flushRunBookkeeping() {
     if (!runReachedLibrary) return
+    // A failed attempt loses its edit-detection baseline so the next run treats it as previously
+    // unavailable instead of retrying it as an edited file forever. Removals only ever make the
+    // next run skip more, so they stay valid even when this run was superseded.
+    if (runBaselineRemovals.isNotEmpty()) {
+      MediaFingerprintStore.removeAll(applicationContext, runBaselineRemovals)
+      DocumentIndexMetaStore.remove(applicationContext, runBaselineRemovals)
+    }
     // A Retry/Rebuild bumps the persisted token before enqueueing. If it no longer matches, this
     // run was superseded: its records are being wiped, so neither metadata nor the failure
     // snapshot may be written back over the new state.
@@ -681,10 +694,15 @@ constructor(
     persistUnavailableIds(applicationContext, remainingIds, remainingReasons)
   }
 
-  /** Records that [id] could not be indexed, and why, for the post-run report. */
+  /**
+   * Records that [id] could not be indexed, and why, for the post-run report, and drops its
+   * edit-detection baseline: with a stale baseline the item counts as "already indexed" and is
+   * re-selected as edited on every run. Without one it stays on the unavailable list instead.
+   */
   private fun recordFailure(id: String, reason: String) {
     runFailedIds.add(id)
     runFailedReasons[id] = reason.take(MAX_FAILURE_REASON_CHARS)
+    runBaselineRemovals.add(id)
   }
 
   /**

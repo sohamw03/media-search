@@ -56,6 +56,11 @@ fun Modifier.gridSlideSelect(
   val latestSelectedIds by rememberUpdatedState(selectedIds)
   val latestItemKeys by rememberUpdatedState(itemKeys)
   val latestOnSetSelected by rememberUpdatedState(onSetSelected)
+  // Full-span header items live in the same grid but not in [itemKeys], so grid item indices no
+  // longer line up with the key list. Resolve every hit through its key instead. For a grid of
+  // tiles only, this map is the identity and the behaviour is unchanged.
+  val indexByKey = remember(itemKeys) { itemKeys.withIndex().associate { it.value to it.index } }
+  val latestIndexByKey by rememberUpdatedState(indexByKey)
   val density = LocalDensity.current
   val edgeZonePx = with(density) { EdgeZone.toPx() }
   val maxStepPx = with(density) { MaxScrollStep.toPx() }
@@ -91,7 +96,14 @@ fun Modifier.gridSlideSelect(
           gridState.scrollBy(maxStepPx * (overshoot / edgeZonePx).coerceIn(-1f, 1f))
         }
       }
-      applySlideRange(gridState, active, latestItemKeys, entryInsetPx, latestOnSetSelected)
+      applySlideRange(
+        gridState,
+        active,
+        latestItemKeys,
+        latestIndexByKey,
+        entryInsetPx,
+        latestOnSetSelected,
+      )
       withFrameNanos {}
     }
   }
@@ -104,6 +116,7 @@ fun Modifier.gridSlideSelect(
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val start = gridState.itemAt(down.position) ?: return@awaitEachGesture
         val startId = start.key as? String ?: return@awaitEachGesture
+        val startIndex = latestIndexByKey[startId] ?: return@awaitEachGesture
         // Snapshot before the long press selects anything: only ids added by this gesture are
         // trimmed when the finger drags back.
         val base = latestSelectedIds
@@ -120,15 +133,17 @@ fun Modifier.gridSlideSelect(
           if (active == null) {
             val moved = (change.position - down.position).getDistance()
             if (!longPressReached) {
-              if (moved > viewConfiguration.touchSlop) {
-                // A normal swipe. Leave the events alone so the grid scrolls, and stop watching:
-                // sliding requires a long press, never a bare drag.
-                break
-              }
+              // Check the hold time before the movement. A still finger emits no pointer events
+              // at all, so the first event after a long press is already a large move; comparing
+              // distance first would misread that as an ordinary swipe and cancel the slide.
               if (change.uptimeMillis - down.uptimeMillis >=
                 viewConfiguration.longPressTimeoutMillis
               ) {
                 longPressReached = true
+              } else if (moved > viewConfiguration.touchSlop) {
+                // A normal swipe. Leave the events alone so the grid scrolls, and stop watching:
+                // sliding requires a long press, never a bare drag.
+                break
               }
             }
             if (longPressReached) {
@@ -145,9 +160,9 @@ fun Modifier.gridSlideSelect(
                 SlideSelectSession(
                   position = change.position,
                   startPosition = change.position,
-                  anchorIndex = start.index,
+                  anchorIndex = startIndex,
                   anchorKey = start.key,
-                  focusIndex = start.index,
+                  focusIndex = startIndex,
                   base = base,
                 )
               change.consume()
@@ -173,7 +188,14 @@ fun Modifier.gridSlideSelect(
         // The gesture is over: settle the final run, then drop the session. awaitEachGesture()
         // keeps looping for the next gesture, so this cleanup must happen here, once per gesture.
         session?.let {
-          applySlideRange(gridState, it, latestItemKeys, entryInsetPx, latestOnSetSelected)
+          applySlideRange(
+            gridState,
+            it,
+            latestItemKeys,
+            latestIndexByKey,
+            entryInsetPx,
+            latestOnSetSelected,
+          )
         }
         session = null
       }
@@ -213,6 +235,7 @@ private fun applySlideRange(
   gridState: LazyGridState,
   session: SlideSelectSession,
   itemKeys: List<String>,
+  indexByKey: Map<String, Int>,
   entryInsetPx: Float,
   onSetSelected: (Collection<String>, Boolean) -> Unit,
 ) {
@@ -226,7 +249,8 @@ private fun applySlideRange(
   }
 
   val focus =
-    resolveFocusIndex(gridState, session.position, session.focusIndex, entryInsetPx) ?: return
+    resolveFocusIndex(gridState, session.position, session.focusIndex, entryInsetPx, indexByKey)
+      ?: return
   session.focusIndex = focus
   if (focus == session.appliedFocusIndex && session.anchorIndex == session.appliedAnchorIndex) {
     return
@@ -257,21 +281,24 @@ private fun applySlideRange(
  *
  * A tile different from [previousIndex] is accepted only once the finger is [entryInsetPx] inside
  * it; before that the previous tile is kept. A finger in the spacing between tiles also keeps the
- * previous tile. Above or below the rows (the grid's content padding) it clamps to the first or last
- * visible row so edge auto-scroll cannot freeze the run while no tile is under the finger.
+ * previous tile. Above or below the rows (the grid's content padding, or a full-span header) it
+ * clamps to the first or last visible row so edge auto-scroll cannot freeze the run while no tile
+ * is under the finger.
  */
 private fun resolveFocusIndex(
   gridState: LazyGridState,
   position: Offset,
   previousIndex: Int,
   entryInsetPx: Float,
+  indexByKey: Map<String, Int>,
 ): Int? {
   val items = gridState.layoutInfo.visibleItemsInfo
   if (items.isEmpty()) return null
 
   val hit = gridState.itemAt(position)
   if (hit != null) {
-    if (hit.index == previousIndex || previousIndex < 0) return hit.index
+    val hitIndex = indexByKey[hit.key as? String] ?: return previousIndex.takeIf { it >= 0 }
+    if (hitIndex == previousIndex || previousIndex < 0) return hitIndex
     val insetX = minOf(entryInsetPx, hit.size.width / 3f)
     val insetY = minOf(entryInsetPx, hit.size.height / 3f)
     val inside =
@@ -279,13 +306,22 @@ private fun resolveFocusIndex(
         position.x < hit.offset.x + hit.size.width - insetX &&
         position.y >= hit.offset.y + insetY &&
         position.y < hit.offset.y + hit.size.height - insetY
-    return if (inside) hit.index else previousIndex
+    return if (inside) hitIndex else previousIndex
   }
 
-  val first = items.first()
-  if (position.y < first.offset.y) return first.index
-  val last = items.last()
-  if (position.y >= last.offset.y + last.size.height) return last.index
+  // Headers share the grid but not the key list; clamp to the first and last *tile* instead of
+  // the first and last grid item.
+  var firstTile: Pair<LazyGridItemInfo, Int>? = null
+  var lastTile: Pair<LazyGridItemInfo, Int>? = null
+  for (item in items) {
+    val index = indexByKey[item.key as? String] ?: continue
+    if (firstTile == null) firstTile = item to index
+    lastTile = item to index
+  }
+  val first = firstTile ?: return previousIndex.takeIf { it >= 0 }
+  if (position.y < first.first.offset.y) return first.second
+  val last = lastTile ?: return previousIndex.takeIf { it >= 0 }
+  if (position.y >= last.first.offset.y + last.first.size.height) return last.second
   // Side padding or the gap between rows: keep the tile the finger was last inside.
   return previousIndex.takeIf { it >= 0 }
 }

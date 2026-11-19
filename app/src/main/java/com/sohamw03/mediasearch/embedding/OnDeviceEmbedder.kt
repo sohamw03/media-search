@@ -58,6 +58,17 @@ private const val TEXT_PART_OVERHEAD_TOKENS = 4
 private const val MAX_TEXT_PART_CHARS = 400
 
 /**
+ * How many times an input the model rejected may be halved before giving up.
+ *
+ * Each level doubles the number of calls, so three levels (at most eight pieces) bound the extra
+ * work a bad length estimate can cause while still recovering from it.
+ */
+private const val MAX_EMBED_SPLIT_DEPTH = 3
+
+/** Raised when the model rejected the input itself, so the caller may retry it in smaller parts. */
+private class EmbeddingInputRejected(cause: Throwable) : RuntimeException(cause)
+
+/**
  * Error text that means the model rejected the content itself.
  *
  * Rebuilding the engine on CPU re-runs the same tokenizer and fails identically, so these must
@@ -584,7 +595,7 @@ class UniversalOnDeviceEmbedder(
     if (isClosed || imageDataList.isEmpty() || !isAvailable()) return null
     val chunks = imageDataList.chunked(imagesPerEmbeddingCall())
     if (chunks.size == 1) {
-      return embedContentWithRecovery(imageDataList.map { it as Any }, modality = "vision")
+      return embedPartsHalvingOnReject(chunks.single().map { EmbedPart.Image(it) }, "vision")
     }
     // A vision part costs up to `visionTokenBudget` tokens and the model signature caps the whole
     // input sequence length, so a clip with many keyframes cannot be embedded in a single call -
@@ -594,7 +605,7 @@ class UniversalOnDeviceEmbedder(
     val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
     for (chunk in chunks) {
       val embedding =
-        embedContentWithRecovery(chunk.map { it as Any }, modality = "vision") ?: return null
+        embedPartsHalvingOnReject(chunk.map { EmbedPart.Image(it) }, "vision") ?: return null
       chunkEmbeddings.add(embedding to chunk.size)
     }
     return mergeEmbeddings(chunkEmbeddings)
@@ -642,24 +653,23 @@ class UniversalOnDeviceEmbedder(
    * overflow the window on its own.
    *
    * Individual chunks that fail are dropped as long as at least one chunk succeeds, so one bad
-   * window cannot take down a whole record that has plenty of good ones.
+   * window cannot take down a whole record that has plenty of good ones. An input the model still
+   * rejects as over-length is halved and merged, so a bad length estimate costs extra calls
+   * instead of the item.
    */
   override fun generateMultimodalEmbedding(parts: List<EmbedPart>): FloatArray? {
     if (isClosed || parts.isEmpty() || !isAvailable()) return null
     val chunks = chunkPartsByTokenBudget(parts)
     if (chunks.size == 1) {
       // Use the chunk rather than the original parts: budgeting may have split a long text part.
-      return embedContentWithRecovery(
-        chunks.single().map { it.toEmbedderContent() },
-        modality = "multimodal",
-      )
+      return embedPartsHalvingOnReject(chunks.single(), "multimodal")
     }
     val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
     var failedChunks = 0
     for (chunk in chunks) {
       val embedding =
         try {
-          embedContentWithRecovery(chunk.map { it.toEmbedderContent() }, modality = "multimodal")
+          embedPartsHalvingOnReject(chunk, "multimodal")
         } catch (e: Exception) {
           Log.w(TAG, "Multimodal chunk failed: ${e.message}")
           null
@@ -820,6 +830,8 @@ class UniversalOnDeviceEmbedder(
           "[UniversalOnDeviceEmbedder] $modality embedding inference failed; attempting recovery",
           e,
         )
+        // A rejected input is deterministic, so the caller splits it instead of retrying the engine.
+        if (isInputValidationFailure(e)) throw EmbeddingInputRejected(e)
         // Only retry when the engine was actually rebuilt. Retrying on the same delegate after an
         // input-validation failure just repeats the failure and hides the real reason.
         if (!recoverFromInferenceFailure(e)) return null
@@ -835,6 +847,12 @@ class UniversalOnDeviceEmbedder(
     }
   }
 
+  /**
+   * Generates a vector embedding for a query or document [text].
+   *
+   * Budgeted pieces are embedded and merged; a piece the model rejects as over-length is halved
+   * and embedded in parts rather than failing the whole item.
+   */
   override fun generateTextEmbedding(text: String): FloatArray? {
     if (isClosed || text.isEmpty() || !isAvailable()) return null
     // A query or short document is one call. Longer text is cut on the same script-aware budget
@@ -842,12 +860,12 @@ class UniversalOnDeviceEmbedder(
     val pieces =
       EmbedPart.Text(text).splitForBudget(textTokenBudget()).filterIsInstance<EmbedPart.Text>()
     if (pieces.size <= 1) {
-      return embedTextWithRecovery(pieces.firstOrNull()?.text ?: text)
+      return embedTextHalvingOnReject(pieces.firstOrNull()?.text ?: text)
     }
     val chunkEmbeddings = mutableListOf<Pair<FloatArray, Int>>()
     var failedChunks = 0
     for (piece in pieces) {
-      val embedding = embedTextWithRecovery(piece.text)
+      val embedding = embedTextHalvingOnReject(piece.text)
       if (embedding == null) {
         failedChunks++
         continue
@@ -871,6 +889,8 @@ class UniversalOnDeviceEmbedder(
         embedder.embedText(text).embeddings().firstOrNull()?.floatEmbedding()
       } catch (e: Throwable) {
         Log.e(TAG, "[UniversalOnDeviceEmbedder] Text embedding inference failed; attempting recovery", e)
+        // A rejected input is deterministic, so the caller splits it instead of retrying the engine.
+        if (isInputValidationFailure(e)) throw EmbeddingInputRejected(e)
         if (!recoverFromInferenceFailure(e)) return null
         val retryEmbedder = universalEmbedder ?: return null
         try {
@@ -881,6 +901,84 @@ class UniversalOnDeviceEmbedder(
         }
       }
     }
+  }
+
+  /**
+   * Embeds [text], halving an input the model rejected as too long and merging the halves.
+   *
+   * [depth] bounds the recursion, and a half that fails for any other reason still leaves the
+   * other half's vector usable instead of failing the whole item.
+   */
+  private fun embedTextHalvingOnReject(text: String, depth: Int = 0): FloatArray? {
+    val embedding =
+      try {
+        embedTextWithRecovery(text)
+      } catch (e: EmbeddingInputRejected) {
+        if (depth >= MAX_EMBED_SPLIT_DEPTH) return null
+        val middle = codePointSafeSplitIndex(text) ?: return null
+        val halves = listOf(text.substring(0, middle), text.substring(middle))
+        val weighted = mutableListOf<Pair<FloatArray, Int>>()
+        for (half in halves) {
+          val halfEmbedding = embedTextHalvingOnReject(half, depth + 1) ?: continue
+          val weight = ceil(estimateTextTokens(half)).toInt() + TEXT_PART_OVERHEAD_TOKENS
+          weighted.add(halfEmbedding to weight)
+        }
+        return mergeEmbeddings(weighted)
+      }
+    return embedding
+  }
+
+  /**
+   * Embeds [parts], halving an input the model rejected as too long and merging the halves.
+   *
+   * A multi-part list is split by part count; a single oversized text part is split on its string.
+   * Any other single part cannot be divided, so the input gives up instead of retrying forever.
+   */
+  private fun embedPartsHalvingOnReject(
+    parts: List<EmbedPart>,
+    modality: String,
+    depth: Int = 0,
+  ): FloatArray? {
+    val embedding =
+      try {
+        embedContentWithRecovery(parts.map { it.toEmbedderContent() }, modality)
+      } catch (e: EmbeddingInputRejected) {
+        if (depth >= MAX_EMBED_SPLIT_DEPTH || parts.isEmpty()) return null
+        val halves =
+          if (parts.size > 1) {
+            val middle = parts.size / 2
+            listOf(parts.subList(0, middle).toList(), parts.subList(middle, parts.size).toList())
+          } else {
+            val part = parts.single()
+            val text = (part as? EmbedPart.Text)?.text
+            val middle = text?.let { codePointSafeSplitIndex(it) }
+            if (text == null || middle == null) return null
+            listOf(
+              listOf(EmbedPart.Text(text.substring(0, middle))),
+              listOf(EmbedPart.Text(text.substring(middle))),
+            )
+          }
+        val weighted = mutableListOf<Pair<FloatArray, Int>>()
+        for (half in halves) {
+          val halfEmbedding = embedPartsHalvingOnReject(half, modality, depth + 1) ?: continue
+          weighted.add(halfEmbedding to half.sumOf { estimatedTokensFor(it) })
+        }
+        return mergeEmbeddings(weighted)
+      }
+    return embedding
+  }
+
+  /**
+   * A split index near the middle of [text] that never separates a surrogate pair, or null when
+   * the string cannot be split without breaking one.
+   */
+  private fun codePointSafeSplitIndex(text: String): Int? {
+    if (text.length < 2) return null
+    var middle = text.length / 2
+    if (Character.isLowSurrogate(text[middle]) && Character.isHighSurrogate(text[middle - 1])) {
+      middle--
+    }
+    return middle.takeIf { it in 1 until text.length }
   }
 
   override fun close() {

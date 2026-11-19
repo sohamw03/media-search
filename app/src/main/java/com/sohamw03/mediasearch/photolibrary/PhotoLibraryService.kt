@@ -3,14 +3,18 @@ package com.sohamw03.mediasearch.photolibrary
 import android.content.ContentUris
 import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Environment
 import android.os.OperationCanceledException
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -20,6 +24,8 @@ import com.sohamw03.mediasearch.common.ImageUtils
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -28,6 +34,8 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 private const val TAG = "PhotoLibraryService"
 /** Thumbnail decodes allowed to run at once. */
@@ -35,6 +43,8 @@ private const val MAX_CONCURRENT_THUMBNAIL_DECODES = 4
 private const val PREFS_NAME = "media_search_library_prefs"
 private const val KEY_REMOVED_ASSET_IDS = "removed_asset_ids"
 private const val KEY_EXCLUDED_BUCKET_IDS = "excluded_bucket_ids"
+private const val KEY_REMOVED_BUCKET_IDS = "removed_bucket_ids"
+private const val KEY_MANUAL_MEDIA_SOURCES = "manual_media_sources"
 private const val COLUMN_BUCKET_DISPLAY_NAME = "bucket_display_name"
 
 /** Shown for audio the platform cannot decode, so the drawer can explain why retrying won't help. */
@@ -87,6 +97,25 @@ data class MediaBucket(
   val totalCount: Int
     get() = imageCount + videoCount + audioCount
 }
+
+/** Per-bucket accumulation in [DefaultPhotoLibraryService.fetchBuckets]. */
+private class BucketTotals(
+  val name: String,
+  var relativePath: String?,
+  val counts: IntArray = IntArray(3),
+)
+
+/**
+ * A folder the user explicitly added from the Media tab. Its relative path is allowed through the
+ * default `Android/` media filter, and its files are scanned into MediaStore so the normal media
+ * pipeline can display, play, and index them.
+ */
+data class ManualMediaSource(
+  val treeUri: String,
+  /** Relative to the primary external volume, always ending in `/`. */
+  val relativePath: String,
+  val displayName: String,
+)
 
 /** Service interface for accessing photos, videos, audio, and metadata from the device library. */
 interface PhotoLibraryService {
@@ -164,7 +193,30 @@ interface PhotoLibraryService {
   /** Persists the folder exclusion set. */
   suspend fun setExcludedBucketIds(ids: Set<String>) {}
 
-  /** Returns the IDs of every asset that lives in one of the given folders. */
+  /** Folder IDs removed from the Media sources list; hidden until a rescan. */
+  suspend fun getRemovedBucketIds(): Set<String> = emptySet()
+
+  /** Persists the folders hidden from the Media sources list. */
+  suspend fun setRemovedBucketIds(ids: Set<String>) {}
+
+  /** Folders the user added manually from the Media tab. */
+  suspend fun getManualMediaSources(): List<ManualMediaSource> = emptyList()
+
+  /**
+   * Grants and scans a folder picked from the Media tab. Returns null when the folder is not on
+   * the primary internal volume or has no usable relative path.
+   */
+  suspend fun addManualMediaSource(treeUri: Uri): ManualMediaSource? = null
+
+  /** Re-scans every manually added folder for media that arrived since the last scan. */
+  suspend fun refreshManualMediaSources() {}
+
+  /**
+   * Returns the IDs of every asset that lives in one of the given folders.
+   *
+   * Throws when MediaStore cannot be queried, so callers can report the folder change as failed
+   * instead of silently leaving its records behind.
+   */
   suspend fun fetchAssetIdsInBuckets(bucketIds: Set<String>): List<String> = emptyList()
 }
 
@@ -259,29 +311,326 @@ class DefaultPhotoLibraryService(
       prefs.edit().putStringSet(KEY_EXCLUDED_BUCKET_IDS, HashSet(ids)).apply()
     }
 
+  override suspend fun getRemovedBucketIds(): Set<String> =
+    withContext(ioDispatcher) {
+      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.getStringSet(KEY_REMOVED_BUCKET_IDS, emptySet())?.toSet() ?: emptySet()
+    }
+
+  override suspend fun setRemovedBucketIds(ids: Set<String>) =
+    withContext(ioDispatcher) {
+      val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.edit().putStringSet(KEY_REMOVED_BUCKET_IDS, HashSet(ids)).apply()
+    }
+
+  override suspend fun getManualMediaSources(): List<ManualMediaSource> =
+    withContext(ioDispatcher) { loadManualSources() }
+
+  override suspend fun addManualMediaSource(treeUri: Uri): ManualMediaSource? =
+    withContext(ioDispatcher) {
+      val documentId =
+        try {
+          DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (t: Throwable) {
+          Log.d(TAG, "Could not read the manual media folder ID: ${t.message}")
+          null
+        } ?: return@withContext null
+      if (!documentId.startsWith("primary:")) {
+        Log.d(TAG, "Manual media folders are supported on primary storage only")
+        return@withContext null
+      }
+      val relative = documentId.substringAfter(':').trim('/')
+      if (relative.isBlank()) return@withContext null
+      try {
+        context.contentResolver.takePersistableUriPermission(
+          treeUri,
+          Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+      } catch (t: Throwable) {
+        // Some providers grant only a session permission; scanning still works now, but the folder
+        // will not enumerate after a restart until it is selected again.
+        Log.d(TAG, "Could not persist manual media folder access: ${t.message}")
+      }
+      val source =
+        ManualMediaSource(
+          treeUri = treeUri.toString(),
+          relativePath = "$relative/",
+          displayName = queryTreeDisplayName(treeUri).ifBlank {
+            relative.substringAfterLast('/')
+          },
+        )
+      val current = loadManualSources()
+      saveManualSources(
+        current.filterNot {
+          it.treeUri == source.treeUri || it.relativePath == source.relativePath
+        } + source
+      )
+      scanManualSource(source)
+      source
+    }
+
+  override suspend fun refreshManualMediaSources() =
+    withContext(ioDispatcher) {
+      for (source in loadManualSources()) {
+        try {
+          scanManualSource(source)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.w(TAG, "Could not rescan manual media folder ${source.displayName}", e)
+        }
+      }
+    }
+
+  private fun loadManualSources(): List<ManualMediaSource> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_MANUAL_MEDIA_SOURCES, null) ?: return emptyList()
+    return try {
+      val array = JSONArray(raw)
+      buildList {
+        for (index in 0 until array.length()) {
+          val item = array.optJSONObject(index) ?: continue
+          val treeUri = item.optString("treeUri")
+          val relativePath = item.optString("relativePath")
+          if (treeUri.isBlank() || relativePath.isBlank()) continue
+          add(
+            ManualMediaSource(
+              treeUri = treeUri,
+              relativePath = relativePath,
+              displayName = item.optString("displayName"),
+            )
+          )
+        }
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "Could not read manual media folders", t)
+      emptyList()
+    }
+  }
+
+  private fun saveManualSources(sources: List<ManualMediaSource>) {
+    val array =
+      JSONArray().apply {
+        for (source in sources.distinctBy { it.relativePath }) {
+          put(
+            JSONObject().apply {
+              put("treeUri", source.treeUri)
+              put("relativePath", source.relativePath)
+              put("displayName", source.displayName)
+            }
+          )
+        }
+      }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_MANUAL_MEDIA_SOURCES, array.toString())
+      .apply()
+  }
+
+  /** Relative roots allowed through the Android/ filter. */
+  private fun manualMediaRoots(): List<String> =
+    loadManualSources().map { it.relativePath }
+
+  /**
+   * The library media class for a row, falling back to [mimeType] when the scanner left
+   * [mediaType] unset (a `.nomedia` marker below `Android/media/` does that).
+   */
+  private fun mediaClassOf(mediaType: Int, mimeType: String?): Int =
+    when (mediaType) {
+      MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE,
+      MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO,
+      MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> mediaType
+      else -> {
+        val mime = mimeType?.lowercase(Locale.US).orEmpty()
+        when {
+          mime.startsWith("video/") -> MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+          mime.startsWith("audio/") -> MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+          else -> MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+        }
+      }
+    }
+
+  /** True when MediaStore did not classify the row as image, video, or audio. */
+  private fun isUntypedMediaRow(mediaType: Int): Boolean =
+    mediaType != MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE &&
+      mediaType != MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO &&
+      mediaType != MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+
+  /**
+   * Bucket name for a folder under a manual media root, so WhatsApp's folders read
+   * "WhatsApp Images/Sent" instead of a bare "Sent".
+   */
+  private fun manualBucketDisplayName(defaultName: String, relativePath: String?): String {
+    val path = relativePath ?: return defaultName
+    if (path.isEmpty()) return defaultName
+    val root =
+      manualMediaRoots()
+        .filter { path.startsWith(it) }
+        .minByOrNull { it.length }
+        ?: return defaultName
+    val rootName = root.trimEnd('/').substringAfterLast('/')
+    val suffix = path.removePrefix(root).trim('/')
+    return if (suffix.isEmpty()) defaultName else "$rootName/$suffix"
+  }
+
+  private fun mediaSelection(): Pair<String, Array<String>> {
+    val roots = manualMediaRoots()
+    return mediaTypeSelection(roots) to mediaTypeSelectionArgs(roots)
+  }
+
+  private fun queryTreeDisplayName(treeUri: Uri): String =
+    try {
+      val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+      val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId) ?: treeUri
+      context.contentResolver
+        .query(documentUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (column >= 0) cursor.getString(column).orEmpty() else ""
+          } else {
+            ""
+          }
+        } ?: ""
+    } catch (t: Throwable) {
+      Log.d(TAG, "Could not read the manual media folder name: ${t.message}")
+      ""
+    }
+
+  private fun scanManualSource(source: ManualMediaSource) {
+    val treeUri = Uri.parse(source.treeUri)
+    val rootId =
+      try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+      } catch (t: Throwable) {
+        Log.d(TAG, "Could not open manual media folder ${source.displayName}: ${t.message}")
+        return
+      }
+    val paths = mutableListOf<String>()
+    collectMediaPaths(treeUri, rootId, paths, HashSet(), 0)
+    if (paths.isEmpty()) return
+    val latch = CountDownLatch(paths.size)
+    MediaScannerConnection.scanFile(context, paths.toTypedArray(), null) { _, _ ->
+      latch.countDown()
+    }
+    try {
+      latch.await(60, TimeUnit.SECONDS)
+    } catch (e: InterruptedException) {
+      Thread.currentThread().interrupt()
+    }
+  }
+
+  private fun collectMediaPaths(
+    treeUri: Uri,
+    documentId: String,
+    out: MutableList<String>,
+    visited: MutableSet<String>,
+    depth: Int,
+  ) {
+    if (depth > 24 || !visited.add(documentId)) return
+    val childrenUri =
+      DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId) ?: return
+    val projection =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+      )
+    try {
+      context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+        val idColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        val nameColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        val mimeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+        if (idColumn < 0) return
+        while (cursor.moveToNext()) {
+          val childId = cursor.getString(idColumn) ?: continue
+          val name = if (nameColumn >= 0) cursor.getString(nameColumn).orEmpty() else ""
+          val mimeType = if (mimeColumn >= 0) cursor.getString(mimeColumn) else null
+          if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+            collectMediaPaths(treeUri, childId, out, visited, depth + 1)
+            continue
+          }
+          if (!isMediaFile(name, mimeType)) continue
+          if (!childId.startsWith("primary:")) continue
+          val relative = childId.substringAfter(':')
+          if (relative.isBlank()) continue
+          out += File(Environment.getExternalStorageDirectory(), relative).absolutePath
+        }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (t: Throwable) {
+      Log.w(TAG, "Could not list a manual media folder: ${t.message}")
+    }
+  }
+
+  private fun isMediaFile(name: String, mimeType: String?): Boolean {
+    if (mimeType != null) {
+      if (
+        mimeType.startsWith("image/") ||
+          mimeType.startsWith("video/") ||
+          mimeType.startsWith("audio/")
+      ) {
+        return true
+      }
+    }
+    val extension = name.substringAfterLast('.', "").lowercase(Locale.US)
+    return extension in
+      setOf(
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "heic",
+        "heif",
+        "bmp",
+        "mp4",
+        "mkv",
+        "3gp",
+        "webm",
+        "mov",
+        "avi",
+        "m4v",
+        "mp3",
+        "m4a",
+        "aac",
+        "opus",
+        "ogg",
+        "wav",
+        "amr",
+        "flac",
+      )
+  }
+
   override suspend fun fetchBuckets(): List<MediaBucket> =
     withContext(ioDispatcher) {
-      // Bucket name plus [image, video, audio] counts.
-      val buckets = LinkedHashMap<String, Pair<String, IntArray>>()
+      // Bucket name, directory, and [image, video, audio] counts.
+      val buckets = LinkedHashMap<String, BucketTotals>()
       val projection =
         arrayOf(
           COLUMN_BUCKET_ID,
           COLUMN_BUCKET_DISPLAY_NAME,
           MediaStore.Files.FileColumns.MEDIA_TYPE,
+          MediaStore.MediaColumns.MIME_TYPE,
+          MediaStore.MediaColumns.RELATIVE_PATH,
         )
+      val (selection, selectionArgs) = mediaSelection()
       try {
         context.contentResolver
           .query(
             MediaStore.Files.getContentUri("external"),
             projection,
-            MEDIA_TYPE_SELECTION,
-            MEDIA_TYPE_ARGS,
+            selection,
+            selectionArgs,
             null,
           )
           ?.use { cursor ->
             val bucketIdCol = cursor.getColumnIndex(COLUMN_BUCKET_ID)
             val bucketNameCol = cursor.getColumnIndex(COLUMN_BUCKET_DISPLAY_NAME)
             val typeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+            val relativeCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
             while (cursor.moveToNext()) {
               if (bucketIdCol < 0 || cursor.isNull(bucketIdCol)) continue
               val bucketId = cursor.getString(bucketIdCol) ?: continue
@@ -289,14 +638,22 @@ class DefaultPhotoLibraryService(
                 if (bucketNameCol >= 0 && !cursor.isNull(bucketNameCol)) {
                   cursor.getString(bucketNameCol) ?: bucketId
                 } else bucketId
-              val counts = buckets.getOrPut(bucketId) { name to IntArray(3) }.second
+              val relativePath =
+                if (relativeCol >= 0 && !cursor.isNull(relativeCol)) {
+                  cursor.getString(relativeCol)
+                } else {
+                  null
+                }
+              val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+              val entry = buckets.getOrPut(bucketId) { BucketTotals(name, relativePath) }
+              if (entry.relativePath == null) entry.relativePath = relativePath
               val mediaType =
                 if (typeCol >= 0) cursor.getInt(typeCol)
                 else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
-              when (mediaType) {
-                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> counts[1]++
-                MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> counts[2]++
-                else -> counts[0]++
+              when (mediaClassOf(mediaType, mimeType)) {
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> entry.counts[1]++
+                MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> entry.counts[2]++
+                else -> entry.counts[0]++
               }
             }
           }
@@ -307,10 +664,10 @@ class DefaultPhotoLibraryService(
         .map { (id, entry) ->
           MediaBucket(
             id = id,
-            displayName = entry.first,
-            imageCount = entry.second[0],
-            videoCount = entry.second[1],
-            audioCount = entry.second[2],
+            displayName = manualBucketDisplayName(entry.name, entry.relativePath),
+            imageCount = entry.counts[0],
+            videoCount = entry.counts[1],
+            audioCount = entry.counts[2],
           )
         }
         .sortedBy { it.displayName.lowercase(Locale.getDefault()) }
@@ -320,7 +677,7 @@ class DefaultPhotoLibraryService(
     withContext(ioDispatcher) {
       if (bucketIds.isEmpty()) return@withContext emptyList()
       val ids = mutableListOf<String>()
-      val (selection, selectionArgs) = bucketMediaQuery(bucketIds)
+      val (selection, selectionArgs) = bucketMediaQuery(bucketIds, manualMediaRoots())
       try {
         context.contentResolver
           .query(
@@ -338,6 +695,7 @@ class DefaultPhotoLibraryService(
           }
       } catch (e: Exception) {
         Log.e(TAG, "MediaStore bucket asset query failed: ${e.message}")
+        throw e
       }
       ids
     }
@@ -354,8 +712,9 @@ class DefaultPhotoLibraryService(
         MediaStore.Files.FileColumns.MEDIA_TYPE,
         COLUMN_BUCKET_ID,
       )
-    val selection = MEDIA_TYPE_SELECTION
-    val selectionArgs = MEDIA_TYPE_ARGS
+    val roots = manualMediaRoots()
+    val selection = mediaTypeSelection(roots)
+    val selectionArgs = mediaTypeSelectionArgs(roots)
     val sortOrder = "${MediaStore.Files.FileColumns.DATE_TAKEN} DESC"
     val resolver: ContentResolver = context.contentResolver
     var scannedCount = 0
@@ -388,6 +747,8 @@ class DefaultPhotoLibraryService(
     }
     if (ids.isEmpty() && scannedCount == 0) {
       val fallbackIds = mutableListOf<Pair<Long, Long>>()
+      // The per-collection views have no MEDIA_TYPE column, so only the path half applies.
+      val (fallbackSelection, fallbackArgs) = mediaPathSelection(roots)
       try {
         resolver
           .query(
@@ -397,8 +758,8 @@ class DefaultPhotoLibraryService(
               MediaStore.Images.Media.DATE_TAKEN,
               MediaStore.Images.Media.BUCKET_ID,
             ),
-            null,
-            null,
+            fallbackSelection,
+            fallbackArgs,
             sortOrder,
           )
           ?.use { cursor ->
@@ -427,8 +788,8 @@ class DefaultPhotoLibraryService(
               MediaStore.Video.Media.DATE_TAKEN,
               MediaStore.Video.Media.BUCKET_ID,
             ),
-            null,
-            null,
+            fallbackSelection,
+            fallbackArgs,
             sortOrder,
           )
           ?.use { cursor ->
@@ -457,8 +818,8 @@ class DefaultPhotoLibraryService(
               MediaStore.Audio.Media.DATE_ADDED,
               COLUMN_BUCKET_ID,
             ),
-            null,
-            null,
+            fallbackSelection,
+            fallbackArgs,
             sortOrder,
           )
           ?.use { cursor ->
@@ -516,6 +877,7 @@ class DefaultPhotoLibraryService(
       val numericId = id.toLongOrNull() ?: return@withContext null
       var isVideo = false
       var isAudio = false
+      var isUntyped = false
       var durationMs: Long? = null
       var dateTaken = 0L
       var sizeBytes = 0L
@@ -526,6 +888,7 @@ class DefaultPhotoLibraryService(
         arrayOf(
           MediaStore.Files.FileColumns._ID,
           MediaStore.Files.FileColumns.MEDIA_TYPE,
+          MediaStore.MediaColumns.MIME_TYPE,
           MediaStore.Files.FileColumns.DATE_TAKEN,
           MediaStore.Files.FileColumns.SIZE,
           MediaStore.Files.FileColumns.DISPLAY_NAME,
@@ -533,8 +896,10 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.DATA,
           COLUMN_BUCKET_ID,
         )
-      val selection = "${MediaStore.Files.FileColumns._ID} = ? AND $MEDIA_TYPE_SELECTION"
-      val selectionArgs = arrayOf(id) + MEDIA_TYPE_ARGS
+      val roots = manualMediaRoots()
+      val selection = "${MediaStore.Files.FileColumns._ID} = ? AND " +
+        mediaTypeSelection(roots)
+      val selectionArgs = arrayOf(id) + mediaTypeSelectionArgs(roots)
       val resolver: ContentResolver = context.contentResolver
       var foundInFiles = false
       try {
@@ -557,6 +922,7 @@ class DefaultPhotoLibraryService(
               }
               foundInFiles = true
               val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+              val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
               val dateIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
               val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
               val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
@@ -565,8 +931,11 @@ class DefaultPhotoLibraryService(
 
               if (typeIdx >= 0) {
                 val mediaType = cursor.getInt(typeIdx)
-                isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
-                isAudio = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+                val mimeType = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                val mediaClass = mediaClassOf(mediaType, mimeType)
+                isVideo = mediaClass == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                isAudio = mediaClass == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+                isUntyped = isUntypedMediaRow(mediaType)
               }
               if (dateIdx >= 0) dateTaken = cursor.getLong(dateIdx)
               if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
@@ -712,6 +1081,8 @@ class DefaultPhotoLibraryService(
 
       val contentUri =
         when {
+          isUntyped ->
+            ContentUris.withAppendedId(MediaStore.Files.getContentUri("external"), numericId)
           isVideo ->
             ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, numericId)
           isAudio ->
@@ -748,6 +1119,7 @@ class DefaultPhotoLibraryService(
         arrayOf(
           MediaStore.Files.FileColumns._ID,
           MediaStore.Files.FileColumns.MEDIA_TYPE,
+          MediaStore.MediaColumns.MIME_TYPE,
           MediaStore.Files.FileColumns.DATE_TAKEN,
           MediaStore.Files.FileColumns.DATE_ADDED,
           MediaStore.Files.FileColumns.DATE_MODIFIED,
@@ -757,8 +1129,9 @@ class DefaultPhotoLibraryService(
           MediaStore.Files.FileColumns.DATA,
           COLUMN_BUCKET_ID,
         )
-      val selection = MEDIA_TYPE_SELECTION
-      val selectionArgs = MEDIA_TYPE_ARGS
+      val roots = manualMediaRoots()
+      val selection = mediaTypeSelection(roots)
+      val selectionArgs = mediaTypeSelectionArgs(roots)
       val sortOrder = "${MediaStore.Files.FileColumns.DATE_TAKEN} DESC"
       val resolver: ContentResolver = context.contentResolver
       var scannedCount = 0
@@ -774,6 +1147,7 @@ class DefaultPhotoLibraryService(
           ?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
             val typeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
             val dateCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_TAKEN)
             val dateAddedCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_ADDED)
             val dateModifiedCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
@@ -795,10 +1169,18 @@ class DefaultPhotoLibraryService(
               val mediaType =
                 if (typeCol >= 0) cursor.getInt(typeCol)
                 else MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
-              val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
-              val isAudio = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+              val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+              val mediaClass = mediaClassOf(mediaType, mimeType)
+              val isVideo = mediaClass == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+              val isAudio = mediaClass == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO
+              val isUntyped = isUntypedMediaRow(mediaType)
               val contentUri =
                 when {
+                  isUntyped ->
+                    ContentUris.withAppendedId(
+                      MediaStore.Files.getContentUri("external"),
+                      numericId,
+                    )
                   isVideo ->
                     ContentUris.withAppendedId(
                       MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -864,6 +1246,8 @@ class DefaultPhotoLibraryService(
       }
       if (assets.isEmpty() && scannedCount == 0) {
         val fallbackAssets = mutableListOf<PhotoAsset>()
+        // These views have no MEDIA_TYPE column, so only the path half of the selection applies.
+        val (fallbackSelection, fallbackArgs) = mediaPathSelection(roots)
         try {
           resolver
             .query(
@@ -877,8 +1261,8 @@ class DefaultPhotoLibraryService(
                 MediaStore.Images.Media.BUCKET_ID,
                 MediaStore.Images.Media.DATA,
               ),
-              null,
-              null,
+              fallbackSelection,
+              fallbackArgs,
               sortOrder,
             )
             ?.use { cursor ->
@@ -938,8 +1322,8 @@ class DefaultPhotoLibraryService(
                 MediaStore.Video.Media.BUCKET_ID,
                 MediaStore.Video.Media.DATA,
               ),
-              null,
-              null,
+              fallbackSelection,
+              fallbackArgs,
               sortOrder,
             )
             ?.use { cursor ->
@@ -1002,8 +1386,8 @@ class DefaultPhotoLibraryService(
                 COLUMN_BUCKET_ID,
                 MediaStore.Audio.Media.DATA,
               ),
-              null,
-              null,
+              fallbackSelection,
+              fallbackArgs,
               sortOrder,
             )
             ?.use { cursor ->

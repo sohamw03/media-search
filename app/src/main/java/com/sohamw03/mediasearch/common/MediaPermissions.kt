@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
 import androidx.core.content.ContextCompat
 
 /**
@@ -12,13 +13,17 @@ import androidx.core.content.ContextCompat
  * MediaStore does not report partial access as an error: a revoked or "select photos" grant simply
  * returns a smaller list. Bookkeeping that treats "not returned" as "deleted" must therefore check
  * the grants first, or it would drop valid vectors for files that still exist.
+ *
+ * All files access counts as complete: it also exposes the hidden, untyped rows under folders like
+ * `Android/media/` that the media permissions never return.
  */
 fun hasCompleteMediaAccess(context: Context): Boolean =
-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-    hasImagesAccess(context) && hasVideoAccess(context) && hasAudioAccess(context)
-  } else {
-    hasPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE)
-  }
+  Environment.isExternalStorageManager() ||
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      hasImagesAccess(context) && hasVideoAccess(context) && hasAudioAccess(context)
+    } else {
+      hasPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
 
 /** Whether photos are readable. On Android 14 this can be true only for user-selected items. */
 fun hasImagesAccess(context: Context): Boolean =
