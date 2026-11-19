@@ -6,13 +6,14 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
-import android.net.Uri
 import android.os.Build
 import android.util.Log
 import android.util.Xml
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -184,11 +185,11 @@ class DocumentTextExtractor(
   }
 
   /**
-   * Opens a [PdfRenderer] from the provider's descriptor, falling back to a local copy when the
+   * Opens a [PdfRenderer] from the document's descriptor, falling back to a local copy when the
    * descriptor is not seekable (some cloud providers hand back a pipe).
    */
   private fun openPdf(document: DocumentAsset): OpenedPdf {
-    val direct = runCatching { resolver.openFileDescriptor(document.uri, "r") }.getOrNull()
+    val direct = runCatching { openDescriptor(document) }.getOrNull()
     if (direct != null) {
       try {
         return OpenedPdf(PdfRenderer(direct), direct, null)
@@ -200,9 +201,7 @@ class DocumentTextExtractor(
 
     val temp = java.io.File.createTempFile("document-", ".pdf", cacheDir)
     try {
-      val input =
-        resolver.openInputStream(document.uri)
-          ?: throw IOException("Could not open the PDF")
+      val input = openInput(document) ?: throw IOException("Could not open the PDF")
       input.use { stream ->
         temp.outputStream().use { output ->
           val buffer = ByteArray(64 * 1024)
@@ -232,6 +231,26 @@ class DocumentTextExtractor(
       )
     }
   }
+
+  /** Read descriptor for a walked file or a picker attachment, whichever [document] points at. */
+  private fun openDescriptor(document: DocumentAsset): android.os.ParcelFileDescriptor =
+    if (document.uri.scheme == "file") {
+      android.os.ParcelFileDescriptor.open(
+        File(requireNotNull(document.uri.path)),
+        android.os.ParcelFileDescriptor.MODE_READ_ONLY,
+      )
+    } else {
+      resolver.openFileDescriptor(document.uri, "r")
+        ?: throw IOException("Could not open the document")
+    }
+
+  /** Streams the document's bytes; walked documents are plain files, attachments can be anything. */
+  private fun openInput(document: DocumentAsset): InputStream? =
+    if (document.uri.scheme == "file") {
+      document.uri.path?.let { FileInputStream(File(it)) }
+    } else {
+      resolver.openInputStream(document.uri)
+    }
 
   private class OpenedPdf(
     val renderer: PdfRenderer,
@@ -278,7 +297,7 @@ class DocumentTextExtractor(
 
   private fun extractDocx(document: DocumentAsset): DocumentExtraction {
     val zip =
-      openZip(document.uri)
+      openZip(document)
         ?: throw IOException("Could not open the DOCX file")
     val result =
       try {
@@ -333,10 +352,10 @@ class DocumentTextExtractor(
   // ---------------------------------------------------------------------------------------------
 
   private fun extractXlsx(document: DocumentAsset): DocumentExtraction {
-    val (sharedStrings, sharedStringsTruncated) = readSharedStrings(document.uri)
+    val (sharedStrings, sharedStringsTruncated) = readSharedStrings(document)
     val accumulator = TextAccumulator(MAX_DOCUMENT_TEXT_CHARS)
     val zip =
-      openZip(document.uri)
+      openZip(document)
         ?: throw IOException("Could not open the XLSX file")
     try {
       var entry = zip.nextEntry
@@ -359,10 +378,10 @@ class DocumentTextExtractor(
     )
   }
 
-  private fun readSharedStrings(uri: Uri): Pair<List<String>, Boolean> {
+  private fun readSharedStrings(document: DocumentAsset): Pair<List<String>, Boolean> {
     val strings = mutableListOf<String>()
     val zip =
-      openZip(uri)
+      openZip(document)
         ?: return strings to false
     var truncated = false
     try {
@@ -492,7 +511,7 @@ class DocumentTextExtractor(
 
   private fun extractPlainText(document: DocumentAsset): DocumentExtraction {
     val input =
-      resolver.openInputStream(document.uri)
+      openInput(document)
         ?: throw IOException("Could not open the text file")
     val (bytes, hitLimit) = try {
       readAtMost(input, MAX_TEXT_INPUT_BYTES)
@@ -648,8 +667,8 @@ class DocumentTextExtractor(
   private fun String.collapseWhitespace(): String =
     replace(Regex("\\s+"), " ").trim()
 
-  private fun openZip(uri: Uri): ZipInputStream? =
-    resolver.openInputStream(uri)?.let { ZipInputStream(BufferedInputStream(it)) }
+  private fun openZip(document: DocumentAsset): ZipInputStream? =
+    openInput(document)?.let { ZipInputStream(BufferedInputStream(it)) }
 
   private fun newXmlParser(): XmlPullParser =
     Xml.newPullParser().apply {

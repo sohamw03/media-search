@@ -4,11 +4,13 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
+import java.io.File
 
-/** Sends media and SAF documents to other apps through the Android sharesheet. */
+/** Sends media and documents to other apps through the Android sharesheet. */
 object ShareUtils {
 
   /** Shares one photo, video, or audio file. */
@@ -59,7 +61,7 @@ object ShareUtils {
         for (document in documents) {
           add(
             ShareAttachment(
-              uri = document.uri,
+              uri = toFileProviderUri(context, document.uri),
               mimeType =
                 document.mimeType.takeUnless {
                   it.isBlank() || it == "application/octet-stream"
@@ -98,4 +100,14 @@ object ShareUtils {
     uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
     clipData = clip
   }
+}
+
+/**
+ * A document lives at a real file path, so opening or sharing it has to hand another app a
+ * FileProvider URI; a raw `file://` URI makes the receiving app throw. Content URIs pass through.
+ */
+internal fun toFileProviderUri(context: Context, uri: Uri): Uri {
+  if (uri.scheme != "file") return uri
+  val file = uri.path?.let(::File) ?: return uri
+  return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 }

@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.os.Build
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -98,10 +97,8 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -144,7 +141,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -184,10 +180,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.sohamw03.mediasearch.common.hasAudioAccess
-import com.sohamw03.mediasearch.common.hasImagesAccess
-import com.sohamw03.mediasearch.common.hasSelectedVisualAccess
-import com.sohamw03.mediasearch.common.hasVideoAccess
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -354,33 +346,6 @@ private fun MediaTypeFilterRow(
     }
   }
 }
-
-private fun hasFullMediaAccess(context: Context): Boolean =
-  hasImagesAccess(context) && hasVideoAccess(context)
-
-private fun hasPartialMediaAccess(context: Context): Boolean = hasSelectedVisualAccess(context)
-
-private fun hasAudioMediaAccess(context: Context): Boolean = hasAudioAccess(context)
-
-private fun mediaPermissionRequest(): Array<String> =
-  when {
-    Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
-      arrayOf(
-        Manifest.permission.READ_MEDIA_IMAGES,
-        Manifest.permission.READ_MEDIA_VIDEO,
-        Manifest.permission.READ_MEDIA_AUDIO,
-        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
-        Manifest.permission.POST_NOTIFICATIONS,
-      )
-    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
-      arrayOf(
-        Manifest.permission.READ_MEDIA_IMAGES,
-        Manifest.permission.READ_MEDIA_VIDEO,
-        Manifest.permission.READ_MEDIA_AUDIO,
-        Manifest.permission.POST_NOTIFICATIONS,
-      )
-    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-  }
 
 /** Root of the app: model download gate, then the search experience. */
 @Composable
@@ -550,48 +515,12 @@ private fun MediaSearchHomeContent(
     }
 
   // -------------------------------------------------------------------------------------------
-  // Media access
+  // All files access
   // -------------------------------------------------------------------------------------------
-  var hasImagesPermission by remember { mutableStateOf(hasImagesAccess(context)) }
-  var hasFullAccess by remember { mutableStateOf(hasFullMediaAccess(context)) }
-  var hasPartialAccess by remember { mutableStateOf(hasPartialMediaAccess(context)) }
-  var hasAudioPermission by remember { mutableStateOf(hasAudioMediaAccess(context)) }
-  val permissionLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-      hasImagesPermission = hasImagesAccess(context)
-      hasFullAccess = hasFullMediaAccess(context)
-      hasPartialAccess = hasPartialMediaAccess(context)
-      hasAudioPermission = hasAudioMediaAccess(context)
-      if (hasImagesPermission || hasPartialAccess) {
-        viewModel.ensureRetrievalService()
-        viewModel.refreshAssets()
-      }
-    }
-  val requestAccess: () -> Unit = { permissionLauncher.launch(mediaPermissionRequest()) }
-  val canReadMedia = hasImagesPermission || hasPartialAccess
-  val missingMediaLabel =
-    buildList {
-        // Selected-photos access is already covered by its own banner; only report videos when
-        // photos are fully granted but the video grant is missing.
-        if (canReadMedia && hasImagesPermission && !hasFullAccess) add("videos")
-        if (canReadMedia && !hasAudioPermission) add("audio")
-      }
-      .joinToString(" and ")
-  val missingMediaMessage =
-    when (missingMediaLabel) {
-      "" -> ""
-      "videos" -> "Videos aren't accessible."
-      "audio" -> "Audio isn't accessible."
-      else -> "Videos and audio aren't accessible."
-    }
-
-  // Installs that granted photos and videos before audio indexing existed never get the audio
-  // permission prompt, so ask for it once per launch while it is still missing.
-  LaunchedEffect(Unit) {
-    if (canReadMedia && !hasAudioMediaAccess(context)) {
-      permissionLauncher.launch(arrayOf(Manifest.permission.READ_MEDIA_AUDIO))
-    }
-  }
+  // The folder browser reads real directories, so All files access is the only gate the app asks
+  // for. Settings is a separate activity, so the grant is re-read on every foreground return.
+  val canReadMedia by viewModel.allFilesGranted.collectAsState()
+  val requestAccess: () -> Unit = { openAllFilesAccessSettings(context) }
 
   val pickSearchFilesLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -713,17 +642,19 @@ private fun MediaSearchHomeContent(
   // -------------------------------------------------------------------------------------------
   LaunchedEffect(Unit) {
     viewModel.ensureRetrievalService()
-    viewModel.refreshDocumentLibrary()
     viewModel.refreshUnavailableIds()
     viewModel.refreshHiddenIds()
   }
   LaunchedEffect(canReadMedia) {
     if (canReadMedia) {
       viewModel.refreshAssetsIfStale()
+      // Documents are only enumerable through the grant, so the first one (or a re-grant) is when
+      // the document library becomes readable.
+      viewModel.refreshDocumentLibrary()
     }
   }
 
-  // Kick off (or resume) background indexing once the media library, document sources, and the
+  // Kick off (or resume) background indexing once the media library, document folders, and the
   // existing index are known. Stays quiet when everything readable is already indexed, so list
   // changes like removals don't flash the indexing card, and a file that cannot be read no longer
   // starts a run on every launch.
@@ -744,8 +675,11 @@ private fun MediaSearchHomeContent(
   DisposableEffect(lifecycleOwner) {
     val observer =
       LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_START && latestCanReadMedia) {
-          viewModel.refreshAssetsIfStale()
+        if (event == Lifecycle.Event.ON_START) {
+          viewModel.refreshAllFilesAccess()
+          if (latestCanReadMedia) {
+            viewModel.refreshAssetsIfStale()
+          }
         }
       }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -1014,20 +948,11 @@ private fun MediaSearchHomeContent(
     ) { padding ->
       Box(modifier = Modifier.padding(padding).fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-          if (hasPartialAccess && !hasImagesPermission) {
-            LimitedAccessBanner(
-              message = "You're sharing selected photos only.",
-              onManage = requestAccess,
-            )
-          } else if (missingMediaMessage.isNotEmpty()) {
-            LimitedAccessBanner(message = missingMediaMessage, onManage = requestAccess)
-          }
-
           if (indexStoreFallback) {
             IndexStoreFallbackBanner()
           }
 
-          if (canReadMedia || allDocuments.isNotEmpty()) {
+          if (canReadMedia) {
             MediaTypeFilterRow(
               selected = selectedFilters,
               onSelect = viewModel::selectMediaTypeFilter,
@@ -1037,7 +962,7 @@ private fun MediaSearchHomeContent(
           }
 
         when {
-          !canReadMedia && allDocuments.isEmpty() -> PermissionRequestContent(onGrant = requestAccess)
+          !canReadMedia -> PermissionRequestContent(onOpenSettings = requestAccess)
 
           searchState is SearchUiState.Loading -> {
             Box(
@@ -1336,7 +1261,7 @@ private fun MediaSearchHomeContent(
             searchAttachments = searchAttachments,
             isRecording = isRecording,
             recordingElapsedMsFlow = viewModel.recordingElapsedMs,
-            canReadMedia = canReadMedia || allDocuments.isNotEmpty(),
+            canReadMedia = canReadMedia,
             canSearchMedia = canReadMedia,
             onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
             onSearchFocusChanged = { searchBarFocused = it },
@@ -1509,7 +1434,7 @@ private fun MediaSearchHomeContent(
                     id = document.id,
                     name = document.displayName.ifBlank { "Item ${document.id}" },
                     reason = unavailableReasons[document.id],
-                    location = document.uri.toString(),
+                    location = document.uri.path ?: document.uri.toString(),
                     document = document,
                   )
                 )
@@ -1728,35 +1653,12 @@ private fun DrawerSwitchItem(
 }
 
 @Composable
-private fun PermissionRequestContent(onGrant: () -> Unit) {
-  Column(
-    modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
-    horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.Center,
+private fun PermissionRequestContent(onOpenSettings: () -> Unit) {
+  Box(
+    modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+    contentAlignment = Alignment.Center,
   ) {
-    Icon(
-      imageVector = Icons.Outlined.PhotoLibrary,
-      contentDescription = null,
-      tint = MaterialTheme.colorScheme.primary,
-      modifier = Modifier.size(56.dp),
-    )
-    Spacer(modifier = Modifier.height(20.dp))
-    Text(
-      text = "Find your photos",
-      style = MaterialTheme.typography.headlineSmall,
-      fontWeight = FontWeight.Bold,
-    )
-    Spacer(modifier = Modifier.height(10.dp))
-    Text(
-      text =
-        "Media Search indexes your photos, videos, and audio on this device so you can find " +
-          "them by typing words, picking a similar photo, or pointing your camera.",
-      style = MaterialTheme.typography.bodyMedium,
-      textAlign = TextAlign.Center,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(modifier = Modifier.height(28.dp))
-    Button(onClick = onGrant) { Text("Allow access") }
+    AllFilesAccessCard(onOpenSettings = onOpenSettings)
   }
 }
 
@@ -1771,24 +1673,6 @@ private fun IndexStoreFallbackBanner() {
       color = MaterialTheme.colorScheme.onErrorContainer,
       modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
     )
-  }
-}
-
-@Composable
-private fun LimitedAccessBanner(message: String, onManage: () -> Unit) {
-  Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Text(
-        text = message,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = Modifier.weight(1f),
-      )
-      TextButton(onClick = onManage) { Text("Manage") }
-    }
   }
 }
 

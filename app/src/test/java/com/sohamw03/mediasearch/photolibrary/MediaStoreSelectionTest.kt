@@ -7,21 +7,27 @@ import org.junit.Test
 class MediaStoreSelectionTest {
 
   @Test
-  fun `the media type group is parenthesized before the bucket filter`() {
-    val (selection, args) = bucketMediaQuery(listOf("audio-folder"))
-
-    assertTrue(selection.startsWith("("))
-    assertTrue(selection.contains(") AND bucket_id IN (?)"))
-    assertEquals(MEDIA_TYPE_ARGS.size + 1, args.size)
-    assertEquals(args.size, selection.count { it == '?' })
-    assertEquals("audio-folder", args.last())
+  fun `the selection admits typed media and untyped rows with a media MIME`() {
+    assertTrue(MEDIA_SELECTION.startsWith("("))
+    assertTrue(MEDIA_SELECTION.contains("media_type = ?"))
+    assertTrue(MEDIA_SELECTION.contains("mime_type LIKE 'image/%'"))
+    // The two branches have to stay inside one group so a caller's AND binds after both.
+    assertEquals('(', MEDIA_SELECTION.first())
+    assertEquals(')', MEDIA_SELECTION.last())
   }
 
   @Test
-  fun `bucket arguments follow the media type arguments`() {
-    val (selection, args) = bucketMediaQuery(listOf("first", "second"))
+  fun `the bind arguments match every placeholder`() {
+    assertEquals(MEDIA_SELECTION_ARGS.size, MEDIA_SELECTION.count { it == '?' })
+    assertEquals(3, MEDIA_SELECTION_ARGS.size)
+    assertEquals(listOf("1", "3", "2"), MEDIA_SELECTION_ARGS.toList())
+  }
 
-    assertTrue(selection.contains("bucket_id IN (?,?)"))
-    assertEquals(listOf("first", "second"), args.takeLast(2))
+  @Test
+  fun `no path filter is applied in SQL`() {
+    // The enabled folder set is compared in Kotlin: hundreds of folders would otherwise approach
+    // SQLite's bind limit, and the Android/ exclusion is gone under All files access.
+    assertTrue(!MEDIA_SELECTION.contains("relative_path"))
+    assertTrue(!MEDIA_SELECTION.contains("Android/"))
   }
 }

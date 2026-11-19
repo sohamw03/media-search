@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Environment
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
@@ -12,7 +11,7 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sohamw03.mediasearch.common.ImageUtils
-import com.sohamw03.mediasearch.common.hasCompleteMediaAccess
+import com.sohamw03.mediasearch.common.isAllFilesGranted
 import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexCatalog
 import com.sohamw03.mediasearch.data.IndexExporter
@@ -26,16 +25,12 @@ import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
-import com.sohamw03.mediasearch.documents.DocumentSource
-import com.sohamw03.mediasearch.documents.documentIdFor
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
-import com.sohamw03.mediasearch.photolibrary.ManualMediaSource
-import com.sohamw03.mediasearch.photolibrary.MediaBucket
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.RetrievalKind
@@ -48,6 +43,8 @@ import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
 import com.sohamw03.mediasearch.search.SearchAttachment
 import com.sohamw03.mediasearch.search.SearchAttachmentKind
 import com.sohamw03.mediasearch.search.SearchAttachmentLoader
+import com.sohamw03.mediasearch.sources.FolderSourceService
+import com.sohamw03.mediasearch.sources.FolderTile
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -225,6 +222,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       _isLoadingAssets.value = true
       try {
         _allAssets.value = photoLibraryService.fetchAllAssets()
+        // fetchAllAssets() also applies the one-time folder migration. Documents can only be
+        // enumerated once that has run, so a document load that was attempted first is retried
+        // here instead of leaving document search empty for the session.
+        if (!_isDocumentLibraryLoaded.value) reloadDocumentLibrary()
         pruneMissingRecordsIfPossible()
       } finally {
         _isLoadingAssets.value = false
@@ -236,36 +237,30 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   // Document library
   // ---------------------------------------------------------------------------------------------
 
-  val documentLibraryService = DocumentLibraryService(application)
+  private val documentLibraryService = DocumentLibraryService(application)
 
   private val _allDocuments = MutableStateFlow<List<DocumentAsset>>(emptyList())
   val allDocuments: StateFlow<List<DocumentAsset>> = _allDocuments.asStateFlow()
-
-  private val _documentSources = MutableStateFlow<List<DocumentSource>>(emptyList())
-  val documentSources: StateFlow<List<DocumentSource>> = _documentSources.asStateFlow()
 
   private val _isLoadingDocuments = MutableStateFlow(false)
   val isLoadingDocuments: StateFlow<Boolean> = _isLoadingDocuments.asStateFlow()
 
   /**
-   * Auto-indexing waits for this so a launch cannot treat "document sources haven't loaded yet" as
+   * Auto-indexing waits for this so a launch cannot treat "document folders haven't loaded yet" as
    * "there are no documents to index".
    */
   private val _isDocumentLibraryLoaded = MutableStateFlow(false)
   val isDocumentLibraryLoaded: StateFlow<Boolean> = _isDocumentLibraryLoaded.asStateFlow()
 
   /**
-   * True when the last document pass enumerated every configured source without an error. Only a
+   * True when the last document pass enumerated every enabled folder without an error. Only a
    * complete pass may be used to conclude that indexed documents were deleted.
    */
   @Volatile private var documentLibraryComplete = false
 
-  private val _documentSourceError = MutableStateFlow<String?>(null)
-  val documentSourceError: StateFlow<String?> = _documentSourceError.asStateFlow()
-
   private var documentRefreshJob: Job? = null
 
-  /** Re-reads document sources and folder trees. Safe to call when the document screen opens. */
+  /** Re-reads the documents in the enabled folders. Safe to call when the app opens. */
   fun refreshDocumentLibrary() {
     documentRefreshJob?.cancel()
     documentRefreshJob =
@@ -279,8 +274,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     try {
       val result = documentLibraryService.fetchDocuments()
       _allDocuments.value = result.documents
-      _documentSources.value = documentLibraryService.fetchSources()
-      _documentSourceError.value = result.errors.firstOrNull()
+      if (result.errors.isNotEmpty()) {
+        Log.w(TAG, "Document folders could not be read: ${result.errors.joinToString("; ")}")
+      }
       documentLibraryComplete = result.allSourcesReadable
       _isDocumentLibraryLoaded.value = true
       // A query that ran while the document map was still empty dropped every document hit.
@@ -299,7 +295,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       throw e
     } catch (e: Exception) {
       Log.w(TAG, "Could not load documents", e)
-      _documentSourceError.value = e.message ?: "Could not read document sources"
       documentLibraryComplete = false
       _isDocumentLibraryLoaded.value = true
     } finally {
@@ -307,156 +302,21 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  fun clearDocumentSourceError() {
-    _documentSourceError.value = null
-  }
-
-  fun addDocumentFolder(uri: Uri, onSourcesChanged: (Set<String>) -> Unit = {}) {
-    documentRefreshJob?.cancel()
-    viewModelScope.launch {
-      try {
-        val source = documentLibraryService.addFolder(uri)
-        _documentSourceError.value = null
-        reloadDocumentLibrary()
-        // Re-adding an existing folder explicitly includes it again; keep the staged set in step.
-        _excludedDocumentSourceUris.update { it - source.uri }
-        onSourcesChanged(setOf(source.uri))
-        startIndexing(trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.w(TAG, "Could not add document folder", e)
-        _documentSourceError.value = e.message ?: "Could not add that folder"
-      }
-    }
-  }
-
-  fun addDocumentFiles(uris: List<Uri>, onSourcesChanged: (Set<String>) -> Unit = {}) {
-    if (uris.isEmpty()) return
-    documentRefreshJob?.cancel()
-    viewModelScope.launch {
-      try {
-        val result = documentLibraryService.addFiles(uris)
-        reloadDocumentLibrary()
-        val affected = (result.added + result.reIncluded).mapTo(HashSet()) { it.uri }
-        _excludedDocumentSourceUris.update { it - affected }
-        if (affected.isNotEmpty()) onSourcesChanged(affected)
-        if (result.added.isEmpty() && result.reIncluded.isEmpty() && result.alreadyIncluded == 0 &&
-          _documentSourceError.value == null
-        ) {
-          // Every picked document was already present, or none had a supported format.
-          _documentSourceError.value = "No supported documents were found in that selection"
-        }
-        if (affected.isNotEmpty()) {
-          startIndexing(trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.w(TAG, "Could not add document files", e)
-        _documentSourceError.value = e.message ?: "Could not add those documents"
-      }
-    }
-  }
-
-  fun removeDocumentSource(sourceUri: String) = removeDocumentSources(setOf(sourceUri))
-
   /**
-   * Removes one or more document sources in a single pass: one worker cancellation, one vector
-   * deletion, one indexing restart. Removing a checked selection one source at a time restarted
-   * indexing (and cleared the search) once per source.
+   * Opens a document in whichever viewer the system provides.
+   *
+   * Walked documents live at real file paths, so the path is handed over as a FileProvider URI; a
+   * raw `file://` URI makes the receiving app throw. The chooser behaviour is unchanged.
    */
-  fun removeDocumentSources(sourceUris: Set<String>) {
-    if (sourceUris.isEmpty()) return
-    documentRefreshJob?.cancel()
-    viewModelScope.launch {
-      try {
-        // Enumerate before removing the sources: deriving IDs only from the in-memory list missed
-        // vectors whenever it was stale or a refresh was in flight, and those rows then stayed in
-        // the store forever. fetchDocumentsInSources() also sees sources that are currently
-        // switched off, which the normal document pass skips.
-        val sources = documentLibraryService.fetchSources()
-        val removedIds =
-          buildSet {
-            addAll(
-              _allDocuments.value
-                .filter { it.sourceUri in sourceUris }
-                .map { it.id }
-            )
-            // An individually selected file keeps a deterministic ID, so it can still be removed
-            // when its provider has stopped answering.
-            for (source in sources) {
-              if (!source.isTree && source.uri in sourceUris) {
-                add(documentIdFor(Uri.parse(source.uri)))
-              }
-            }
-            val sourceDocuments =
-              try {
-                documentLibraryService.fetchDocumentsInSources(sourceUris).documents
-              } catch (e: CancellationException) {
-                throw e
-              } catch (e: Exception) {
-                Log.w(TAG, "Could not enumerate the document sources being removed", e)
-                emptyList()
-              }
-            addAll(sourceDocuments.map { it.id })
-          }
-        for (uri in sourceUris) documentLibraryService.removeSource(uri)
-        _allDocuments.update { documents -> documents.filterNot { it.sourceUri in sourceUris } }
-        _documentSources.value = documentLibraryService.fetchSources()
-        // A removed source must not linger in the staged exclusion set, or the next Apply would
-        // persist an exclusion for a source that no longer exists.
-        _excludedDocumentSourceUris.update { it - sourceUris }
-        val app = getApplication<Application>()
-        DocumentIndexMetaStore.remove(app, removedIds)
-        // A run that started before the removal may still recreate the document records. Stop it
-        // before deleting, and hold the database lock so a worker enqueued just before the
-        // cancellation cannot insert rows behind the deletion pass.
-        MediaIndexingWorker.bumpRunToken(app)
-        MediaIndexingWorker.cancel(app)
-        if (removedIds.isNotEmpty()) {
-          val removed =
-            MediaIndexingCoordinator.withExclusiveDatabase {
-              val service = awaitRetrievalService()
-              if (service != null) {
-                service.loadFromDatabase()
-                service.deleteRecordsForAssets(removedIds)
-              } else if (ModelStore.modelPathOrNull() == null) {
-                // Removing a source must also work when the model is not downloaded and the
-                // native store cannot be opened.
-                IndexCatalog.deleteRecordsForAssets(app, removedIds)
-              } else {
-                0
-              }
-            }
-          if (removed > 0) {
-            _indexedIds.update { it - removedIds }
-          }
-          MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
-          refreshUnavailableIds()
-          clearSearch()
-        }
-        // Unless the user paused indexing, let the next unique run index the remaining set.
-        startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.w(TAG, "Could not remove document sources", e)
-        _documentSourceError.value = e.message ?: "Could not remove that source"
-      }
-    }
-  }
-
-  /** Opens a document in whichever viewer the system provides. */
   fun openDocument(document: DocumentAsset) {
     val mimeType =
       document.mimeType.takeUnless { it.isBlank() || it == "application/octet-stream" }
         ?: DocumentFormats.mimeTypeFor(document.kind)
-    val intent =
-      Intent(Intent.ACTION_VIEW)
-        .setDataAndType(document.uri, mimeType)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
+      val intent =
+        Intent(Intent.ACTION_VIEW)
+          .setDataAndType(toFileProviderUri(getApplication<Application>(), document.uri), mimeType)
+          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
       getApplication<Application>().startActivity(intent)
     } catch (e: Exception) {
       Log.w(TAG, "No viewer for ${document.displayName}", e)
@@ -615,7 +475,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         recordIds = indexed,
         mediaIds = assets.mapTo(HashSet(), PhotoAsset::id),
         documentIds = _allDocuments.value.mapTo(HashSet(), DocumentAsset::id),
-        pruneMedia = hasCompleteMediaAccess(getApplication<Application>()),
+        pruneMedia = isAllFilesGranted(),
         pruneDocuments = documentLibraryComplete,
       )
     if (missing.isEmpty()) return
@@ -1086,13 +946,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.w(TAG, "Could not read document sources while checking an imported index", e)
+        Log.w(TAG, "Could not read document folders while checking an imported index", e)
         null
       }
     if (documentLoad != null) {
       _allDocuments.value = documentLoad.documents
-      _documentSources.value = documentLibraryService.fetchSources()
-      _documentSourceError.value = documentLoad.errors.firstOrNull()
+      if (documentLoad.errors.isNotEmpty()) {
+        Log.w(TAG, "Document folders could not be read: ${documentLoad.errors.joinToString("; ")}")
+      }
       documentLibraryComplete = documentLoad.allSourcesReadable
       _isDocumentLibraryLoaded.value = true
     } else {
@@ -1102,10 +963,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       mediaIds = assets?.mapTo(HashSet(), PhotoAsset::id) ?: emptySet(),
       documentIds = documentLoad?.documents?.mapTo(HashSet(), DocumentAsset::id) ?: emptySet(),
       // An empty read is far more likely to be a failed query than a device with no media, and a
-      // partial permission grant returns a smaller list without an error. Both must look
-      // unreadable, not like "every file was deleted"; the same guard protects the worker.
-      mediaReadable =
-        !assets.isNullOrEmpty() && hasCompleteMediaAccess(getApplication<Application>()),
+      // revoked All files grant hides rows without an error. Both must look unreadable, not like
+      // "every file was deleted"; the same guard protects the worker.
+      mediaReadable = !assets.isNullOrEmpty() && isAllFilesGranted(),
       documentsReadable = documentLoad?.allSourcesReadable == true,
     )
   }
@@ -1327,36 +1187,31 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Folders (MediaStore buckets)
+  // Folder sources
   // ---------------------------------------------------------------------------------------------
 
-  private val _buckets = MutableStateFlow<List<MediaBucket>>(emptyList())
-  val buckets: StateFlow<List<MediaBucket>> = _buckets.asStateFlow()
+  /** All files access is the single gate for the folder browser. */
+  private val _allFilesGranted = MutableStateFlow(isAllFilesGranted())
+  val allFilesGranted: StateFlow<Boolean> = _allFilesGranted.asStateFlow()
 
-  private val _excludedBucketIds = MutableStateFlow<Set<String>>(emptySet())
-  val excludedBucketIds: StateFlow<Set<String>> = _excludedBucketIds.asStateFlow()
+  private val folderSources = FolderSourceService(application)
 
-  private val _removedBucketIds = MutableStateFlow<Set<String>>(emptySet())
-  val removedBucketIds: StateFlow<Set<String>> = _removedBucketIds.asStateFlow()
+  private val _folderTiles = MutableStateFlow<List<FolderTile>>(emptyList())
+  val folderTiles: StateFlow<List<FolderTile>> = _folderTiles.asStateFlow()
 
-  /** Folders added by hand from the Media tab, which may hold hidden, untyped MediaStore rows. */
-  private val _manualMediaSources = MutableStateFlow<List<ManualMediaSource>>(emptyList())
-  val manualMediaSources: StateFlow<List<ManualMediaSource>> = _manualMediaSources.asStateFlow()
+  /** Staged On set. Tiles toggle it; Apply persists it. */
+  private val _enabledFolderKeys = MutableStateFlow<Set<String>>(emptySet())
+  val enabledFolderKeys: StateFlow<Set<String>> = _enabledFolderKeys.asStateFlow()
 
-  /**
-   * True while a manual folder is configured but "All files access" is not granted. Without it the
-   * MediaStore query hides non-media rows, so those folders would look empty.
-   */
-  private val _needsAllFilesAccess = MutableStateFlow(false)
-  val needsAllFilesAccess: StateFlow<Boolean> = _needsAllFilesAccess.asStateFlow()
+  /** Persisted On set, the baseline the Apply bar compares against. */
+  private val _persistedFolderKeys = MutableStateFlow<Set<String>>(emptySet())
+  val persistedFolderKeys: StateFlow<Set<String>> = _persistedFolderKeys.asStateFlow()
 
-  private val _isRescanningMediaSources = MutableStateFlow(false)
-  val isRescanningMediaSources: StateFlow<Boolean> = _isRescanningMediaSources.asStateFlow()
+  private val _isLoadingFolders = MutableStateFlow(false)
+  val isLoadingFolders: StateFlow<Boolean> = _isLoadingFolders.asStateFlow()
 
-  private val _isRemovingMediaSources = MutableStateFlow(false)
-
-  private val _isLoadingBuckets = MutableStateFlow(false)
-  val isLoadingBuckets: StateFlow<Boolean> = _isLoadingBuckets.asStateFlow()
+  private val _isRefreshingFolders = MutableStateFlow(false)
+  val isRefreshingFolders: StateFlow<Boolean> = _isRefreshingFolders.asStateFlow()
 
   private val _isApplyingFolderChanges = MutableStateFlow(false)
   val isApplyingFolderChanges: StateFlow<Boolean> = _isApplyingFolderChanges.asStateFlow()
@@ -1365,151 +1220,149 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _folderApplyError = MutableStateFlow<String?>(null)
   val folderApplyError: StateFlow<String?> = _folderApplyError.asStateFlow()
 
-  fun clearFolderApplyError() {
-    _folderApplyError.value = null
-  }
-
-  /** Re-reads the All files access grant so the Media tab banner clears after Settings. */
+  /** Re-reads the All files grant so the home gate and this screen follow Settings. */
   fun refreshAllFilesAccess() {
-    _needsAllFilesAccess.value =
-      _manualMediaSources.value.isNotEmpty() && !Environment.isExternalStorageManager()
+    _allFilesGranted.value = isAllFilesGranted()
   }
 
-  /** Reloads the manual folders and re-evaluates the access gate they imply. */
-  private suspend fun loadManualMediaSources() {
-    _manualMediaSources.value = photoLibraryService.getManualMediaSources()
-    refreshAllFilesAccess()
-  }
-
-  /** Loads the device's media folders and the current exclusion set. */
+  /** Loads every folder tile. The first visit to the sources screen calls this. */
   fun loadFolders() {
+    if (_isLoadingFolders.value || _isRefreshingFolders.value) return
     viewModelScope.launch {
-      _isLoadingBuckets.value = true
+      _isLoadingFolders.value = true
       try {
-        _buckets.value = photoLibraryService.fetchBuckets()
-        _excludedBucketIds.value = photoLibraryService.getExcludedBucketIds()
-        _removedBucketIds.value = photoLibraryService.getRemovedBucketIds()
-        loadManualMediaSources()
+        reloadFolderSources(resetStaged = true)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Could not load media folders", e)
+        Log.e(TAG, "Could not load folders", e)
       } finally {
-        _isLoadingBuckets.value = false
+        _isLoadingFolders.value = false
       }
     }
   }
 
   /**
-   * Re-queries MediaStore and puts every removed folder back in the list.
+   * Re-walks the device for the Refresh action and on resume, keeping staged toggles.
    *
-   * Manually added folders are rescanned first so media that arrived since the last scan becomes
-   * visible. Restored folders keep their exclusion state, so they come back Off and are not
-   * re-indexed until the user turns them on and applies.
+   * A tile is a real directory, so a folder that appeared while the app was away only shows up
+   * after a walk.
    */
-  fun rescanMediaSources() {
-    if (_isRescanningMediaSources.value) return
+  fun refreshFolderSources() {
+    if (!_allFilesGranted.value) return
+    if (_isLoadingFolders.value || _isRefreshingFolders.value) return
     viewModelScope.launch {
-      _isRescanningMediaSources.value = true
+      _isRefreshingFolders.value = true
       try {
-        photoLibraryService.refreshManualMediaSources()
-        _buckets.value = photoLibraryService.fetchBuckets()
-        _removedBucketIds.value = emptySet()
-        photoLibraryService.setRemovedBucketIds(emptySet())
-        loadManualMediaSources()
-        refreshAssets()
+        reloadFolderSources(resetStaged = false)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Could not rescan media folders", e)
+        Log.e(TAG, "Could not refresh folders", e)
       } finally {
-        _isRescanningMediaSources.value = false
+        _isRefreshingFolders.value = false
       }
     }
   }
 
-  /**
-   * Adds a folder picked from the Media tab: persists the SAF grant, scans its media into
-   * MediaStore, and refreshes the bucket list. Used for folders under Android/ that the default
-   * media scan does not expose.
-   */
-  fun addManualMediaFolder(uri: Uri) {
-    if (_isRescanningMediaSources.value) return
-    viewModelScope.launch {
-      _isRescanningMediaSources.value = true
-      _folderApplyError.value = null
-      try {
-        val source = photoLibraryService.addManualMediaSource(uri)
-        if (source == null) {
-          _folderApplyError.value =
-            "That folder can't be added. Choose a folder on internal storage."
-        } else {
-          _buckets.value = photoLibraryService.fetchBuckets()
-          loadManualMediaSources()
-          refreshAssets()
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.e(TAG, "Could not add media folder", e)
-        _folderApplyError.value = e.message ?: "Could not add that folder"
-      } finally {
-        _isRescanningMediaSources.value = false
+  private suspend fun reloadFolderSources(resetStaged: Boolean) {
+    val persistedBefore = _persistedFolderKeys.value
+    val result = folderSources.loadTiles()
+    val persisted = folderSources.enabledKeys()
+    _folderTiles.value = result.tiles
+    _persistedFolderKeys.value = persisted
+    _allFilesGranted.value = folderSources.hasStorageAccess()
+    _enabledFolderKeys.update { staged ->
+      when {
+        resetStaged -> persisted
+        // Staging untouched since the last snapshot follows the disk; a dirty set is kept.
+        staged == persistedBefore -> persisted
+        else -> staged
       }
+    }
+    if (result.unreadableKeys.isNotEmpty()) {
+      Log.w(TAG, "Folder walk could not read: ${result.unreadableKeys.joinToString("; ")}")
     }
   }
 
+  /** Stages a tile toggle; call [applyFolderChanges] to persist it. */
+  fun toggleFolderEnabled(folderKey: String) {
+    _enabledFolderKeys.update { if (folderKey in it) it - folderKey else it + folderKey }
+  }
+
+  /** Stages [enabled] for several tiles in one update; call [applyFolderChanges] to persist. */
+  fun setFoldersEnabled(folderKeys: Collection<String>, enabled: Boolean) {
+    if (folderKeys.isEmpty()) return
+    val keys = folderKeys.toSet()
+    _enabledFolderKeys.update { current -> if (enabled) current + keys else current - keys }
+  }
+
   /**
-   * Removes folders from the Media sources list and from search. The device folders are untouched;
-   * [rescanMediaSources] can bring them back as Off.
+   * Applies staged folder changes: folders turned off lose their vectors immediately, folders
+   * turned on get a media scan and a queued indexing run.
+   *
+   * @param onApplied invoked on the main thread once the changes are persisted.
    */
-  fun removeMediaSources(bucketIds: Set<String>, onRemoved: (Set<String>) -> Unit = {}) {
-    if (bucketIds.isEmpty() || _isRemovingMediaSources.value) return
+  fun applyFolderChanges(onApplied: () -> Unit = {}) {
+    if (_isApplyingFolderChanges.value) return
     viewModelScope.launch {
-      _isRemovingMediaSources.value = true
+      _isApplyingFolderChanges.value = true
       _folderApplyError.value = null
       try {
-        val excluded = _excludedBucketIds.value + bucketIds
-        val removed = _removedBucketIds.value + bucketIds
-        // Persist first: the folders leave the list and search even if vector cleanup fails.
-        _removedBucketIds.value = removed
-        photoLibraryService.setRemovedBucketIds(removed)
-        _excludedBucketIds.value = excluded
-        photoLibraryService.setExcludedBucketIds(excluded)
-        // The baseline must treat the removal's Off state as already applied.
-        onRemoved(bucketIds)
+        val previous = _persistedFolderKeys.value
+        val current = _enabledFolderKeys.value
+        val newlyEnabled = current - previous
+        val newlyDisabled = previous - current
+
+        folderSources.setEnabledKeys(current)
+        _persistedFolderKeys.value = current
 
         val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
-        deleteFolderRecords(bucketIds)
+        if (newlyDisabled.isNotEmpty()) {
+          deleteFolderRecords(newlyDisabled)
+        }
+        // The scanner inserts rows for media the walk saw but MediaStore does not know yet (fresh
+        // files in a `.nomedia` folder). It stays asynchronous, so Apply never waits on it.
+        if (newlyEnabled.isNotEmpty()) {
+          folderSources.scanForMedia(newlyEnabled)
+        }
+
         clearSearch()
         refreshAssets()
-        if (wasWorkerActive) {
-          startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
+        reloadDocumentLibrary()
+        refreshUnavailableIds()
+        if (newlyEnabled.isNotEmpty() || (wasWorkerActive && newlyDisabled.isNotEmpty())) {
+          startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
         }
+        // Only acknowledge after everything above succeeded; doing this in `finally` hid failures.
+        onApplied()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Could not remove media folders", e)
-        _folderApplyError.value = e.message ?: "Could not remove media folders"
+        Log.e(TAG, "Could not apply folder changes", e)
+        _folderApplyError.value = e.message ?: "Could not apply folder changes"
       } finally {
-        _isRemovingMediaSources.value = false
+        _isApplyingFolderChanges.value = false
       }
     }
   }
 
-  /** Deletes every vector record in [bucketIds] and forgets their indexed state. */
-  private suspend fun deleteFolderRecords(bucketIds: Set<String>) {
-    if (bucketIds.isEmpty()) return
+  /** Deletes every vector record in [folderKeys] and forgets their indexed state. */
+  private suspend fun deleteFolderRecords(folderKeys: Set<String>) {
+    if (folderKeys.isEmpty()) return
     val app = getApplication<Application>()
     MediaIndexingWorker.cancel(app)
     // A cancelled run may still be winding down; its bookkeeping must not overwrite this removal.
     MediaIndexingWorker.bumpRunToken(app)
     MediaIndexingCoordinator.withExclusiveDatabase {
       searchJob?.cancelAndJoin()
-      val assetIds = photoLibraryService.fetchAssetIdsInBuckets(bucketIds).toSet()
-      // awaitRetrievalService() opens the store on demand. Using the nullable field here used to
-      // skip the deletion when the service had not been created yet, leaving the excluded folder's
-      // rows searchable.
+      // Both reads see a folder that is already switched off, which normal enumeration skips.
+      val assetIds =
+        photoLibraryService.fetchAssetIdsInFolders(folderKeys).toSet() +
+          documentLibraryService.documentIdsInFolders(folderKeys)
+      if (assetIds.isEmpty()) return@withExclusiveDatabase
+      // awaitRetrievalService() opens the store on demand. Using the nullable field would skip the
+      // deletion when the service had not been created yet, leaving the folder's rows searchable.
       val service = awaitRetrievalService()
       if (service == null && ModelStore.modelPathOrNull() != null) {
         throw IllegalStateException(
@@ -1525,228 +1378,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           // search itself is unavailable.
           IndexCatalog.deleteRecordsForAssets(app, assetIds)
         }
-      // Folder IDs can miss rows: an excluded folder's query may have hiccuped, a file may have
-      // been deleted from disk since it was indexed, and untyped rows are not in every view. Do a
-      // full reconciliation against a fresh library read (the exclusions are already persisted),
-      // so leftovers cannot stay searchable when indexing is idle.
-      val presentAssets = photoLibraryService.fetchAllAssets()
-      val missing =
-        missingRecordAssetIds(
-          recordIds = _indexedIds.value,
-          mediaIds = presentAssets.mapTo(HashSet(), PhotoAsset::id),
-          documentIds = _allDocuments.value.mapTo(HashSet(), DocumentAsset::id),
-          // An empty read is more likely a failed query than a device with no media at all.
-          pruneMedia = presentAssets.isNotEmpty() && hasCompleteMediaAccess(app),
-          pruneDocuments = documentLibraryComplete,
-        )
-      if (missing.isNotEmpty()) {
-        if (service != null) {
-          service.deleteRecordsForAssets(missing)
-        } else {
-          IndexCatalog.deleteRecordsForAssets(app, missing)
-        }
-        DocumentIndexMetaStore.remove(app, missing)
-        MediaIndexingWorker.forgetUnavailableIds(app, missing)
+      DocumentIndexMetaStore.remove(app, assetIds)
+      MediaIndexingWorker.forgetUnavailableIds(app, assetIds)
+      if (removed > 0) {
+        _indexedIds.update { it - assetIds }
       }
-      if (removed > 0 || missing.isNotEmpty()) {
-        _indexedIds.update { it - assetIds - missing }
-      }
-      Log.d(TAG, "Removed $removed record(s) for ${bucketIds.size} folder(s)")
-      if (missing.isNotEmpty()) {
-        Log.d(TAG, "Reconciled ${missing.size} leftover record(s) after the folder removal")
-      }
-    }
-  }
-
-  /** Stages a folder exclusion toggle; call [applyFolderChanges] to persist it. */
-  fun toggleBucketExcluded(bucketId: String) {
-    _excludedBucketIds.update { if (bucketId in it) it - bucketId else it + bucketId }
-  }
-
-  /** Stages [excluded] for several folders in one update; call [applyFolderChanges] to persist. */
-  fun setBucketsExcluded(bucketIds: Collection<String>, excluded: Boolean) {
-    if (bucketIds.isEmpty()) return
-    val ids = bucketIds.toSet()
-    _excludedBucketIds.update { current -> if (excluded) current + ids else current - ids }
-  }
-
-  /**
-   * Applies staged folder changes: newly excluded folders have their vector records deleted (so
-   * they disappear from search immediately), newly included folders are queued for indexing.
-   *
-   * @param onApplied invoked on the main thread once the changes are persisted.
-   */
-  fun applyFolderChanges(onApplied: () -> Unit = {}) {
-    if (_isApplyingFolderChanges.value) return
-    viewModelScope.launch {
-      _isApplyingFolderChanges.value = true
-      _folderApplyError.value = null
-      try {
-        val previous = photoLibraryService.getExcludedBucketIds()
-        val current = _excludedBucketIds.value
-        val newlyExcluded = current - previous
-        val newlyIncluded = previous - current
-
-        photoLibraryService.setExcludedBucketIds(current)
-
-        val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
-        if (newlyExcluded.isNotEmpty()) {
-          deleteFolderRecords(newlyExcluded)
-        }
-
-        if (newlyIncluded.isNotEmpty() || (wasWorkerActive && newlyExcluded.isNotEmpty())) {
-          startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
-        }
-
-        clearSearch()
-        refreshAssets()
-        _folderApplyError.value = null
-        // Only acknowledge after everything above succeeded. Running this in `finally` cleared
-        // "Unapplied changes" even when persistence or deletion threw.
-        onApplied()
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.e(TAG, "Could not apply folder changes", e)
-        _folderApplyError.value = e.message ?: "Could not apply folder changes"
-      } finally {
-        _isApplyingFolderChanges.value = false
-      }
-    }
-  }
-
-  // ---------------------------------------------------------------------------------------------
-  // Document source inclusion
-  // ---------------------------------------------------------------------------------------------
-
-  private val _excludedDocumentSourceUris = MutableStateFlow<Set<String>>(emptySet())
-
-  /** Document sources switched off in the documents tab; they stay listed but are not indexed. */
-  val excludedDocumentSourceUris: StateFlow<Set<String>> =
-    _excludedDocumentSourceUris.asStateFlow()
-
-  private val _isApplyingDocumentSourceChanges = MutableStateFlow(false)
-  val isApplyingDocumentSourceChanges: StateFlow<Boolean> =
-    _isApplyingDocumentSourceChanges.asStateFlow()
-
-  /** Explains why the last document-source Apply failed; null when there is no error. */
-  private val _documentSourceApplyError = MutableStateFlow<String?>(null)
-  val documentSourceApplyError: StateFlow<String?> = _documentSourceApplyError.asStateFlow()
-
-  fun clearDocumentSourceApplyError() {
-    _documentSourceApplyError.value = null
-  }
-
-  /** Reads the persisted inclusion state; cheap enough to do on the main thread. */
-  fun loadDocumentSourceExclusions() {
-    _excludedDocumentSourceUris.value = documentLibraryService.excludedSourceUris()
-  }
-
-  /** Stages a source inclusion toggle; call [applyDocumentSourceChanges] to persist it. */
-  fun toggleDocumentSourceExcluded(uri: String) {
-    _excludedDocumentSourceUris.update { if (uri in it) it - uri else it + uri }
-  }
-
-  /** Stages [excluded] for several document sources in one update; call the apply function after. */
-  fun setDocumentSourcesExcluded(uris: Collection<String>, excluded: Boolean) {
-    if (uris.isEmpty()) return
-    val sources = uris.toSet()
-    _excludedDocumentSourceUris.update { current ->
-      if (excluded) current + sources else current - sources
-    }
-  }
-
-  /**
-   * Applies staged document-source changes, mirroring [applyFolderChanges]: newly excluded sources
-   * lose their vector records immediately, and newly included sources are queued for indexing.
-   *
-   * @param onApplied invoked on the main thread once the changes are persisted.
-   */
-  fun applyDocumentSourceChanges(onApplied: () -> Unit = {}) {
-    if (_isApplyingDocumentSourceChanges.value) return
-    viewModelScope.launch {
-      _isApplyingDocumentSourceChanges.value = true
-      _documentSourceApplyError.value = null
-      try {
-        val previous = documentLibraryService.excludedSourceUris()
-        val current = _excludedDocumentSourceUris.value
-        val newlyExcluded = current - previous
-        val newlyIncluded = previous - current
-        // Enumerate before persisting the new set: fetchDocuments() skips excluded sources, so
-        // their IDs would be invisible afterwards. The in-memory list and the deterministic IDs
-        // of individually selected files keep the cleanup working even if that read is incomplete.
-        val removedIds =
-          if (newlyExcluded.isEmpty()) {
-            emptySet()
-          } else {
-            buildSet {
-              addAll(
-                _allDocuments.value
-                  .filter { it.sourceUri in newlyExcluded }
-                  .map { it.id }
-              )
-              for (source in _documentSources.value) {
-                if (!source.isTree && source.uri in newlyExcluded) {
-                  add(documentIdFor(Uri.parse(source.uri)))
-                }
-              }
-              addAll(
-                documentLibraryService
-                  .fetchDocuments()
-                  .documents
-                  .filter { it.sourceUri in newlyExcluded }
-                  .map { it.id }
-              )
-            }
-          }
-
-        documentLibraryService.setExcludedSourceUris(current)
-        _allDocuments.update { documents ->
-          documents.filterNot { it.sourceUri in current }
-        }
-
-        val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
-        if (removedIds.isNotEmpty()) {
-          // Stop a run that may still insert rows from its start-of-run snapshot before deleting,
-          // and hold the database lock so a run enqueued just before cancellation cannot slip in.
-          val app = getApplication<Application>()
-          MediaIndexingWorker.bumpRunToken(app)
-          MediaIndexingWorker.cancel(app)
-          val removed =
-            MediaIndexingCoordinator.withExclusiveDatabase {
-              val service = awaitRetrievalService()
-              if (service != null) {
-                service.loadFromDatabase()
-                service.deleteRecordsForAssets(removedIds)
-              } else if (ModelStore.modelPathOrNull() == null) {
-                // The model is gone, so the store is closed and the rows can be removed directly.
-                IndexCatalog.deleteRecordsForAssets(app, removedIds)
-              } else {
-                0
-              }
-            }
-          if (removed > 0) {
-            _indexedIds.update { it - removedIds }
-          }
-          DocumentIndexMetaStore.remove(app, removedIds)
-          MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
-        }
-
-        clearSearch()
-        reloadDocumentLibrary()
-        refreshUnavailableIds()
-        if (newlyIncluded.isNotEmpty() || (wasWorkerActive && newlyExcluded.isNotEmpty())) {
-          startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_DOCUMENTS)
-        }
-        onApplied()
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        Log.e(TAG, "Could not apply document source changes", e)
-        _documentSourceApplyError.value = e.message ?: "Could not apply document source changes"
-      } finally {
-        _isApplyingDocumentSourceChanges.value = false
-      }
+      Log.d(TAG, "Removed $removed record(s) for ${folderKeys.size} folder(s)")
     }
   }
 

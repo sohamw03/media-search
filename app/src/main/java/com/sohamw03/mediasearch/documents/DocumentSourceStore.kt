@@ -16,16 +16,30 @@ data class DocumentIndexMeta(
   val sizeBytes: Long = 0L,
 )
 
+/** A document source persisted by a version that still used the Storage Access Framework. */
+internal data class LegacyDocumentSource(
+  val uri: String,
+  val isTree: Boolean,
+  val displayName: String,
+)
+
 /**
- * Persists the selected document sources and the small amount of indexing metadata the UI needs
- * without reopening the vector store. Kept separate from the media-library preferences so document
- * source bookkeeping can be cleared independently.
+ * Persists per-document bookkeeping: which documents the user hid, and the legacy document-id
+ * roots that keep old vector IDs stable.
+ *
+ * Kept separate from the media-library preferences so document state can be cleared independently.
  */
 internal class DocumentSourceStore(context: Context) {
   private val prefs =
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-  fun loadSources(): List<DocumentSource> {
+  /**
+   * Document sources from the SAF era, read only by the one-time migration.
+   *
+   * The `document_sources` key is never rewritten. It stays on disk for one release so a downgrade
+   * still finds its sources; no other code reads it.
+   */
+  fun loadLegacySources(): List<LegacyDocumentSource> {
     val raw = prefs.getString(KEY_SOURCES, null) ?: return emptyList()
     return try {
       val array = JSONArray(raw)
@@ -35,7 +49,7 @@ internal class DocumentSourceStore(context: Context) {
           val uri = item.optString("uri")
           if (uri.isBlank()) continue
           add(
-            DocumentSource(
+            LegacyDocumentSource(
               uri = uri,
               isTree = item.optBoolean("isTree", false),
               displayName = item.optString("displayName").ifBlank { "Documents" },
@@ -44,32 +58,27 @@ internal class DocumentSourceStore(context: Context) {
         }
       }.distinctBy { it.uri }
     } catch (t: Throwable) {
-      Log.w(TAG, "Could not read document sources", t)
+      Log.w(TAG, "Could not read legacy document sources", t)
       emptyList()
     }
   }
 
-  fun saveSources(sources: List<DocumentSource>) {
-    val array =
-      JSONArray().apply {
-        for (source in sources.distinctBy { it.uri }) {
-          put(
-            JSONObject().apply {
-              put("uri", source.uri)
-              put("isTree", source.isTree)
-              put("displayName", source.displayName)
-            }
-          )
-        }
-      }
-    prefs.edit().putString(KEY_SOURCES, array.toString()).apply()
+  /**
+   * Document-id roots whose files were indexed through a `/tree/` URI, kept so the path-based ID
+   * derivation can reproduce the exact old hash for those files.
+   */
+  fun loadLegacyIdRoots(): Set<String> =
+    prefs.getStringSet(KEY_LEGACY_ID_ROOTS, emptySet())?.toSet().orEmpty()
+
+  fun saveLegacyIdRoots(roots: Collection<String>) {
+    prefs.edit().putStringSet(KEY_LEGACY_ID_ROOTS, HashSet(roots)).apply()
   }
 
   /**
-   * Documents the user hid from the app, mapped to the source they were found under.
+   * Documents the user hid from the app, mapped to the folder they were found under.
    *
-   * The source URI is kept so removing a folder can clear the exclusions of the files inside it
-   * even after those files have stopped appearing in [loadSources]-based enumeration.
+   * The folder key is kept so a bulk restore can be scoped to one folder later, even after those
+   * files stopped appearing in enumeration.
    */
   fun loadExcludedDocuments(): Map<String, String> {
     val raw = prefs.getString(KEY_EXCLUDED_DOCUMENTS, null) ?: return emptyMap()
@@ -94,30 +103,8 @@ internal class DocumentSourceStore(context: Context) {
     writeExcludedDocuments(merged)
   }
 
-  fun clearExcludedForSource(sourceUri: String) {
-    val current = loadExcludedDocuments()
-    val remaining = current.filterValues { it != sourceUri }
-    if (remaining.size != current.size) writeExcludedDocuments(remaining)
-  }
-
   fun clearAllExcludedDocuments() {
     prefs.edit().remove(KEY_EXCLUDED_DOCUMENTS).apply()
-  }
-
-  /**
-   * Source URIs the user unchecked in the documents tab. Excluded sources stay listed (so they can
-   * be turned back on) but contribute no documents to the library or to indexing.
-   */
-  fun loadExcludedSources(): Set<String> =
-    prefs.getStringSet(KEY_EXCLUDED_SOURCES, emptySet())?.toSet() ?: emptySet()
-
-  fun saveExcludedSources(uris: Set<String>) {
-    prefs.edit().putStringSet(KEY_EXCLUDED_SOURCES, HashSet(uris)).apply()
-  }
-
-  fun removeExcludedSource(sourceUri: String) {
-    val current = loadExcludedSources()
-    if (sourceUri in current) saveExcludedSources(current - sourceUri)
   }
 
   private fun writeExcludedDocuments(entries: Map<String, String>) {
@@ -133,7 +120,7 @@ internal class DocumentSourceStore(context: Context) {
     private const val PREFS_NAME = "media_search_document_prefs"
     private const val KEY_SOURCES = "document_sources"
     private const val KEY_EXCLUDED_DOCUMENTS = "excluded_documents"
-    private const val KEY_EXCLUDED_SOURCES = "excluded_document_sources"
+    private const val KEY_LEGACY_ID_ROOTS = "legacy_id_roots"
   }
 }
 

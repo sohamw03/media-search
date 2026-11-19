@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!--
+  Paths the app may hand to another app as a content URI (opening or sharing a document).
+  Documents live directly on shared storage, so both the primary volume and any SD card root are
+  mapped. Nothing else in the app writes here through the provider.
+-->
+<paths>
+    <external-path
+        name="primary"
+        path="." />
+    <root-path
+        name="storage"
+        path="/storage" />
+</paths>

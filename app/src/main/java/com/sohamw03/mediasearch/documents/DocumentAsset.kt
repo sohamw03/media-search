@@ -14,7 +14,13 @@ enum class DocumentKind(val label: String) {
   JSON("JSON"),
 }
 
-/** A document selected through the Storage Access Framework. */
+/**
+ * One indexable document.
+ *
+ * [uri] points at the file: a `file://` URI for a document found by the folder walk, a `content://`
+ * URI for a document attached to a search query. [sourceUri] carries the owning folder key
+ * (`<volumeId>:<relativePath>`) for walked documents.
+ */
 data class DocumentAsset(
   val id: String,
   val uri: Uri,
@@ -23,7 +29,6 @@ data class DocumentAsset(
   val sizeBytes: Long = 0L,
   val lastModified: Long = 0L,
   val sourceUri: String = "",
-  val sourceIsTree: Boolean = false,
   val kind: DocumentKind,
   val isScanned: Boolean = false,
   val isTruncated: Boolean = false,
@@ -41,24 +46,14 @@ data class DocumentAsset(
       }
 }
 
-/** A persisted document source: a folder tree or one individually selected file. */
-data class DocumentSource(
-  val uri: String,
-  val isTree: Boolean,
-  val displayName: String,
-) {
-  val id: String
-    get() = uri
-}
-
-/** Result of enumerating every configured document source. */
+/** Result of enumerating every configured document folder. */
 data class DocumentLoadResult(
   val documents: List<DocumentAsset>,
   val allSourcesReadable: Boolean,
   val errors: List<String> = emptyList(),
 )
 
-/** Format lookup shared by the picker, library, and extractor. */
+/** Format lookup shared by the indexer and the extractor. */
 object DocumentFormats {
   private val extensionKinds =
     mapOf(
@@ -76,26 +71,14 @@ object DocumentFormats {
       "application/pdf" to DocumentKind.PDF,
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to
         DocumentKind.DOCX,
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to DocumentKind.XLSX,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to
+        DocumentKind.XLSX,
       "text/plain" to DocumentKind.TEXT,
       "text/markdown" to DocumentKind.MARKDOWN,
       "text/x-markdown" to DocumentKind.MARKDOWN,
       "application/json" to DocumentKind.JSON,
       "text/json" to DocumentKind.JSON,
       "application/octet-stream" to null,
-    )
-
-  /** MIME filters offered to the system document picker. */
-  val pickerMimeTypes: Array<String> =
-    arrayOf(
-      "application/pdf",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "text/plain",
-      "text/markdown",
-      "text/x-markdown",
-      "application/json",
-      "application/octet-stream",
     )
 
   fun kindOf(displayName: String, mimeType: String?): DocumentKind? {
@@ -137,3 +120,54 @@ fun documentIdFor(uri: Uri): String {
 }
 
 const val DOCUMENT_ID_PREFIX = "doc:"
+
+/** Authority of the external storage document provider, the form legacy document IDs hashed. */
+private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+
+/**
+ * Stable document ID for a file found by the folder walk.
+ *
+ * The ID is the same SHA-256 of a Storage Access Framework document URI that earlier versions
+ * hashed, rebuilt from the volume and the relative path. [legacyRoots] are the document-id roots of
+ * trees that used to index documents with a `/tree/` URI; a file below one of them reproduces its
+ * exact old ID, so its existing vectors survive the move to path-based enumeration. Files outside
+ * every legacy root get the plain `/document/` URI form, which is what an individually picked file
+ * used to hash.
+ */
+fun documentIdForPath(
+  volumeId: String,
+  relativePath: String,
+  legacyRoots: Collection<String> = emptyList(),
+): String {
+  val documentId = "$volumeId:${relativePath.trim('/')}"
+  val root =
+    legacyRoots
+      .filter { it.startsWith("$volumeId:") }
+      .filter { legacyRootCovers(it.substringAfter(':').trim('/'), relativePath.trim('/')) }
+      .maxByOrNull { it.length }
+  return documentIdFor(buildExternalStorageDocumentUri(root, documentId))
+}
+
+/** True when [relativePath] is [root] itself or a file below it; the volume root covers all. */
+private fun legacyRootCovers(root: String, relativePath: String): Boolean =
+  root.isEmpty() || relativePath == root || relativePath.startsWith("$root/")
+
+/**
+ * Builds the URI the way [android.provider.DocumentsContract] does, so `toString()` is
+ * byte-identical to what the old SAF enumeration hashed. The path segments must be appended
+ * through [Uri.Builder] rather than concatenated, because a hand-built string would encode `:` and
+ * `/` differently and silently produce new IDs.
+ */
+private fun buildExternalStorageDocumentUri(treeDocumentId: String?, documentId: String): Uri =
+  Uri.Builder()
+    .scheme("content")
+    .authority(EXTERNAL_STORAGE_AUTHORITY)
+    .apply {
+      if (treeDocumentId != null) {
+        appendPath("tree")
+        appendPath(treeDocumentId)
+      }
+      appendPath("document")
+      appendPath(documentId)
+    }
+    .build()

@@ -15,7 +15,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.sohamw03.mediasearch.R
-import com.sohamw03.mediasearch.common.hasCompleteMediaAccess
+import com.sohamw03.mediasearch.common.isAllFilesGranted
 import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
@@ -31,6 +31,7 @@ import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
+import com.sohamw03.mediasearch.sources.SourceMigration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -210,10 +211,11 @@ constructor(
     embedder: OnDeviceEmbedder,
   ): Int {
     // One MediaStore pass supplies both the IDs and the metadata the loop needs, instead of a
-    // fetchAsset() query per item. A missing media permission must not prevent document indexing,
-    // and a partial grant returns a smaller list without an error, so only a complete grant makes
-    // this pass safe to use as "the whole library" for pruning and fingerprint replacement.
-    var mediaLibraryReadable = hasCompleteMediaAccess(applicationContext)
+    // fetchAsset() query per item. A missing All files grant must not prevent document indexing,
+    // and the folder allow-list already limits which rows are returned, so only a complete grant
+    // makes this pass safe to use as "the whole library" for pruning and fingerprint replacement.
+    var mediaLibraryReadable = isAllFilesGranted()
+    SourceMigration.runIfNeeded(applicationContext, ioDispatcher)
     val allAssets =
       try {
         photoLibraryService.fetchAllAssets()
@@ -285,7 +287,19 @@ constructor(
     // but still has no fingerprint, so it stays on the skip list instead of retrying on every run.
     val successfullyIndexedIds =
       indexedAssetIds.filterTo(HashSet()) { it in mediaFingerprints || it in documentMeta }
-    runPreviouslyUnavailable = unavailableAssetIds(applicationContext) - successfullyIndexedIds
+    val unavailableIds = unavailableAssetIds(applicationContext)
+    runPreviouslyUnavailable = unavailableIds - successfullyIndexedIds
+    // A run that died between writing baselines and persisting failures can leave an item it did
+    // index on the failure list. Clear those so the skipped count stops over-reporting; items
+    // without both rows and a baseline keep their skip entry untouched.
+    val healedIds = unavailableIds - runPreviouslyUnavailable
+    if (healedIds.isNotEmpty()) {
+      persistUnavailableIds(
+        applicationContext,
+        runPreviouslyUnavailable,
+        unavailableAssetReasons(applicationContext) - healedIds,
+      )
+    }
 
     // An indexed document with no stored metadata cannot be compared to the file it was built from.
     // Treat it as changed instead of accepting its current metadata as the baseline. Skipped items
@@ -451,6 +465,9 @@ constructor(
       publishProgress()
     }
 
+    // Snapshot the folder allow-list once: a folder switched off mid-run must not be re-added,
+    // and re-reading the preference per item would be one prefs read per asset.
+    val enabledFolderKeys = photoLibraryService.getEnabledFolderKeys()
     for (id in unindexedIds) {
       if (isStopped) {
         Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
@@ -478,6 +495,11 @@ constructor(
             failItem(id, "No longer in the library (removed or unreadable)")
             continue
           }
+          // Same race as media: the folder can be switched off after this run snapshotted it.
+          if (document.sourceUri.isNotBlank() && document.sourceUri !in enabledFolderKeys) {
+            failItem(id, null)
+            continue
+          }
           indexedRecordIds =
             indexDocument(
               document = document,
@@ -492,11 +514,11 @@ constructor(
             failItem(id, "No longer in the library (removed or excluded)")
             continue
           }
-          // Re-check exclusions and hidden IDs before embedding so a folder excluded while this
+          // Re-check exclusions and hidden IDs before embedding so a folder switched off while this
           // worker was already running cannot have its assets inserted after the deletion pass.
           if (
             id in photoLibraryService.getRemovedAssetIdentifiers() ||
-              (asset.bucketId != null && asset.bucketId in photoLibraryService.getExcludedBucketIds())
+              (asset.folderKey != null && asset.folderKey !in enabledFolderKeys)
           ) {
             failItem(id, null)
             continue
