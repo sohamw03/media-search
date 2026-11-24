@@ -22,6 +22,13 @@ object ShareUtils {
     shareItems(context, assets, emptyList())
 
   /**
+   * Shares one document file through the same sheet as media: FileProvider URI, MIME type, and
+   * the app's existing chooser path.
+   */
+  fun shareDocument(context: Context, document: DocumentAsset) =
+    shareItems(context, assets = emptyList(), documents = listOf(document))
+
+  /**
    * Hands one media file to another app for a single view action. The chooser is shown every time,
    * so the user picks the target app per action instead of setting a default.
    */

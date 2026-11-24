@@ -401,11 +401,23 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   // progress IDs are observed, so per-item progress does not recompose the grid.
   var isIndexingRunning by remember { mutableStateOf(false) }
   var lastIndexingRunFailed by remember { mutableStateOf(false) }
+  // The worker's per-item snapshot, the single source the notification also reads. It is only
+  // consulted while a run is active; at rest the library and index below are authoritative.
+  var workerProcessed by remember { mutableStateOf(0) }
+  var workerTotal by remember { mutableStateOf(0) }
+  var workerFailed by remember { mutableStateOf(0) }
 
   LaunchedEffect(workInfosFlow) {
     workInfosFlow.collect { infos ->
       isIndexingRunning = infos.any { !it.state.isFinished }
       lastIndexingRunFailed = infos.lastOrNull()?.state == WorkInfo.State.FAILED
+      val running = infos.lastOrNull { it.state == WorkInfo.State.RUNNING }
+      if (running != null) {
+        val progress = running.progress
+        workerProcessed = progress.getInt(MediaIndexingWorker.PROGRESS_KEY_PROCESSED, 0)
+        workerTotal = progress.getInt(MediaIndexingWorker.PROGRESS_KEY_TOTAL, 0)
+        workerFailed = progress.getInt(MediaIndexingWorker.PROGRESS_KEY_FAILED, 0)
+      }
       val recentIds =
         infos
           .filter { it.state == WorkInfo.State.RUNNING }
@@ -484,6 +496,9 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         gridState = gridState,
         isIndexingRunning = isIndexingRunning,
         isCameraActive = isCameraActive,
+        workerProcessed = workerProcessed,
+        workerTotal = workerTotal,
+        workerFailed = workerFailed,
       )
     },
   ) {
@@ -498,6 +513,9 @@ private fun MediaSearchHomeContent(
   gridState: LazyGridState,
   isIndexingRunning: Boolean,
   isCameraActive: Boolean,
+  workerProcessed: Int,
+  workerTotal: Int,
+  workerFailed: Int,
 ) {
   val context = LocalContext.current
   val focusManager = LocalFocusManager.current
@@ -562,6 +580,16 @@ private fun MediaSearchHomeContent(
   // Latched separately from viewerAssetId so the viewer keeps rendering its photo while it
   // animates out, and predictive-back peeks stay stable.
   var viewerContentId by remember { mutableStateOf<String?>(null) }
+  // Text previews keep their last content latched so the overlay can fade out after the
+  // ViewModel drops the state.
+  var previewVisible by remember { mutableStateOf(false) }
+  var latchedPreview by remember { mutableStateOf<TextPreviewState?>(null) }
+  val textPreview by viewModel.textPreview.collectAsState()
+  LaunchedEffect(textPreview) {
+    val state = textPreview ?: return@LaunchedEffect
+    latchedPreview = state
+    previewVisible = true
+  }
 
   var showIndexes by remember { mutableStateOf(false) }
   var showMediaSources by remember { mutableStateOf(false) }
@@ -586,6 +614,8 @@ private fun MediaSearchHomeContent(
   fun goHome() {
     closeAllPages()
     viewerAssetId = null
+    previewVisible = false
+    viewModel.dismissTextPreview()
     if (isSelectionMode) viewModel.exitSelectionMode()
     viewModel.clearSearch()
   }
@@ -608,6 +638,7 @@ private fun MediaSearchHomeContent(
     isCameraActive ||
       drawerState.isOpen ||
       viewerAssetId != null ||
+      previewVisible ||
       showIndexes ||
       showMediaSources ||
       showAiModel ||
@@ -705,28 +736,39 @@ private fun MediaSearchHomeContent(
     runCatching { gridState.scrollToItem(0) }
   }
 
-  val totalCount = allAssets.size + allDocuments.size
+  val libraryTotal = allAssets.size + allDocuments.size
   val indexedCount =
     remember(allAssets, allDocuments, indexedIds) {
       allAssets.count { it.id in indexedIds } + allDocuments.count { it.id in indexedIds }
     }
-  val unindexedCount = (totalCount - indexedCount).coerceAtLeast(0)
   val unavailableCount =
     remember(allAssets, allDocuments, indexedIds, unavailableIds) {
       allAssets.count { it.id !in indexedIds && it.id in unavailableIds } +
         allDocuments.count { it.id !in indexedIds && it.id in unavailableIds }
     }
-  val pendingCount = (unindexedCount - unavailableCount).coerceAtLeast(0)
+  val pendingCount = (libraryTotal - indexedCount - unavailableCount).coerceAtLeast(0)
+  // While a run is active the heading and card mirror the worker exactly, failures included, so
+  // the notification and the app cannot drift. At rest every item has either a vector or a
+  // recorded failure, so the same numbers are reconstructed from the library and the index.
+  val useWorkerProgress = isIndexingRunning && workerTotal > 0
+  val displayTotal = if (useWorkerProgress) workerTotal else libraryTotal
+  val displayDone =
+    if (useWorkerProgress) {
+      workerProcessed.coerceIn(0, workerTotal)
+    } else {
+      (indexedCount + unavailableCount).coerceIn(0, libraryTotal)
+    }
+  val displayUnavailable = if (useWorkerProgress) workerFailed else unavailableCount
   val indexedPercent =
-    if (totalCount > 0) (indexedCount * 100 / totalCount).coerceIn(0, 100) else 0
+    if (displayTotal > 0) (displayDone * 100 / displayTotal).coerceIn(0, 100) else 0
   val indexingSummary =
-    if (totalCount == 0) "On-device photo and document search"
-    else "$indexedPercent% indexed ($indexedCount of $totalCount)"
+    if (libraryTotal == 0) "On-device photo and document search"
+    else "$indexedPercent% indexed ($displayDone of $displayTotal)"
   // The home header carries its status on the right: the indexing summary over the accelerator.
   // Once everything is indexed that status has done its job, so it lingers for a few seconds and
   // then fades out; adding media brings it straight back.
-  val completeIndex = totalCount > 0 && indexedCount >= totalCount && !isIndexingRunning
-  val headerStatusSummary = if (totalCount > 0) indexingSummary else "Nothing indexed yet"
+  val completeIndex = displayTotal > 0 && displayDone >= displayTotal && !isIndexingRunning
+  val headerStatusSummary = if (libraryTotal > 0) indexingSummary else "Nothing indexed yet"
   var showHeaderStatus by remember { mutableStateOf(true) }
   LaunchedEffect(completeIndex) {
     if (completeIndex) {
@@ -746,7 +788,7 @@ private fun MediaSearchHomeContent(
   // The drawer card is the home for indexing progress. It also stays for unreadable files, which
   // are otherwise invisible now that automatic runs skip them.
   val showIndexingCard =
-    totalCount > 0 && (isIndexingRunning || pendingCount > 0 || unavailableCount > 0)
+    libraryTotal > 0 && (isIndexingRunning || pendingCount > 0 || unavailableCount > 0)
 
   val currentResults = (searchState as? SearchUiState.Results)?.matches
   val searchError = searchState as? SearchUiState.Error
@@ -801,6 +843,7 @@ private fun MediaSearchHomeContent(
     // instead of scrolling its list, so pages also turn the gesture off entirely.
     gesturesEnabled =
       viewerAssetId == null &&
+        !previewVisible &&
         !isSelectionMode &&
         !showIndexes &&
         !showMediaSources &&
@@ -845,9 +888,9 @@ private fun MediaSearchHomeContent(
           if (showIndexingCard) {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
               IndexingProgressCard(
-                indexedCount = indexedCount,
-                totalCount = totalCount,
-                unavailableCount = unavailableCount,
+                indexedCount = displayDone,
+                totalCount = displayTotal,
+                unavailableCount = displayUnavailable,
                 isRunning = isIndexingRunning,
                 hasPending = pendingCount > 0,
                 onPause = viewModel::pauseIndexing,
@@ -1301,12 +1344,14 @@ private fun MediaSearchHomeContent(
         SelectionBottomBar(
           selectedCount = selectedIds.size,
           onCancel = viewModel::exitSelectionMode,
+          // Media keeps its existing single-item rule; any selection that includes a document
+          // gets the action so documents can seed a mixed query.
           onFindSimilar =
-            if (selectedIds.size == 1) {
-              val selectedAsset = allAssets.find { it.id == selectedIds.first() }
-              if (selectedAsset != null) {
-                { viewModel.searchSimilarImages(selectedAsset) }
-              } else null
+            if (
+              (selectedMediaForShare.isNotEmpty() || selectedDocumentsForShare.isNotEmpty()) &&
+                (selectedIds.size == 1 || selectedDocumentsForShare.isNotEmpty())
+            ) {
+              { viewModel.searchSimilarSelection(selectedIds) }
             } else null,
           shareEnabled = selectedMediaForShare.isNotEmpty() || selectedDocumentsForShare.isNotEmpty(),
           onShare = {
@@ -1351,6 +1396,43 @@ private fun MediaSearchHomeContent(
   // If the open viewer's photo disappears from the list, let go of it (the overlay animated out).
   if (openViewerId != null && viewerAssets.none { it.id == openViewerId }) {
     LaunchedEffect(openViewerId) { viewerAssetId = null }
+  }
+
+  // Text documents open here instead of the system viewer; the latched state keeps the page
+  // rendered while the overlay fades out.
+  PredictiveBackOverlay(
+    visible = previewVisible,
+    motion = OverlayMotion.FadeThrough,
+    // The preview fills the screen and consumes its own taps/drags, so it does not need the
+    // overlay barrier on top; dropping it keeps slow selection drags and scrolling reliable.
+    blockBackgroundTouches = false,
+    onDismiss = {
+      previewVisible = false
+      viewModel.dismissTextPreview()
+    },
+  ) {
+    val preview = latchedPreview
+    if (preview != null) {
+      TextPreviewScreen(
+        state = preview,
+        isIndexed = preview.document.id in indexedIds,
+        onDismiss = {
+          previewVisible = false
+          viewModel.dismissTextPreview()
+        },
+        onFindSimilar = {
+          if (viewModel.searchSimilarDocument(preview.document)) {
+            previewVisible = false
+            viewModel.dismissTextPreview()
+          }
+        },
+        onOpenWith = {
+          previewVisible = false
+          viewModel.openDocumentExternally(preview.document)
+          viewModel.dismissTextPreview()
+        },
+      )
+    }
   }
 
     val status = importStatus
@@ -1469,7 +1551,11 @@ private fun MediaSearchHomeContent(
                       try {
                         when {
                           asset != null -> ShareUtils.openWith(context, asset)
-                          document != null -> viewModel.openDocument(document)
+                          document != null -> {
+                            // The preview is an overlay; a dialog left open would sit above it.
+                            showUnavailableDetails = false
+                            viewModel.openDocument(document)
+                          }
                         }
                       } catch (e: Exception) {
                         Toast.makeText(context, "Could not open file", Toast.LENGTH_SHORT).show()

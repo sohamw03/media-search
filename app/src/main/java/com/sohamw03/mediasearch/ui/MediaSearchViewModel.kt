@@ -24,6 +24,7 @@ import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
+import com.sohamw03.mediasearch.documents.DocumentKind
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
@@ -46,9 +47,14 @@ import com.sohamw03.mediasearch.search.SearchAttachmentKind
 import com.sohamw03.mediasearch.search.SearchAttachmentLoader
 import com.sohamw03.mediasearch.sources.FolderSourceService
 import com.sohamw03.mediasearch.sources.FolderTile
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -73,6 +79,12 @@ import kotlinx.coroutines.withContext
 
 private const val TAG = "MediaSearchVM"
 private const val SEARCH_DEBOUNCE_MS = 300L
+
+/** Mirrors DocumentTextExtractor's byte cap, so the preview shows what indexing reads. */
+private const val PREVIEW_MAX_INPUT_BYTES = 800_000L
+
+/** Compose layout limit for one text node; longer files are cut and marked truncated. */
+private const val PREVIEW_MAX_CHARS = 200_000
 
 /** Minimum spacing between live-camera inferences; frames are dropped, never queued. */
 private const val CAMERA_FRAME_MIN_INTERVAL_MS = 400L
@@ -304,21 +316,39 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /**
-   * Opens a document in whichever viewer the system provides.
-   *
-   * Walked documents live at real file paths, so the path is handed over as a FileProvider URI; a
-   * raw `file://` URI makes the receiving app throw. The chooser behaviour is unchanged.
+   * Opens a document: plain-text forms in the in-app preview, everything else in the system
+   * viewer.
    */
   fun openDocument(document: DocumentAsset) {
+    when (document.kind) {
+      DocumentKind.TEXT,
+      DocumentKind.MARKDOWN,
+      DocumentKind.JSON -> openTextPreview(document)
+      else -> openDocumentExternally(document)
+    }
+  }
+
+  /**
+   * Opens a document in whichever viewer the user picks.
+   *
+   * Walked documents live at real file paths, so the path is handed over as a FileProvider URI; a
+   * raw `file://` URI makes the receiving app throw. Like the media viewer's Open with, a chooser
+   * sheet is always shown so the user stays in control of the handler.
+   */
+  fun openDocumentExternally(document: DocumentAsset) {
     val mimeType =
       document.mimeType.takeUnless { it.isBlank() || it == "application/octet-stream" }
         ?: DocumentFormats.mimeTypeFor(document.kind)
     try {
-      val intent =
+      val view =
         Intent(Intent.ACTION_VIEW)
           .setDataAndType(toFileProviderUri(getApplication<Application>(), document.uri), mimeType)
           .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-      getApplication<Application>().startActivity(intent)
+      // The application context is not an Activity, so NEW_TASK must be on the intent that is
+      // actually started. createChooser copies URI grants from the target but not NEW_TASK.
+      val chooser =
+        Intent.createChooser(view, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      getApplication<Application>().startActivity(chooser)
     } catch (e: Exception) {
       Log.w(TAG, "No viewer for ${document.displayName}", e)
       Toast.makeText(
@@ -329,6 +359,122 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         .show()
     }
   }
+
+  /** The in-app text preview, or null when it is closed. */
+  private val _textPreview = MutableStateFlow<TextPreviewState?>(null)
+  val textPreview: StateFlow<TextPreviewState?> = _textPreview.asStateFlow()
+  private var textPreviewJob: Job? = null
+
+  /** Closes the text preview and drops its loaded text. */
+  fun dismissTextPreview() {
+    textPreviewJob?.cancel()
+    textPreviewJob = null
+    _textPreview.value = null
+  }
+
+  private fun openTextPreview(document: DocumentAsset) {
+    textPreviewJob?.cancel()
+    _textPreview.value = TextPreviewState(document = document)
+    textPreviewJob =
+      viewModelScope.launch {
+        val content =
+          try {
+            withContext(Dispatchers.IO) { readPreviewText(document) }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            Log.w(TAG, "Could not preview ${document.displayName}", e)
+            null
+          }
+        // Cancellation is cooperative: a read that just finished can resume after a newer
+        // document was opened or after the preview was dismissed. Only publish while this is
+        // still the document being shown, so a stale load cannot reopen the overlay.
+        if (_textPreview.value?.document?.id != document.id) return@launch
+        _textPreview.value =
+          TextPreviewState(
+            document = document,
+            text = content?.text.orEmpty(),
+            isLoading = false,
+            failed = content == null || content.text.isBlank(),
+            truncated = content?.truncated == true,
+          )
+      }
+  }
+
+  /**
+   * Reads a text document for the preview, using the same byte cap and BOM rules as
+   * [com.sohamw03.mediasearch.documents.DocumentTextExtractor].
+   */
+  private fun readPreviewText(document: DocumentAsset): PreviewContent? {
+    val stream =
+      if (document.uri.scheme == "file") {
+        document.uri.path?.let { File(it).inputStream() }
+      } else {
+        getApplication<Application>().contentResolver.openInputStream(document.uri)
+      } ?: return null
+    var truncated = false
+    val bytes =
+      stream.use { input ->
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+          val read = input.read(buffer)
+          if (read < 0) break
+          val remaining = PREVIEW_MAX_INPUT_BYTES - total
+          if (remaining <= 0) {
+            truncated = true
+            break
+          }
+          val take = minOf(read.toLong(), remaining).toInt()
+          output.write(buffer, 0, take)
+          total += take
+          if (take < read) {
+            truncated = true
+            break
+          }
+        }
+        output.toByteArray()
+      }
+    var text = decodePreviewText(bytes)
+    if (text.length > PREVIEW_MAX_CHARS) {
+      var cut = PREVIEW_MAX_CHARS
+      // Never end on half of a surrogate pair; Compose cannot lay that out.
+      if (Character.isLowSurrogate(text[cut])) cut--
+      text = text.substring(0, cut)
+      truncated = true
+    }
+    return PreviewContent(text, truncated)
+  }
+
+  /** UTF-8 with BOM detection and a Windows-1252 fallback, matching the indexer's reader. */
+  private fun decodePreviewText(bytes: ByteArray): String {
+    if (bytes.size >= 3 &&
+      bytes[0] == 0xEF.toByte() &&
+      bytes[1] == 0xBB.toByte() &&
+      bytes[2] == 0xBF.toByte()
+    ) {
+      return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+    }
+    if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+      return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+    }
+    if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+      return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+    }
+    return try {
+      Charsets.UTF_8
+        .newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes))
+        .toString()
+    } catch (e: CharacterCodingException) {
+      String(bytes, Charset.forName("windows-1252"))
+    }
+  }
+
+  private data class PreviewContent(val text: String, val truncated: Boolean)
 
   // ---------------------------------------------------------------------------------------------
   // Retrieval service + index state
@@ -1530,41 +1676,127 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * previous attachment would silently change what the user asked for.
    */
   fun searchSimilarImages(asset: PhotoAsset) {
-    exitSelectionMode()
-    // A fresh item query: old text would silently change what the user selected.
-    _searchText.value = ""
+    startSeedSearch(listOf(seedAttachmentFor(asset)))
+  }
+
+  /**
+   * Starts "find similar" from one indexed document.
+   *
+   * Documents are stored as `<docId>_part_<n>` rows, while the library tracks their base ID. The
+   * base ID gates the action and the first passage seeds it, so the shared search flow reads that
+   * stored embedding instead of re-extracting the file. The rest of the flow — attachment chip,
+   * result mapping, and the caller closing the preview — matches a photo query exactly.
+   *
+   * Returns false when the document has no vectors yet; a short message explains why.
+   */
+  fun searchSimilarDocument(document: DocumentAsset): Boolean {
+    if (document.id !in _indexedIds.value) {
+      Toast.makeText(getApplication(), "Not indexed yet", Toast.LENGTH_SHORT).show()
+      return false
+    }
+    startSeedSearch(listOf(seedAttachmentFor(document)))
+    return true
+  }
+
+  /**
+   * Starts "find similar" from the current selection.
+   *
+   * Seeds are built in selection order, so truncation is predictable: the first
+   * [MAX_SEARCH_ATTACHMENTS] usable items are attached. Media contributes one attachment each,
+   * exactly like [searchSimilarImages]. Documents must already be indexed; an unindexed document
+   * is skipped without consuming a slot so a mixed query still runs. When nothing usable remains,
+   * the same "Not indexed yet" message as the single-document action is shown.
+   *
+   * Returns whether a search was started.
+   */
+  fun searchSimilarSelection(ids: Collection<String>): Boolean {
+    if (ids.isEmpty()) return false
+    val assets = currentAssetMap()
+    val documents = currentDocumentMap()
+    // Selected search hits can outlive the library list they were mapped from; keep resolving
+    // them from the current results so a valid seed is never dropped.
+    val results = (_searchState.value as? SearchUiState.Results)?.matches.orEmpty()
+    val resultAssets = results.filterIsInstance<MediaGridItem>().associateBy { it.id }
+    val resultDocuments = results.filterIsInstance<DocumentGridItem>().associateBy { it.id }
+
+    val seeds = mutableListOf<SearchAttachment>()
+    var skippedDocuments = 0
+    for (id in ids) {
+      if (seeds.size >= MAX_SEARCH_ATTACHMENTS) break
+      val asset = assets[id] ?: resultAssets[id]?.asset
+      if (asset != null) {
+        seeds += seedAttachmentFor(asset)
+        continue
+      }
+      val document = documents[id] ?: resultDocuments[id]?.document ?: continue
+      if (document.id !in _indexedIds.value) {
+        skippedDocuments++
+        continue
+      }
+      seeds += seedAttachmentFor(document)
+    }
+    if (seeds.isEmpty()) {
+      if (skippedDocuments > 0) {
+        Toast.makeText(getApplication(), "Not indexed yet", Toast.LENGTH_SHORT).show()
+      }
+      return false
+    }
+    startSeedSearch(seeds)
+    return true
+  }
+
+  private fun seedAttachmentFor(asset: PhotoAsset): SearchAttachment {
     val kind =
       when {
         asset.isAudio -> SearchAttachmentKind.Audio
         asset.isVideo -> SearchAttachmentKind.Video
         else -> SearchAttachmentKind.Image
       }
-    val attachment =
-      SearchAttachment(
-        id = nextAttachmentId.getAndIncrement(),
-        displayName =
-          asset.displayName.ifBlank {
-            when (kind) {
-              SearchAttachmentKind.Audio -> "Audio"
-              SearchAttachmentKind.Video -> "Video"
-              else -> "Photo"
-            }
-          },
-        mimeType =
+    return SearchAttachment(
+      id = nextAttachmentId.getAndIncrement(),
+      displayName =
+        asset.displayName.ifBlank {
           when (kind) {
-            SearchAttachmentKind.Audio -> "audio/*"
-            SearchAttachmentKind.Video -> "video/*"
-            else -> "image/*"
-          },
-        kind = kind,
-        sourceUri = asset.contentUri,
-        seedAssetId = asset.id,
-      )
+            SearchAttachmentKind.Audio -> "Audio"
+            SearchAttachmentKind.Video -> "Video"
+            else -> "Photo"
+          }
+        },
+      mimeType =
+        when (kind) {
+          SearchAttachmentKind.Audio -> "audio/*"
+          SearchAttachmentKind.Video -> "video/*"
+          else -> "image/*"
+        },
+      kind = kind,
+      sourceUri = asset.contentUri,
+      seedAssetId = asset.id,
+    )
+  }
+
+  private fun seedAttachmentFor(document: DocumentAsset): SearchAttachment =
+    SearchAttachment(
+      id = nextAttachmentId.getAndIncrement(),
+      displayName = document.displayName.ifBlank { document.kind.label },
+      mimeType =
+        document.mimeType.takeUnless { it.isBlank() || it == "application/octet-stream" }
+          ?: DocumentFormats.mimeTypeFor(document.kind),
+      kind = SearchAttachmentKind.Text,
+      sourceUri = document.uri,
+      seedAssetId = "${document.id}_part_0",
+    )
+
+  /** Replaces the current attachments with [attachments] seeds and runs the search. */
+  private fun startSeedSearch(attachments: List<SearchAttachment>) {
+    if (attachments.isEmpty()) return
+    exitSelectionMode()
+    // A fresh item query: old text would silently change what the user selected.
+    _searchText.value = ""
     _searchAttachments.value.toList().forEach {
       attachmentParts.remove(it.id)
       deleteCachedCameraCapture(it)
     }
-    _searchAttachments.value = listOf(attachment)
+    _searchAttachments.value = attachments
     launchSearch(immediate = true)
   }
 
@@ -1888,6 +2120,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Uses the library's cached keyframe for photo/video; other modalities use the attachment loader. */
   private suspend fun partsForAttachment(attachment: SearchAttachment): List<EmbedPart> {
     val seedId = attachment.seedAssetId ?: return attachmentLoader.partsFor(attachment)
+    // A document seed has no media asset: a typed follow-up (or a missing stored vector) re-reads
+    // its text, just as a picked document does. The stored first-passage vector is still the fast
+    // path for an unchanged "find similar" query.
+    if (seedId.startsWith(DOCUMENT_ID_PREFIX)) return attachmentLoader.partsFor(attachment)
     val asset = currentAssetMap()[seedId] ?: photoLibraryService.fetchAsset(seedId) ?: return emptyList()
     return when (attachment.kind) {
       SearchAttachmentKind.Image,

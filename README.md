@@ -15,33 +15,44 @@ repository; reused files in this project keep their original license headers.
 - **Text search** — describe what you're looking for ("beach at sunset", "receipt", "my dog").
 - **Search by photo** — pick any image and find visually similar items in your library.
 - **Live camera search** — point the camera around and watch matches appear in real time.
-- **Photos and videos** — videos are indexed from their first and last keyframes.
-- **Audio files** — embedded from decoded audio (16 kHz PCM windows sampled across the track), so
-  they show up in text search and find-similar alongside photos and videos, and play in the
-  built-in viewer. Soundtracks inside videos are never indexed.
-- **Documents** — PDF, DOCX, XLSX, TXT, Markdown, and JSON sources feed the same index, so
-  documents appear in text search and obey the file-type filters. PDFs use the first ten pages
-  (scanned pages are indexed as page images, without OCR), and documents open in your device's
-  viewer.
-- **Importable index** — the app doesn't ship an index. If you already have a vector database
-  generated with this exact model (e.g. moved over from another install), import it from the
-  overflow menu or the Index history screen and those items are searchable immediately with no
-  re-embedding. Anything not covered simply indexes incrementally in the background.
-- **On-device indexing** — a resumable background job embeds the whole library with
-  EmbeddingGemma 2 (740M) via LiteRT-LM + MediaPipe `tasks-retrieval`, and stores vectors in a
-  local SQLite vector store.
+- **Photos and videos** — photos are embedded directly; videos use 3-14 sampled keyframes, denser
+  near the start and end of the clip.
+- **Audio files** — embedded from 16 kHz PCM windows sampled across the track, so they show up in
+  text search and find-similar alongside photos and videos, and play in the built-in viewer.
+  Soundtracks inside videos are never indexed.
+- **Documents** — PDF, DOCX, XLSX, TXT, Markdown, and JSON feed the same index, so documents appear
+  in text search and obey the file-type filters. PDFs use the first ten pages (scanned pages are
+  indexed as page images, without OCR). TXT/Markdown/JSON open in an immersive in-app preview with
+  selection, find-similar, share, open-with, and file details; other documents keep the system
+  chooser.
+- **One folder browser** — the Media sources page lists every folder that holds indexable content
+  as a tile. Turn folders On or Off, stage the changes, then Apply. New folders start Off; tiles
+  count direct children only and cover up to six levels below each volume, skipping `Android/data`,
+  `Android/obb`, dot-directories, `LOST.DIR`, and app caches. Missing media is scanned into
+  MediaStore automatically.
+- **Index page** — a hero card for the active index, other saved indexes you can switch to,
+  Import/Export, and a single destructive "Rebuild from scratch" (light error-container tint) that
+  wipes vectors, baselines, the couldn't-read list, and parked embeddings before re-indexing.
+- **Cached embeddings** — turning a folder Off parks its vector rows instead of deleting them.
+  Turning it back On restores them instantly with no re-embedding. A three-dot action can prune the
+  sidecar after a warning.
+- **On-device indexing** — a resumable background job embeds the whole library with EmbeddingGemma 2
+  (740M) via LiteRT-LM + MediaPipe `tasks-retrieval`, and stores vectors in a local SQLite vector
+  store. Progress is per item and shared by the notification and the app UI.
 - **Works while indexing** — search results stream in as more of the library gets embedded;
-  indexing politely pauses while you scroll and resumes automatically. An "Index in background"
-  toggle decides whether it keeps running when you leave the app.
-- **Expressive interface** — Material 3 Expressive throughout: a navigation drawer with a Home
-  action, file-type filters (All / Photos / Videos / Audio) that stick across launches,
-  folder-level include/exclude with Select all, and slide-to-select in the grids.
+  indexing politely pauses while you scroll and resumes automatically. A background-indexing toggle
+  decides whether it keeps running when you leave the app.
+- **Expressive interface** — Material 3 Expressive throughout: a navigation drawer, combinable
+  file-type filters (All / Photos / Videos / Audio / Documents) that stick across launches,
+  slide-to-select, find-similar from a document selection, and predictive back.
 - **One-time model download** — the model (~462 MB) is fetched from HuggingFace on first launch
   with a resumable download and stored in the app's storage. No runtime network use after that.
 
 ## Requirements
 
 - Android 12 (API 31) or newer.
+- **All files access** (`MANAGE_EXTERNAL_STORAGE`). It is the single storage permission: without it
+  the app cannot list folders or index anything. No `READ_MEDIA_*` permissions are requested.
 - ~500 MB free storage for the model, plus space for the index (a few MB per 1,000 items).
 - A GPU is used when available; GPUs known to be flaky with long vision kernels (certain Mali
   chips) automatically fall back to CPU.
@@ -51,48 +62,47 @@ repository; reused files in this project keep their original license headers.
 | Piece | Location |
 | --- | --- |
 | Model file management + resumable HF download | `app/src/main/java/com/sohamw03/mediasearch/data/ModelStore.kt` |
-| Embedder (MediaPipe UniversalEmbedder, L2-normalized, 70 vision tokens, 256 ctx, audio via the model's audio encoder) | `.../embedding/OnDeviceEmbedder.kt` |
+| Embedder (512-token signatures, 70 vision tokens, split-and-merge fallback, audio encoder) | `.../embedding/OnDeviceEmbedder.kt` |
 | Embedder + vector service registry | `.../retrieval/ModelProvider.kt` |
 | Vector store + retrieval (SQLite via MediaPipe, cosine similarity) | `.../retrieval/SemanticRetrievalService.kt` |
-| Device photo library access (MediaStore, thumbnails, video keyframes) | `.../photolibrary/PhotoLibraryService.kt` |
-| Audio decoding (16 kHz mono PCM windows for embedding) | `.../photolibrary/AudioFileExtractor.kt` |
+| Parked rows for folders turned off | `.../retrieval/ParkedRecordStore.kt` |
+| Unified folder discovery and On/Off state | `.../sources/FolderSourceService.kt` |
+| MediaStore access (files table, thumbnails, video keyframes) | `.../photolibrary/PhotoLibraryService.kt` |
+| Document walk, stable IDs, extraction, code-point-safe chunking | `.../documents/DocumentLibraryService.kt`, `DocumentTextExtractor.kt` |
 | Background indexing (WorkManager foreground worker) | `.../indexing/MediaIndexingWorker.kt` |
-| Compose UI (library grid, search results, camera search, media viewer, index history, media sources) | `.../ui/` |
+| Compose UI (grid, search, camera, media viewer, text preview, Index, Media sources) | `.../ui/` |
 
 Embeddings are 768-dimensional float vectors, L2-normalized, stored as MediaPipe records
-(`VF32` blob format) in `files/index/media_search_vectors.db`.
+(`VF32` blob format) in `files/index/media_search_vectors.db`. Folder-specific parked rows live in
+`files/index/parked_records.db`.
 
 ## Building
 
-The app builds like a regular Gradle project (JDK 21, Android SDK with platform 37):
-
-```bash
-./gradlew :app:assembleDebug
-```
-
-This repository is also set up for building in a GitHub Codespace used purely as a build server
-(no local Android SDK required). `scripts/Build-Apk.ps1` wipe-syncs the tree to the `media-search`
-codespace over `gh codespace ssh`, runs Gradle there, and pulls the APK back to `dist/`:
+The primary build path is the `media-search` Codespace through `scripts/Build-Apk.ps1` when the
+owner's Codespace quota allows it. When the monthly quota is exhausted, the local Arch Linux
+container through WSLc takes over. Neither needs an Android SDK on Windows; the APK lands in
+`dist/`:
 
 ```powershell
-.\scripts\Build-Apk.ps1                 # debug APK
+.\scripts\Build-Apk.ps1
 .\scripts\Build-Apk.ps1 -Task ":app:assembleRelease" -Label "media-search-release"
-.\scripts\Build-Apk.ps1 -IncludeEmulatorAbis -Label "media-search-debug-x86"   # x86 emulator
 ```
-
-Debug builds stay unminified for fast iteration. Release builds run R8 with code and resource
-shrinking, optimization, and obfuscation. Normal debug and release APKs are ARM-only
-(`arm64-v8a`, `armeabi-v7a`), which keeps them about 81 MB smaller. Add `-IncludeEmulatorAbis`
-(wrapping `-PmediaSearchIncludeEmulatorAbis=true`) to include `x86`/`x86_64` for an emulator demo.
-
-For a local Linux build without a Codespace, `scripts/Build-Apk-Wslc.ps1` builds in an Arch Linux
-container through WSLc. The first run creates a reusable builder image; later runs reuse it and a
-named Gradle cache volume, and the APK lands in `dist/` under the same labels:
 
 ```powershell
 .\scripts\Build-Apk-Wslc.ps1
 .\scripts\Build-Apk-Wslc.ps1 -Task ":app:assembleRelease" -Label "media-search-release"
 ```
+
+The first WSLc run creates a reusable builder image with JDK 21 and Android SDK 37; later runs reuse
+it and a named Gradle cache volume. Pass `-RebuildImage` after changing the scripted image. Release
+builds run R8 with code and resource shrinking, optimization, and obfuscation; debug builds stay
+unminified. Normal APKs are ARM-only (`arm64-v8a`, `armeabi-v7a`); add `-IncludeEmulatorAbis` for an
+x86/x86_64 emulator build. Release APKs are delivered through Taildrop and replace the GitHub
+`v0.1.0` release asset.
+
+For local emulator testing, `scripts\Launch-Emulator.ps1` runs the native Windows
+`media_native_api35` AVD on port 5556 (WHPX, windowed, data in `D:\Android\avd`). The Windows
+Android SDK exists only for that emulator; builds still run in the Codespace or WSLc.
 
 ## The model
 

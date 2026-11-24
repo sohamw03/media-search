@@ -395,6 +395,7 @@ constructor(
         workDataOf(
           PROGRESS_KEY_PROCESSED to processedCount,
           PROGRESS_KEY_TOTAL to totalCount,
+          PROGRESS_KEY_FAILED to runFailedIds.size,
           PROGRESS_KEY_IS_INITIALIZING to false,
           PROGRESS_KEY_RECENT_IDS to emptyArray<String>(),
         )
@@ -407,6 +408,7 @@ constructor(
       workDataOf(
         PROGRESS_KEY_PROCESSED to processedCount,
         PROGRESS_KEY_TOTAL to totalCount,
+        PROGRESS_KEY_FAILED to runFailedIds.size,
         PROGRESS_KEY_IS_INITIALIZING to true,
         PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
       )
@@ -435,6 +437,7 @@ constructor(
       workDataOf(
         PROGRESS_KEY_PROCESSED to processedCount,
         PROGRESS_KEY_TOTAL to totalCount,
+        PROGRESS_KEY_FAILED to runFailedIds.size,
         PROGRESS_KEY_IS_INITIALIZING to false,
         PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
       )
@@ -453,6 +456,7 @@ constructor(
         workDataOf(
           PROGRESS_KEY_PROCESSED to processedCount,
           PROGRESS_KEY_TOTAL to totalCount,
+          PROGRESS_KEY_FAILED to runFailedIds.size,
           PROGRESS_KEY_IS_INITIALIZING to false,
           PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
         )
@@ -905,6 +909,7 @@ constructor(
     }
     const val PROGRESS_KEY_PROCESSED = "progress_processed"
     const val PROGRESS_KEY_TOTAL = "progress_total"
+    const val PROGRESS_KEY_FAILED = "progress_failed"
     const val PROGRESS_KEY_RECENT_IDS = "progress_recent_ids"
     const val PROGRESS_KEY_IS_INITIALIZING = "progress_is_initializing"
 
