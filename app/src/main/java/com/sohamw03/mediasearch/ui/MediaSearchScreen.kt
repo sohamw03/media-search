@@ -71,6 +71,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -216,6 +217,16 @@ private const val HEADER_STATUS_LINGER_MS = 5_000L
  */
 private const val INDEXING_ACTIVE_GRACE_MS = 1_000L
 
+private const val QUERY_LABEL_MAX_CHARS = 24
+
+private fun shortQueryLabel(query: String): String {
+  val trimmed = query.trim()
+  if (trimmed.length <= QUERY_LABEL_MAX_CHARS) return trimmed
+  var cut = QUERY_LABEL_MAX_CHARS
+  if (Character.isLowSurrogate(trimmed[cut])) cut--
+  return trimmed.take(cut).trimEnd() + "…"
+}
+
 /** Roughly one character of the header status text, kept clear of the app bar's right edge. */
 private val HEADER_STATUS_END_GAP = 6.dp
 
@@ -227,6 +238,8 @@ private val SEARCH_BAR_ACTION_SIZE = 48.dp
 
 /** Glyph size for the search, camera, attach and mic actions inside the 64 dp bar. */
 private val SEARCH_BAR_ICON_SIZE = 26.dp
+
+private val SEARCH_BAR_CORNER_RADIUS = 32.dp
 
 /**
  * Nominal portrait keyboard height used to ease the floating search bar's bottom gap from 32 dp
@@ -1081,23 +1094,40 @@ private fun MediaSearchHomeContent(
 
           currentResults != null -> {
             val shownResults = visibleResults.orEmpty()
-            val seedAttachment = searchAttachments.firstOrNull { it.seedAssetId != null }
+            val seedAttachments =
+              remember(searchAttachments) {
+                searchAttachments.filter { it.seedAssetId != null }
+              }
+            val seedLabel =
+              remember(seedAttachments, searchText) {
+                val first = seedAttachments.firstOrNull()?.shortLabel
+                if (first == null) {
+                  null
+                } else {
+                  val others = (seedAttachments.size - 1).coerceAtLeast(0)
+                  val othersText = if (others == 1) "1 other" else "$others others"
+                  val query = searchText.trim()
+                  when {
+                    query.isBlank() && others > 0 -> "Similar to $first and $othersText"
+                    query.isBlank() -> "Similar to $first"
+                    others > 0 ->
+                      "Similar to \"${shortQueryLabel(query)}\", $first and $othersText"
+                    else -> "Similar to \"${shortQueryLabel(query)}\", $first"
+                  }
+                }
+              }
             Row(
               modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
                 text =
-                  when {
-                    seedAttachment != null && searchText.isBlank() ->
-                      "Similar to ${seedAttachment.shortLabel}"
-                    seedAttachment != null ->
-                      "Similar to ${seedAttachment.shortLabel} · \"${searchText.trim()}\""
-                    searchText.isBlank() ->
+                  seedLabel
+                    ?: if (searchText.isBlank()) {
                       if (shownResults.size == 1) "1 result" else "${shownResults.size} results"
-                    else ->
+                    } else {
                       "${shownResults.size} results for \"${searchText.trim()}\""
-                  },
+                    },
                 style = MaterialTheme.typography.labelLarge,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1383,13 +1413,8 @@ private fun MediaSearchHomeContent(
         SelectionBottomBar(
           selectedCount = selectedIds.size,
           onCancel = viewModel::exitSelectionMode,
-          // Media keeps its existing single-item rule; any selection that includes a document
-          // gets the action so documents can seed a mixed query.
           onFindSimilar =
-            if (
-              (selectedMediaForShare.isNotEmpty() || selectedDocumentsForShare.isNotEmpty()) &&
-                (selectedIds.size == 1 || selectedDocumentsForShare.isNotEmpty())
-            ) {
+            if (selectedMediaForShare.isNotEmpty() || selectedDocumentsForShare.isNotEmpty()) {
               { viewModel.searchSimilarSelection(selectedIds) }
             } else null,
           shareEnabled = selectedMediaForShare.isNotEmpty() || selectedDocumentsForShare.isNotEmpty(),
@@ -1994,7 +2019,7 @@ private fun FloatingSearchBar(
     )
 
   Surface(
-    shape = RoundedCornerShape(32.dp),
+    shape = RoundedCornerShape(SEARCH_BAR_CORNER_RADIUS),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
     shadowElevation = 6.dp,
     modifier =
@@ -2066,9 +2091,7 @@ private fun FloatingSearchBar(
         SearchAttachmentRow(
           attachments = searchAttachments,
           onRemove = onRemoveSearchAttachment,
-          // 10 dp row inset + 4 dp strip inset + 18 dp chip radius = the bar's 32 dp corner
-          // centre, so the viewport and the bar share one rounding.
-          modifier = Modifier.padding(horizontal = 10.dp),
+          modifier = Modifier.padding(horizontal = ATTACHMENT_ROW_INSET),
         )
       }
       Row(
@@ -2175,7 +2198,7 @@ private fun FloatingSearchBar(
               verticalAlignment = Alignment.CenterVertically,
               // Negative spacing brings the glyphs closer while each 48 dp target keeps its ripple
               // and its glyph centred on it.
-              horizontalArrangement = Arrangement.spacedBy((-3).dp),
+              horizontalArrangement = Arrangement.spacedBy((-8).dp),
             ) {
               SearchBarIconButton(
                 icon = Icons.Default.CenterFocusStrong,
@@ -2200,9 +2223,7 @@ private fun FloatingSearchBar(
             }
           }
         }
-        // 8 dp end inset breaks the mic's circle away from the bar's cap instead of reading as
-        // a 4 dp ring around it.
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(4.dp))
       }
     }
   }
@@ -2294,14 +2315,17 @@ private fun SearchAttachmentRow(
         ((contentWidth - ATTACHMENT_CHIP_GAP * (count - 1)) / count)
           .coerceAtLeast(ATTACHMENT_CHIP_MIN_WIDTH)
       }
-    // The viewport is a stadium that matches the search bar's rounding. The 36 dp chips sit
-    // 4 dp below the viewport top so their caps stay concentric with the bar's corners; the
-    // bottom inset is 0 so the strip meets the input row directly. The 4 dp inset is repeated
-    // at both scroll extremes horizontally.
     Box(
       modifier =
         Modifier.fillMaxWidth()
-          .clip(RoundedCornerShape(50))
+          .clip(
+            RoundedCornerShape(
+              topStart = CornerSize(ATTACHMENT_TOP_CORNER_RADIUS),
+              topEnd = CornerSize(ATTACHMENT_TOP_CORNER_RADIUS),
+              bottomStart = CornerSize(ATTACHMENT_BOTTOM_CORNER_RADIUS),
+              bottomEnd = CornerSize(ATTACHMENT_BOTTOM_CORNER_RADIUS),
+            )
+          )
           .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
           .drawWithContent {
             drawContent()
@@ -2330,11 +2354,15 @@ private fun SearchAttachmentRow(
         modifier =
           Modifier.fillMaxWidth()
             .horizontalScroll(scrollState)
-            .padding(top = viewportPadding),
+            .padding(
+              start = viewportPadding,
+              end = viewportPadding,
+              top = viewportPadding,
+              bottom = viewportPadding,
+            ),
         horizontalArrangement = Arrangement.spacedBy(ATTACHMENT_CHIP_GAP),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Spacer(modifier = Modifier.width(viewportPadding))
         attachments.forEach { attachment ->
           val targetWidth =
             if (overflowing) {
@@ -2364,7 +2392,6 @@ private fun SearchAttachmentRow(
             )
           }
         }
-        Spacer(modifier = Modifier.width(viewportPadding))
       }
     }
   }
@@ -2380,8 +2407,12 @@ private const val MAX_VISIBLE_ATTACHMENTS = 4
 /** Extra chip width shown past the fourth, so a fifth attachment peeks in from the edge. */
 private const val ATTACHMENT_CHIP_PEEK = 0.30f
 
-/** Breathing room between the chip strip and its stadium viewport, on every side. */
 private val ATTACHMENT_VIEWPORT_PADDING = 4.dp
+
+private val ATTACHMENT_ROW_INSET = 10.dp
+private val ATTACHMENT_TOP_CORNER_RADIUS =
+  SEARCH_BAR_CORNER_RADIUS - ATTACHMENT_ROW_INSET
+private val ATTACHMENT_BOTTOM_CORNER_RADIUS = 0.dp
 
 /** Width of the fade that softens a chip cut by the scrolling viewport. */
 private val ATTACHMENT_FADE_WIDTH = 16.dp

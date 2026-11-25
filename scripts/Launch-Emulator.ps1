@@ -15,10 +15,11 @@
 param(
   [string]$Avd = "media_native_api35",
   [int]$Port = 5556,
-  [int]$MemoryMb = 3072,
+  [int]$MemoryMb = 4096,
   [switch]$Clean,
   [switch]$NoSnapshot,
-  [switch]$Detach
+  [switch]$Detach,
+  [switch]$Wipe
 )
 
 $ErrorActionPreference = "Stop"
@@ -64,6 +65,7 @@ $emuArgs = @(
   "-gpu", "auto", "-no-boot-anim", "-noaudio"
 )
 if ($NoSnapshot) { $emuArgs += "-no-snapshot" }
+if ($Wipe) { $emuArgs += "-wipe-data" }
 
 Write-Output "==> launching $Avd on $serial (${MemoryMb} MB, AVD home $avdHome$(if ($Detach) { ', detached' }))"
 if ($Detach) {

@@ -1741,7 +1741,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val seeds = mutableListOf<SearchAttachment>()
     var skippedDocuments = 0
     for (id in ids) {
-      if (seeds.size >= MAX_SEARCH_ATTACHMENTS) break
       val asset = assets[id] ?: resultAssets[id]?.asset
       if (asset != null) {
         seeds += seedAttachmentFor(asset)
@@ -1753,6 +1752,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         continue
       }
       seeds += seedAttachmentFor(document)
+    }
+    if (seeds.size > MAX_SEARCH_ATTACHMENTS) {
+      seeds.subList(MAX_SEARCH_ATTACHMENTS, seeds.size).clear()
+      Toast.makeText(
+          getApplication(),
+          "Searches use the first $MAX_SEARCH_ATTACHMENTS selected items",
+          Toast.LENGTH_SHORT,
+        )
+        .show()
     }
     if (seeds.isEmpty()) {
       if (skippedDocuments > 0) {

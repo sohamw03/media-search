@@ -52,7 +52,7 @@ data class SearchAttachment(
 }
 
 /** An attachment may be added only while this many are attached. */
-const val MAX_SEARCH_ATTACHMENTS = 8
+const val MAX_SEARCH_ATTACHMENTS = 10
 
 /** Characters of extracted document text used as a query, split over a few model windows. */
 const val MAX_ATTACHMENT_TEXT_CHARS = 2_000
