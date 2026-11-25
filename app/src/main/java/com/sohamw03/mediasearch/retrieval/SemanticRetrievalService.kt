@@ -1,6 +1,7 @@
 package com.sohamw03.mediasearch.retrieval
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -18,10 +19,12 @@ import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
+import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.photolibrary.AudioWindow
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sqrt
+import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -376,26 +379,26 @@ open class SemanticRetrievalService(
     return withContext(ioDispatcher) { _indexedIds.value }
   }
 
-  suspend fun fetchRecord(id: String): SemanticRetrievalResult? {
-    ensureIndexLoaded()
-    return withContext(ioDispatcher) {
-      // Audio has no asset-level row; fall back to its first window.
-      val firstWindowId = audioWindowRecordId(id, 0)
-      val recordId =
-        when {
-          id in _indexedIds.value -> id
-          firstWindowId in _indexedIds.value -> firstWindowId
-          else -> _indexedIds.value.firstOrNull { recordBaseAssetId(it) == id }
-        } ?: return@withContext null
-      val record = vectorStore.get(listOf(recordId)).firstOrNull() ?: return@withContext null
-      SemanticRetrievalResult(
-        id = id,
-        embeddings = record.embeddings,
-        metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
-        similarityScore = null,
-      )
+  suspend fun fetchRecord(id: String): SemanticRetrievalResult? =
+    MediaIndexingCoordinator.withDatabaseIfIdle {
+      ensureIndexLoaded()
+      withContext(ioDispatcher) {
+        val firstWindowId = audioWindowRecordId(id, 0)
+        val recordId =
+          when {
+            id in _indexedIds.value -> id
+            firstWindowId in _indexedIds.value -> firstWindowId
+            else -> _indexedIds.value.firstOrNull { recordBaseAssetId(it) == id }
+          } ?: return@withContext null
+        val record = vectorStore.get(listOf(recordId)).firstOrNull() ?: return@withContext null
+        SemanticRetrievalResult(
+          id = id,
+          embeddings = record.embeddings,
+          metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
+          similarityScore = null,
+        )
+      }
     }
-  }
 
   suspend fun addRecord(
     id: String,
@@ -608,18 +611,27 @@ open class SemanticRetrievalService(
     if (assetIds.isEmpty()) return 0
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
-      val matches = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
-      if (matches.isEmpty()) return@withContext 0
       val appContext = checkNotNull(context) { "Parking records requires a database context" }
+      val allRowIds =
+        if (isUsingInMemoryStore) {
+          emptyList()
+        } else {
+          ParkedRecordStore.activeRecordIdsFor(appContext, activeDatabaseFile(), assetIds)
+        }
+      if (!isUsingInMemoryStore && allRowIds.isEmpty()) return@withContext 0
+      val topLevelIds = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
       // With the in-memory fallback there is no file to copy from; dropping the rows matches the
       // delete path until the store can be opened again.
       val parked =
-        if (isUsingInMemoryStore) 0
-        else ParkedRecordStore.park(appContext, activeDatabaseFile(), matches)
+        if (isUsingInMemoryStore) {
+          0
+        } else {
+          ParkedRecordStore.park(appContext, activeDatabaseFile(), allRowIds)
+        }
       if (parked <= 0 && !isUsingInMemoryStore) return@withContext 0
-      deleteIdsBlocking(matches)
-      _indexedIds.update { it - matches.toSet() }
-      forgetMemoryRecords(matches.toSet())
+      deleteIdsBlocking(topLevelIds)
+      _indexedIds.update { it - topLevelIds.toSet() }
+      forgetMemoryRecords(topLevelIds.toSet())
       parked
     }
   }
@@ -638,12 +650,62 @@ open class SemanticRetrievalService(
       val recordIds = ParkedRecordStore.recordIdsFor(appContext, assetIds)
       if (recordIds.isEmpty()) return@withContext 0
       val restored = ParkedRecordStore.restore(appContext, activeDatabaseFile(), recordIds)
-      // The copy bypasses the store, so the ids are added by hand; the memory index fetches their
-      // embeddings through the store on the next query, already having been dropped on park.
-      if (restored > 0) addIndexedIds(recordIds)
+      if (restored <= 0) {
+        throw IllegalStateException(
+          "Could not restore ${recordIds.size} parked record(s); " +
+            "the folder embeddings were left parked"
+        )
+      }
+      val topLevelIds =
+        ParkedRecordStore.activeRecordIdsFor(
+          appContext,
+          activeDatabaseFile(),
+          assetIds,
+          topLevelOnly = true,
+        )
+      if (topLevelIds.isEmpty()) {
+        throw IllegalStateException("Restored records have no top-level index entry")
+      }
+      addIndexedIds(topLevelIds)
       restored
     }
   }
+
+  suspend fun incompleteRecordAssetIds(): Set<String> =
+    withContext(ioDispatcher) {
+      val file = activeDatabaseFile()
+      if (!file.exists()) return@withContext emptySet()
+      val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+      try {
+        val present = HashSet<String>()
+        val parents = ArrayList<Pair<String, String>>()
+        db.rawQuery("SELECT record_id, child_ids FROM rag_vector_store", null).use { cursor ->
+          val idCol = cursor.getColumnIndex("record_id")
+          val childCol = cursor.getColumnIndex("child_ids")
+          while (cursor.moveToNext()) {
+            val id = if (idCol >= 0) cursor.getString(idCol) else null
+            if (id.isNullOrBlank()) continue
+            present += id
+            val children = if (childCol >= 0) cursor.getString(childCol) else null
+            if (!children.isNullOrBlank()) parents += id to children
+          }
+        }
+        val incomplete = HashSet<String>()
+        for ((id, children) in parents) {
+          val array = runCatching { JSONArray(children) }.getOrNull() ?: continue
+          for (index in 0 until array.length()) {
+            val child = runCatching { array.getString(index) }.getOrNull() ?: continue
+            if (child !in present) {
+              incomplete += baseAssetIdOf(id)
+              break
+            }
+          }
+        }
+        incomplete
+      } finally {
+        db.close()
+      }
+    }
 
   /** The file this service's vector store lives in, matching how [ModelProvider] resolves names. */
   private fun activeDatabaseFile(): File {
@@ -723,6 +785,10 @@ open class SemanticRetrievalService(
    * runs pays for the handful of rows added since the previous query.
    */
   private suspend fun ensureMemoryIndex() {
+    MediaIndexingCoordinator.withDatabaseIfIdle { ensureMemoryIndexLocked() }
+  }
+
+  private suspend fun ensureMemoryIndexLocked() {
     ensureIndexLoaded()
     if (memoryIndexReady && memoryRecordIds == _indexedIds.value) return
     memoryIndexMutex.withLock {

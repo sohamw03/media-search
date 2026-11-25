@@ -210,6 +210,12 @@ import kotlinx.coroutines.launch
 /** How long the completed home-header status stays before fading away (it reappears when needed). */
 private const val HEADER_STATUS_LINGER_MS = 5_000L
 
+/**
+ * How long the card keeps its last active state after the unique-work chain briefly loses its only
+ * non-finished entry during a replacement. A real finish clears it after this grace.
+ */
+private const val INDEXING_ACTIVE_GRACE_MS = 1_000L
+
 /** Roughly one character of the header status text, kept clear of the app bar's right edge. */
 private val HEADER_STATUS_END_GAP = 6.dp
 
@@ -432,6 +438,34 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
+  val indexingPaused by viewModel.indexingPaused.collectAsState()
+  val folderApplyRunning by viewModel.isApplyingFolderChanges.collectAsState()
+  val indexMaintenanceRunning by viewModel.isIndexMaintenanceRunning.collectAsState()
+
+  // WorkManager's unique-work chain briefly drops the only non-finished entry while a run is
+  // replaced: the old work is CANCELLED and its successor is not in the list yet. Folder Apply
+  // and index maintenance cancel and re-enqueue too, and their database work can outlast that
+  // window. Keep the last active state through the whole operation so the card's title, bar, and
+  // play/pause button cannot flap; a user pause always wins immediately.
+  var isIndexingActive by remember { mutableStateOf(false) }
+  LaunchedEffect(
+    isIndexingRunning,
+    indexingPaused,
+    folderApplyRunning,
+    indexMaintenanceRunning,
+  ) {
+    when {
+      indexingPaused -> isIndexingActive = false
+      isIndexingRunning -> isIndexingActive = true
+      // Hold the current state; a successor is expected, or the operation was already idle.
+      folderApplyRunning || indexMaintenanceRunning -> Unit
+      isIndexingActive -> {
+        delay(INDEXING_ACTIVE_GRACE_MS)
+        isIndexingActive = false
+      }
+    }
+  }
+
   // A finished WorkInfo stays in the unique-work chain, so `any { isFinished }` was permanently
   // true and forced a full index + document reload on every per-item progress emission. React
   // only to the running -> finished transition.
@@ -495,6 +529,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
         viewModel = viewModel,
         gridState = gridState,
         isIndexingRunning = isIndexingRunning,
+        isIndexingActive = isIndexingActive,
+        isIndexingPaused = indexingPaused,
         isCameraActive = isCameraActive,
         workerProcessed = workerProcessed,
         workerTotal = workerTotal,
@@ -512,6 +548,8 @@ private fun MediaSearchHomeContent(
   viewModel: MediaSearchViewModel,
   gridState: LazyGridState,
   isIndexingRunning: Boolean,
+  isIndexingActive: Boolean,
+  isIndexingPaused: Boolean,
   isCameraActive: Boolean,
   workerProcessed: Int,
   workerTotal: Int,
@@ -750,7 +788,7 @@ private fun MediaSearchHomeContent(
   // While a run is active the heading and card mirror the worker exactly, failures included, so
   // the notification and the app cannot drift. At rest every item has either a vector or a
   // recorded failure, so the same numbers are reconstructed from the library and the index.
-  val useWorkerProgress = isIndexingRunning && workerTotal > 0
+  val useWorkerProgress = isIndexingActive && workerTotal > 0
   val displayTotal = if (useWorkerProgress) workerTotal else libraryTotal
   val displayDone =
     if (useWorkerProgress) {
@@ -891,8 +929,9 @@ private fun MediaSearchHomeContent(
                 indexedCount = displayDone,
                 totalCount = displayTotal,
                 unavailableCount = displayUnavailable,
-                isRunning = isIndexingRunning,
-                hasPending = pendingCount > 0,
+                isRunning = isIndexingActive,
+                isPaused = isIndexingPaused,
+                pendingCount = pendingCount,
                 onPause = viewModel::pauseIndexing,
                 onResume = viewModel::resumeIndexing,
                 onRetryUnavailable = viewModel::retryUnavailableAssets,
@@ -1769,12 +1808,14 @@ private fun IndexingProgressCard(
   totalCount: Int,
   unavailableCount: Int,
   isRunning: Boolean,
-  hasPending: Boolean,
+  isPaused: Boolean,
+  pendingCount: Int,
   onPause: () -> Unit,
   onResume: () -> Unit,
   onRetryUnavailable: () -> Unit,
   onShowUnavailable: () -> Unit,
 ) {
+  val hasPending = pendingCount > 0
   Surface(
     shape = RoundedCornerShape(20.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1789,8 +1830,9 @@ private fun IndexingProgressCard(
             text =
               when {
                 isRunning -> "Indexing…"
-                hasPending -> "Indexing paused"
+                hasPending && isPaused -> "Indexing paused"
                 unavailableCount > 0 -> "Some items couldn't be read"
+                hasPending -> "Indexing stopped"
                 else -> "Indexing complete"
               },
             style = MaterialTheme.typography.titleSmall,
@@ -1799,9 +1841,15 @@ private fun IndexingProgressCard(
           Text(
             text =
               buildString {
-                append("$indexedCount of $totalCount indexed")
-                if (unavailableCount > 0) {
-                  append(" · $unavailableCount couldn't be read (tap for details)")
+                // Without a user pause this is a stopped run with work left, not a pause the app
+                // chose. The play action below starts indexing; say what is actually waiting.
+                if (!isRunning && hasPending && !isPaused && unavailableCount == 0) {
+                  append("$pendingCount ${if (pendingCount == 1) "item" else "items"} waiting")
+                } else {
+                  append("$indexedCount of $totalCount indexed")
+                  if (unavailableCount > 0) {
+                    append(" · $unavailableCount couldn't be read (tap for details)")
+                  }
                 }
               },
             style = MaterialTheme.typography.bodySmall,

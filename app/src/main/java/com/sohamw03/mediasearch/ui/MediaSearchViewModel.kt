@@ -231,18 +231,20 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   fun refreshAssets() {
     lastAssetRefreshAtMillis = SystemClock.elapsedRealtime()
-    viewModelScope.launch {
-      _isLoadingAssets.value = true
-      try {
-        _allAssets.value = photoLibraryService.fetchAllAssets()
-        // fetchAllAssets() also applies the one-time folder migration. Documents can only be
-        // enumerated once that has run, so a document load that was attempted first is retried
-        // here instead of leaving document search empty for the session.
-        if (!_isDocumentLibraryLoaded.value) reloadDocumentLibrary()
-        pruneMissingRecordsIfPossible()
-      } finally {
-        _isLoadingAssets.value = false
-      }
+    viewModelScope.launch { reloadAssets() }
+  }
+
+  private suspend fun reloadAssets() {
+    _isLoadingAssets.value = true
+    try {
+      _allAssets.value = photoLibraryService.fetchAllAssets()
+      // fetchAllAssets() also applies the one-time folder migration. Documents can only be
+      // enumerated once that has run, so a document load that was attempted first is retried
+      // here instead of leaving document search empty for the session.
+      if (!_isDocumentLibraryLoaded.value) reloadDocumentLibrary()
+      pruneMissingRecordsIfPossible()
+    } finally {
+      _isLoadingAssets.value = false
     }
   }
 
@@ -523,7 +525,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
               .flowOn(Dispatchers.Default)
               .collect { _indexedIds.value = it }
           }
-        service.loadFromDatabase()
+        MediaIndexingCoordinator.withDatabaseIfIdle { service.loadFromDatabase() }
         _isIndexReady.value = true
         _indexStoreFallback.value = service.isUsingInMemoryStore
         // Warm the embedder off the main thread so the first text search doesn't pay the model
@@ -596,7 +598,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Re-reads indexed record IDs from the database (used while the indexing worker runs). */
   fun syncIndex() {
     val service = retrievalService ?: return
-    viewModelScope.launch { service.loadFromDatabase() }
+    viewModelScope.launch {
+      MediaIndexingCoordinator.withDatabaseIfIdle { service.loadFromDatabase() }
+    }
   }
 
   /**
@@ -675,7 +679,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun onIndexingRunFinished(succeeded: Boolean = true) {
     seenWorkerRecentIds.clear()
     viewModelScope.launch {
-      retrievalService?.loadFromDatabase()
+      reloadAssets()
+      MediaIndexingCoordinator.withDatabaseIfIdle { retrievalService?.loadFromDatabase() }
       // The union above re-adds rows this process deleted earlier, so reconcile before anything
       // asks for counts or search results.
       pruneMissingRecordsIfPossible()
@@ -1053,8 +1058,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Could not export index", e)
-        val (_, identifiers) = openServiceAndReadIdentifiers()
-        _indexedIds.value = identifiers
+        MediaIndexingCoordinator.withExclusiveDatabase {
+          val (_, identifiers) = openServiceAndReadIdentifiers()
+          _indexedIds.value = identifiers
+        }
         _indexExportStatus.value =
           IndexExportStatus.Failure("Export failed: ${e.message ?: "unknown error"}")
       } finally {
@@ -1440,7 +1447,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
         // Park/restore before the scanner and the indexing run, so a folder turned back on is
         // already searchable when Apply completes.
-        syncFolderRecords(newlyDisabled, newlyEnabled)
+        val restoredParkedRows = syncFolderRecords(newlyDisabled, newlyEnabled)
         // The scanner inserts rows for media the walk saw but MediaStore does not know yet (fresh
         // files in a `.nomedia` folder). It stays asynchronous, so Apply never waits on it.
         if (newlyEnabled.isNotEmpty()) {
@@ -1451,6 +1458,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         refreshAssets()
         reloadDocumentLibrary()
         refreshUnavailableIds()
+        if (restoredParkedRows) {
+          MediaIndexingCoordinator.withExclusiveDatabase {
+            val (_, identifiers) = openServiceAndReadIdentifiers()
+            _indexedIds.value = identifiers
+          }
+        }
         if (newlyEnabled.isNotEmpty() || (wasWorkerActive && newlyDisabled.isNotEmpty())) {
           startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
         }
@@ -1475,8 +1488,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * Both directions go through the native store, so the worker is stopped first; otherwise the
    * exclusive database lock would queue behind a whole indexing run.
    */
-  private suspend fun syncFolderRecords(disabledKeys: Set<String>, enabledKeys: Set<String>) {
-    if (disabledKeys.isEmpty() && enabledKeys.isEmpty()) return
+  private suspend fun syncFolderRecords(
+    disabledKeys: Set<String>,
+    enabledKeys: Set<String>,
+  ): Boolean {
+    if (disabledKeys.isEmpty() && enabledKeys.isEmpty()) return false
+    var restoredAny = false
     val app = getApplication<Application>()
     MediaIndexingWorker.cancel(app)
     // A cancelled run may still be winding down; its bookkeeping must not overwrite this change.
@@ -1512,9 +1529,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       }
       if (service != null && enabledAssetIds.isNotEmpty()) {
         val restored = service.restoreParkedRecords(enabledAssetIds)
+        restoredAny = restored > 0
         Log.d(TAG, "Restored $restored parked record(s) for ${enabledKeys.size} folder(s)")
       }
     }
+    return restoredAny
   }
 
   /** Media plus document IDs that live directly in [folderKeys]. */

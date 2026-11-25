@@ -6,7 +6,9 @@
   The emulator is test infrastructure, not the owner's phone. Runs the AVD media_native_api35 on
   port 5556 from the Windows Android SDK with its data on D:\Android\avd. Always windowed, with
   snapshots enabled unless -NoSnapshot. Runs in the foreground so the calling shell keeps the
-  emulator alive; use the harness' background execution for this script. -Clean asks only this
+  emulator alive; use the harness' background execution for this script. -Detach starts the
+  emulator as an independent process instead, so it survives agent-session restarts; the script
+  returns after launch and the emulator keeps running with its window. -Clean asks only this
   emulator's adb serial to shut down, then removes that AVD's stale *.lock files.
 #>
 [CmdletBinding()]
@@ -15,7 +17,8 @@ param(
   [int]$Port = 5556,
   [int]$MemoryMb = 3072,
   [switch]$Clean,
-  [switch]$NoSnapshot
+  [switch]$NoSnapshot,
+  [switch]$Detach
 )
 
 $ErrorActionPreference = "Stop"
@@ -62,6 +65,13 @@ $emuArgs = @(
 )
 if ($NoSnapshot) { $emuArgs += "-no-snapshot" }
 
-Write-Output "==> launching $Avd on $serial (${MemoryMb} MB, AVD home $avdHome)"
-& $emulator @emuArgs
-if ($LASTEXITCODE -ne 0) { throw "Emulator exited with $LASTEXITCODE" }
+Write-Output "==> launching $Avd on $serial (${MemoryMb} MB, AVD home $avdHome$(if ($Detach) { ', detached' }))"
+if ($Detach) {
+  # An independent process outlives the calling shell and agent sessions; the environment
+  # variables above are inherited by the child, so ANDROID_AVD_HOME still applies.
+  $proc = Start-Process -FilePath $emulator -ArgumentList $emuArgs -WorkingDirectory $sdk -PassThru -WindowStyle Normal
+  Write-Output "==> detached emulator pid $($proc.Id)"
+} else {
+  & $emulator @emuArgs
+  if ($LASTEXITCODE -ne 0) { throw "Emulator exited with $LASTEXITCODE" }
+}

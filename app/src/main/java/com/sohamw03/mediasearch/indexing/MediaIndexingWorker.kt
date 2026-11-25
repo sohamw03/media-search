@@ -244,10 +244,12 @@ constructor(
     val mediaIds = allAssets.map { it.id }
     val documentIds = allDocuments.map { it.id }
     val allIds = mediaIds + documentIds
+    val incompleteAssetIds = semanticRetrievalService.incompleteRecordAssetIds()
     val indexedRecords = semanticRetrievalService.fetchRecordIdentifiers()
     // Windowed audio keeps one row per window; the reconcile pass still works on raw rows.
     var indexedAssetIds: Set<String> =
       indexedRecords.mapTo(HashSet()) { recordBaseAssetId(it) }
+    indexedAssetIds = indexedAssetIds - incompleteAssetIds
     // Files deleted outside the app never pass through the in-app removal paths, so their vectors
     // used to stay in the store forever: search kept returning them and the Indexes page kept their
     // count. Reconcile at the start of every run, but only against sources that were actually read

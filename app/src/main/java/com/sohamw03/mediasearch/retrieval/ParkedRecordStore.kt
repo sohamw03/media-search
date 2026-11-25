@@ -121,32 +121,49 @@ internal object ParkedRecordStore {
           // The active table defines the columns to write; park copied the same set into the
           // sidecar, so both sides line up even if the store schema differs from our DDL.
           val columns = columnsOf(db, "main")
-          if (columns.isNotEmpty()) {
-            for (batch in recordIds.chunked(BATCH_SIZE)) {
-              db.beginTransaction()
-              try {
-                val placeholders = batch.joinToString(",") { "?" }
-                // Replace any stray copy first, so the copy cannot duplicate a row if the active
-                // table has no unique record_id index.
-                db.execSQL(
-                  "DELETE FROM main.$TABLE WHERE record_id IN ($placeholders)",
-                  batch.toTypedArray(),
-                )
-                db.execSQL(
-                  "INSERT OR REPLACE INTO main.$TABLE ($columns) " +
-                    "SELECT $columns FROM parked.$TABLE WHERE record_id IN ($placeholders)",
-                  batch.toTypedArray(),
-                )
-                copied += changedRows(db)
-                db.execSQL(
-                  "DELETE FROM parked.$TABLE WHERE record_id IN ($placeholders)",
-                  batch.toTypedArray(),
-                )
-                db.setTransactionSuccessful()
-              } finally {
-                db.endTransaction()
-              }
+          if (columns.isEmpty()) {
+            throw IllegalStateException("The active vector store has no writable columns")
+          }
+          for (batch in recordIds.chunked(BATCH_SIZE)) {
+            db.beginTransaction()
+            try {
+              val placeholders = batch.joinToString(",") { "?" }
+              db.execSQL(
+                "DELETE FROM main.$TABLE WHERE record_id IN ($placeholders)",
+                batch.toTypedArray(),
+              )
+              db.execSQL(
+                "INSERT OR REPLACE INTO main.$TABLE ($columns) " +
+                  "SELECT $columns FROM parked.$TABLE WHERE record_id IN ($placeholders)",
+                batch.toTypedArray(),
+              )
+              copied += changedRows(db)
+              db.setTransactionSuccessful()
+            } finally {
+              db.endTransaction()
             }
+          }
+          val restoredIds = HashSet<String>(recordIds.size)
+          for (batch in recordIds.chunked(BATCH_SIZE)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT record_id FROM main.$TABLE WHERE record_id IN ($placeholders)",
+                batch.toTypedArray(),
+              )
+              .use { cursor ->
+                while (cursor.moveToNext()) cursor.getString(0)?.let(restoredIds::add)
+              }
+          }
+          val missing = recordIds.toSet() - restoredIds
+          if (missing.isNotEmpty()) {
+            throw IllegalStateException("${missing.size} parked record(s) did not reach the index")
+          }
+          for (batch in recordIds.chunked(BATCH_SIZE)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            db.execSQL(
+              "DELETE FROM parked.$TABLE WHERE record_id IN ($placeholders)",
+              batch.toTypedArray(),
+            )
           }
         } finally {
           db.execSQL("DETACH DATABASE parked")
@@ -155,6 +172,37 @@ internal object ParkedRecordStore {
         db.close()
       }
       copied
+    }
+
+  suspend fun activeRecordIdsFor(
+    context: Context,
+    activeDatabase: File,
+    assetIds: Set<String>,
+    topLevelOnly: Boolean = false,
+  ): List<String> =
+    withContext(Dispatchers.IO) {
+      if (assetIds.isEmpty() || !activeDatabase.exists()) return@withContext emptyList()
+      val db = open(context)
+      val ids = mutableListOf<String>()
+      try {
+        db.execSQL("ATTACH DATABASE ? AS active", arrayOf(activeDatabase.absolutePath))
+        try {
+          val query =
+            if (topLevelOnly) "SELECT record_id FROM active.$TABLE WHERE parent_id IS NULL"
+            else "SELECT record_id FROM active.$TABLE"
+          db.rawQuery(query, null).use { cursor ->
+            while (cursor.moveToNext()) {
+              val recordId = cursor.getString(0) ?: continue
+              if (recordBaseAssetId(recordId) in assetIds) ids += recordId
+            }
+          }
+        } finally {
+          db.execSQL("DETACH DATABASE active")
+        }
+      } finally {
+        db.close()
+      }
+      ids
     }
 
   /** Raw record IDs parked for the given base asset IDs, ready to be restored. */
