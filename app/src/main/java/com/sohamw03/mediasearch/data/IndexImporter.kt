@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.util.Log
+import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import java.io.File
@@ -199,24 +200,21 @@ object IndexImporter {
   )
 
   /**
-   * Deletes rows in the active index whose asset is not in the current library.
+   * Deletes rows in the active index whose file is provably gone.
    *
-   * An imported index can come from another install (or from this device before files were
-   * deleted), so some of its records point at media or documents that are not here. They must not
-   * survive the import: search would offer files that cannot be opened, and the Indexes page would
-   * count items this device does not have.
+   * Media is checked against [mediaIds], the complete set of IDs MediaStore knows, rather than the
+   * folders that are currently enabled: an imported index legitimately covers folders the user has
+   * not switched on yet, and those rows must survive until the file itself disappears. Documents are
+   * checked by the file their stored metadata points at.
    *
    * This runs while the import holds the exclusive database lock and before the retrieval service
-   * opens the file, so a plain SQLite write is safe. [pruneMedia] and [pruneDocuments] must only be
-   * true when the caller read the corresponding library completely; a failed enumeration must
-   * never look like "every file was deleted".
+   * opens the file, so a plain SQLite write is safe. [pruneMedia] must only be true when the caller
+   * read MediaStore completely; a failed query must never look like "every file was deleted".
    */
   suspend fun pruneRecordsNotInLibrary(
     context: Context,
     mediaIds: Set<String>,
-    documentIds: Set<String>,
     pruneMedia: Boolean,
-    pruneDocuments: Boolean,
   ): LibraryPruneResult =
     withContext(Dispatchers.IO) {
       val file = File(ModelProvider.databasePath(context))
@@ -236,9 +234,8 @@ object IndexImporter {
             missingRecordAssetIds(
               recordIds = recordIds,
               mediaIds = mediaIds,
-              documentIds = documentIds,
+              documentFiles = documentFilesByBase(db),
               pruneMedia = pruneMedia,
-              pruneDocuments = pruneDocuments,
             )
           if (missing.isNotEmpty()) {
             val rows = recordIds.filter { recordBaseAssetId(it) in missing }
@@ -277,6 +274,24 @@ object IndexImporter {
       )
       result
     }
+
+  /** File behind each stored document row, keyed by base document ID. */
+  private fun documentFilesByBase(db: SQLiteDatabase): Map<String, File> {
+    val files = HashMap<String, File>()
+    db.rawQuery(
+        "SELECT record_id, metadata FROM $VECTOR_TABLE " +
+          "WHERE metadata IS NOT NULL AND record_id LIKE 'doc:%'",
+        null,
+      )
+      .use { cursor ->
+        while (cursor.moveToNext()) {
+          val id = cursor.getString(0) ?: continue
+          val file = documentFileFromMetadata(cursor.getString(1)) ?: continue
+          files.putIfAbsent(recordBaseAssetId(id), file)
+        }
+      }
+    return files
+  }
 
   /** Deletes a scratch database and any SQLite sidecar files it may have created. */
   private fun deleteWithSidecars(db: File) {

@@ -671,6 +671,35 @@ open class SemanticRetrievalService(
     }
   }
 
+  /** Stored metadata of every document row, keyed by base document ID. */
+  suspend fun fetchDocumentMetadata(): Map<String, String> =
+    withContext(ioDispatcher) {
+      val file = activeDatabaseFile()
+      if (!file.exists()) return@withContext emptyMap()
+      val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+      try {
+        val metadata = HashMap<String, String>()
+        db.rawQuery(
+            "SELECT record_id, metadata FROM rag_vector_store " +
+              "WHERE metadata IS NOT NULL AND record_id LIKE 'doc:%'",
+            null,
+          )
+          .use { cursor ->
+            val idCol = cursor.getColumnIndex("record_id")
+            val metaCol = cursor.getColumnIndex("metadata")
+            while (cursor.moveToNext()) {
+              val id = if (idCol >= 0) cursor.getString(idCol) else null
+              val meta = if (metaCol >= 0) cursor.getString(metaCol) else null
+              if (id.isNullOrBlank() || meta.isNullOrBlank()) continue
+              metadata.putIfAbsent(baseAssetIdOf(id), meta)
+            }
+          }
+        metadata
+      } finally {
+        db.close()
+      }
+    }
+
   suspend fun incompleteRecordAssetIds(): Set<String> =
     withContext(ioDispatcher) {
       val file = activeDatabaseFile()

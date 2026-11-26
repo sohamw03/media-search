@@ -87,6 +87,9 @@ data class MediaFolderCounts(
 interface PhotoLibraryService {
   suspend fun fetchAllAssetIdentifiers(): List<String>
 
+  /** Every media ID MediaStore knows, ignoring the folder allow-list. */
+  suspend fun fetchEveryMediaId(): List<String> = emptyList()
+
   suspend fun fetchAsset(id: String): PhotoAsset?
 
   suspend fun fetchAssets(ids: List<String>): List<PhotoAsset>
@@ -423,6 +426,24 @@ class DefaultPhotoLibraryService(
 
   override suspend fun fetchAllAssetIdentifiers(): List<String> =
     withContext(ioDispatcher) { queryMediaStoreAssetIds(getRemovedAssetIdentifiers()) }
+
+  override suspend fun fetchEveryMediaId(): List<String> =
+    withContext(ioDispatcher) {
+      val ids = mutableListOf<String>()
+      context.contentResolver
+        .query(
+          MediaStore.Files.getContentUri("external"),
+          arrayOf(MediaStore.Files.FileColumns._ID),
+          MEDIA_SELECTION,
+          MEDIA_SELECTION_ARGS,
+          null,
+        )
+        ?.use { cursor ->
+          val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+          while (cursor.moveToNext()) ids.add(cursor.getLong(idColumn).toString())
+        }
+      ids
+    }
 
   override suspend fun fetchAsset(id: String): PhotoAsset? =
     withContext(ioDispatcher) {

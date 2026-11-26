@@ -22,6 +22,7 @@ import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentIndexMeta
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
+import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.DocumentLoadResult
 import com.sohamw03.mediasearch.documents.DocumentTextExtractor
@@ -244,6 +245,22 @@ constructor(
     val mediaIds = allAssets.map { it.id }
     val documentIds = allDocuments.map { it.id }
     val allIds = mediaIds + documentIds
+    val everyMediaId =
+      try {
+        photoLibraryService.fetchEveryMediaId()
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        Log.w(TAG, "Could not read every MediaStore ID for pruning: ${e.message}", e)
+        mediaLibraryReadable = false
+        emptyList()
+      }
+    val documentFiles =
+      semanticRetrievalService
+        .fetchDocumentMetadata()
+        .mapNotNull { (id, metadata) ->
+          documentFileFromMetadata(metadata)?.let { id to it }
+        }
+        .toMap()
     val incompleteAssetIds = semanticRetrievalService.incompleteRecordAssetIds()
     val indexedRecords = semanticRetrievalService.fetchRecordIdentifiers()
     // Windowed audio keeps one row per window; the reconcile pass still works on raw rows.
@@ -257,12 +274,11 @@ constructor(
     val missingAssetIds =
       missingRecordAssetIds(
         recordIds = indexedRecords,
-        mediaIds = mediaIds.toSet(),
-        documentIds = documentIds.toSet(),
-        // An empty media library is far more likely to be a failed MediaStore query than a user who
+        mediaIds = everyMediaId.toSet(),
+        documentFiles = documentFiles,
+        // An empty media read is far more likely to be a failed MediaStore query than a user who
         // deleted every photo; leave the vectors alone and let a later readable run decide.
-        pruneMedia = mediaLibraryReadable && mediaIds.isNotEmpty(),
-        pruneDocuments = documentLoad.allSourcesReadable,
+        pruneMedia = mediaLibraryReadable && everyMediaId.isNotEmpty(),
       )
     if (missingAssetIds.isNotEmpty()) {
       val removedRecords = semanticRetrievalService.deleteRecordsForAssets(missingAssetIds)

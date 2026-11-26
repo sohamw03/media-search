@@ -26,6 +26,7 @@ import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
 import com.sohamw03.mediasearch.documents.DocumentKind
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
+import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
@@ -267,12 +268,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isDocumentLibraryLoaded = MutableStateFlow(false)
   val isDocumentLibraryLoaded: StateFlow<Boolean> = _isDocumentLibraryLoaded.asStateFlow()
 
-  /**
-   * True when the last document pass enumerated every enabled folder without an error. Only a
-   * complete pass may be used to conclude that indexed documents were deleted.
-   */
-  @Volatile private var documentLibraryComplete = false
-
   private var documentRefreshJob: Job? = null
 
   /** Re-reads the documents in the enabled folders. Safe to call when the app opens. */
@@ -292,7 +287,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       if (result.errors.isNotEmpty()) {
         Log.w(TAG, "Document folders could not be read: ${result.errors.joinToString("; ")}")
       }
-      documentLibraryComplete = result.allSourcesReadable
       _isDocumentLibraryLoaded.value = true
       // A query that ran while the document map was still empty dropped every document hit.
       // Re-map its raw results now that the library is available.
@@ -310,7 +304,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       throw e
     } catch (e: Exception) {
       Log.w(TAG, "Could not load documents", e)
-      documentLibraryComplete = false
       _isDocumentLibraryLoaded.value = true
     } finally {
       _isLoadingDocuments.value = false
@@ -608,33 +601,48 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    *
    * Files deleted outside the app (Gallery, Files, a computer) never pass through [hideIds], so
    * without this their embeddings stay in the store: search can still return them and the Indexes
-   * page keeps counting them. The pass runs after a complete library read and does nothing while an
-   * indexing run owns the database; the worker performs the same reconciliation at the start of
-   * every run.
+   * page keeps counting them. Media is checked against every ID MediaStore knows, so rows for
+   * folders that are merely switched off survive and come back instantly when the folder is on.
+   * The pass runs after a complete library read and does nothing while an indexing run owns the
+   * database; the worker performs the same reconciliation at the start of every run.
    */
   private fun pruneMissingRecordsIfPossible() {
     if (!_isIndexReady.value || !_isDocumentLibraryLoaded.value) return
     if (MediaIndexingCoordinator.isWorkerActive) return
-    val indexed = _indexedIds.value
-    if (indexed.isEmpty()) return
+    if (_indexedIds.value.isEmpty()) return
     // A failed MediaStore query returns an empty list. Treating that as "the user deleted every
     // file" would wipe the whole index, so an empty library is never a pruning signal.
-    val assets = _allAssets.value
-    if (assets.isEmpty()) return
-    val missing =
-      missingRecordAssetIds(
-        recordIds = indexed,
-        mediaIds = assets.mapTo(HashSet(), PhotoAsset::id),
-        documentIds = _allDocuments.value.mapTo(HashSet(), DocumentAsset::id),
-        pruneMedia = isAllFilesGranted(),
-        pruneDocuments = documentLibraryComplete,
-      )
-    if (missing.isEmpty()) return
+    if (_allAssets.value.isEmpty()) return
     viewModelScope.launch {
+      val everyMediaId =
+        try {
+          photoLibraryService.fetchEveryMediaId()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.w(TAG, "Could not read MediaStore while pruning index records", e)
+          null
+        }
+      if (everyMediaId.isNullOrEmpty()) return@launch
+      val service = awaitRetrievalService() ?: return@launch
+      val documentFiles =
+        service
+          .fetchDocumentMetadata()
+          .mapNotNull { (id, metadata) ->
+            documentFileFromMetadata(metadata)?.let { id to it }
+          }
+          .toMap()
+      val missing =
+        missingRecordAssetIds(
+          recordIds = _indexedIds.value,
+          mediaIds = everyMediaId.toHashSet(),
+          documentFiles = documentFiles,
+          pruneMedia = isAllFilesGranted(),
+        )
+      if (missing.isEmpty()) return@launch
       val removed =
-        MediaIndexingCoordinator.withDatabaseIfIdle {
-          awaitRetrievalService()?.deleteRecordsForAssets(missing) ?: 0
-        } ?: return@launch
+        MediaIndexingCoordinator.withDatabaseIfIdle { service.deleteRecordsForAssets(missing) }
+          ?: return@launch
       if (removed <= 0) return@launch
       Log.d(TAG, "Pruned $removed index record(s) for ${missing.size} deleted file(s)")
       DocumentIndexMetaStore.remove(getApplication(), missing)
@@ -1070,18 +1078,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** Library contents used to validate an imported index against the files on this device. */
+  /** Media IDs used to validate an imported index against the files on this device. */
   private data class DeviceLibrary(
     val mediaIds: Set<String>,
-    val documentIds: Set<String>,
     val mediaReadable: Boolean,
-    val documentsReadable: Boolean,
   )
 
   /**
    * Re-reads media and documents and updates the screen state, so an imported index can be checked
-   * against what is actually on the device right now. A failed read is reported as "not readable"
-   * rather than as an empty library, so a provider outage can never wipe valid records.
+   * against what is actually on the device right now. Media is checked against every ID MediaStore
+   * knows, not the enabled folders: an imported index covers folders the user has not switched on
+   * yet, and those records must survive.
    */
   private suspend fun readDeviceLibrary(): DeviceLibrary {
     val assets =
@@ -1097,6 +1104,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       _allAssets.value = assets
       lastAssetRefreshAtMillis = SystemClock.elapsedRealtime()
     }
+    val everyMediaId =
+      try {
+        photoLibraryService.fetchEveryMediaId()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not read MediaStore while checking an imported index", e)
+        null
+      }
     val documentLoad =
       try {
         documentLibraryService.fetchDocuments()
@@ -1111,19 +1127,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       if (documentLoad.errors.isNotEmpty()) {
         Log.w(TAG, "Document folders could not be read: ${documentLoad.errors.joinToString("; ")}")
       }
-      documentLibraryComplete = documentLoad.allSourcesReadable
       _isDocumentLibraryLoaded.value = true
-    } else {
-      documentLibraryComplete = false
     }
     return DeviceLibrary(
-      mediaIds = assets?.mapTo(HashSet(), PhotoAsset::id) ?: emptySet(),
-      documentIds = documentLoad?.documents?.mapTo(HashSet(), DocumentAsset::id) ?: emptySet(),
+      mediaIds = everyMediaId?.toHashSet() ?: emptySet(),
       // An empty read is far more likely to be a failed query than a device with no media, and a
       // revoked All files grant hides rows without an error. Both must look unreadable, not like
       // "every file was deleted"; the same guard protects the worker.
-      mediaReadable = !assets.isNullOrEmpty() && isAllFilesGranted(),
-      documentsReadable = documentLoad?.allSourcesReadable == true,
+      mediaReadable = !everyMediaId.isNullOrEmpty() && isAllFilesGranted(),
     )
   }
 
@@ -1175,9 +1186,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 IndexImporter.pruneRecordsNotInLibrary(
                   context = app,
                   mediaIds = library.mediaIds,
-                  documentIds = library.documentIds,
                   pruneMedia = library.mediaReadable,
-                  pruneDocuments = library.documentsReadable,
                 )
               removedMissingCount = pruned.removedAssetIds.size
               if (removedMissingCount > 0) {

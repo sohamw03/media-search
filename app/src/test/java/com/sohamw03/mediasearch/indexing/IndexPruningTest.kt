@@ -1,6 +1,8 @@
 package com.sohamw03.mediasearch.indexing
 
 import com.sohamw03.mediasearch.data.recordBaseAssetId
+import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,9 +24,8 @@ class IndexPruningTest {
       missingRecordAssetIds(
         recordIds = setOf("1", "2", "2_part_0", "2_part_1", "3_part_0"),
         mediaIds = setOf("1", "3"),
-        documentIds = emptySet(),
+        documentFiles = emptyMap(),
         pruneMedia = true,
-        pruneDocuments = true,
       )
 
     assertEquals(setOf("2"), missing)
@@ -36,9 +37,8 @@ class IndexPruningTest {
       missingRecordAssetIds(
         recordIds = setOf("7/0", "7/1", "7/2", "8/0"),
         mediaIds = setOf("8"),
-        documentIds = emptySet(),
+        documentFiles = emptyMap(),
         pruneMedia = true,
-        pruneDocuments = true,
       )
 
     assertEquals(setOf("7"), missing)
@@ -46,30 +46,58 @@ class IndexPruningTest {
 
   @Test
   fun `surviving items are not touched`() {
+    val document = existingFile()
     val missing =
       missingRecordAssetIds(
         recordIds = setOf("1", "1_part_0", "2", "doc:one"),
         mediaIds = setOf("1", "2"),
-        documentIds = setOf("doc:one"),
+        documentFiles = mapOf("doc:one" to document),
         pruneMedia = true,
-        pruneDocuments = true,
       )
 
     assertTrue(missing.isEmpty())
   }
 
   @Test
-  fun `documents are pruned independently of media`() {
+  fun `imported rows for folders that are not enabled survive`() {
+    // The book above is the bug this guards: a record whose file exists on the device must never be
+    // pruned just because its folder is outside the enabled set. Media is checked against every ID
+    // MediaStore knows, so an off folder is not a missing file.
     val missing =
       missingRecordAssetIds(
-        recordIds = setOf("1", "doc:gone", "doc:kept"),
-        mediaIds = setOf("1"),
-        documentIds = setOf("doc:kept"),
+        recordIds = setOf("100", "100_part_0", "doc:kept"),
+        mediaIds = setOf("100"),
+        documentFiles = mapOf("doc:kept" to existingFile()),
         pruneMedia = true,
-        pruneDocuments = true,
+      )
+
+    assertTrue(missing.isEmpty())
+  }
+
+  @Test
+  fun `a document whose file is gone is pruned`() {
+    val missing =
+      missingRecordAssetIds(
+        recordIds = setOf("doc:gone_part_0", "doc:gone_part_0_part_1"),
+        mediaIds = emptySet(),
+        documentFiles = mapOf("doc:gone" to missingFile()),
+        pruneMedia = false,
       )
 
     assertEquals(setOf("doc:gone"), missing)
+  }
+
+  @Test
+  fun `a document with no resolvable location is never pruned`() {
+    val missing =
+      missingRecordAssetIds(
+        recordIds = setOf("doc:remote_part_0"),
+        mediaIds = emptySet(),
+        documentFiles = emptyMap(),
+        pruneMedia = false,
+      )
+
+    assertTrue(missing.isEmpty())
   }
 
   @Test
@@ -78,39 +106,38 @@ class IndexPruningTest {
       missingRecordAssetIds(
         recordIds = setOf("1", "2", "doc:gone"),
         mediaIds = emptySet(),
-        documentIds = emptySet(),
+        documentFiles = mapOf("doc:gone" to missingFile()),
         pruneMedia = false,
-        pruneDocuments = true,
       )
 
     assertEquals(setOf("doc:gone"), missing)
   }
 
   @Test
-  fun `an unreadable document source never prunes document rows`() {
-    val missing =
-      missingRecordAssetIds(
-        recordIds = setOf("1", "doc:gone"),
-        mediaIds = emptySet(),
-        documentIds = emptySet(),
-        pruneMedia = true,
-        pruneDocuments = false,
-      )
-
-    assertEquals(setOf("1"), missing)
-  }
-
-  @Test
-  fun `nothing is pruned when both sources are unreadable`() {
+  fun `nothing is pruned without files to check`() {
     assertTrue(
       missingRecordAssetIds(
-          recordIds = setOf("1", "doc:gone"),
+          recordIds = setOf("1", "doc:unknown"),
           mediaIds = emptySet(),
-          documentIds = emptySet(),
+          documentFiles = emptyMap(),
           pruneMedia = false,
-          pruneDocuments = false,
         )
         .isEmpty()
     )
+  }
+
+  private fun existingFile(): File = tempFile(create = true)
+
+  private fun missingFile(): File = tempFile(create = false)
+
+  private fun tempFile(create: Boolean): File {
+    val dir = Files.createTempDirectory("prune").toFile()
+    dir.deleteOnExit()
+    val file = File(dir, "document.pdf")
+    if (create) {
+      file.createNewFile()
+      file.deleteOnExit()
+    }
+    return file
   }
 }
