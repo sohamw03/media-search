@@ -98,10 +98,12 @@ class FolderSourceService(
     var tiles =
       scan.tiles.map { tile ->
         val media = counts[tile.key]
+        // A folder the walk found may have no MediaStore rows yet (fresh files, a .nomedia
+        // folder); its walk counts are the only truth then, so they must not be zeroed.
         tile.copy(
-          imageCount = media?.imageCount ?: 0,
-          videoCount = media?.videoCount ?: 0,
-          audioCount = media?.audioCount ?: 0,
+          imageCount = media?.imageCount ?: tile.imageCount,
+          videoCount = media?.videoCount ?: tile.videoCount,
+          audioCount = media?.audioCount ?: tile.audioCount,
         )
       }
     // A folder MediaStore knows about but the walk missed (an unreadable parent, a volume that
