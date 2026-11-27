@@ -19,6 +19,7 @@ package com.sohamw03.mediasearch
 import android.app.Application
 import com.sohamw03.mediasearch.data.IndexCatalog
 import com.sohamw03.mediasearch.data.IndexImporter
+import com.sohamw03.mediasearch.data.IndexSidecars
 import com.sohamw03.mediasearch.data.ModelStore
 
 class MediaSearchApplication : Application() {
@@ -28,6 +29,7 @@ class MediaSearchApplication : Application() {
     // vector store. Both helpers only touch file metadata (header read, JSON catalog).
     IndexImporter.recoverInterruptedImport(this)
     IndexCatalog.recoverInterruptedActivation(this)
+    IndexSidecars.migrateLegacyIfNeeded(this, IndexCatalog.activeVersionId(this))
     ModelStore.init(this)
   }
 }

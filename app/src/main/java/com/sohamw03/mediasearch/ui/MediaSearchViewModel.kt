@@ -16,9 +16,11 @@ import com.sohamw03.mediasearch.data.Accelerator
 import com.sohamw03.mediasearch.data.IndexCatalog
 import com.sohamw03.mediasearch.data.IndexExporter
 import com.sohamw03.mediasearch.data.IndexImporter
+import com.sohamw03.mediasearch.data.IndexSidecars
 import com.sohamw03.mediasearch.data.IndexVersion
 import com.sohamw03.mediasearch.data.AppPreferences
 import com.sohamw03.mediasearch.data.ModelStore
+import com.sohamw03.mediasearch.data.UnavailableAssetStore
 import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
@@ -29,8 +31,13 @@ import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
 import com.sohamw03.mediasearch.embedding.EmbedPart
+import com.sohamw03.mediasearch.indexing.IndexingDisplayState
+import com.sohamw03.mediasearch.indexing.IndexingPhase
+import com.sohamw03.mediasearch.indexing.IndexingProgressSnapshot
+import com.sohamw03.mediasearch.indexing.MediaFingerprintStore
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
+import com.sohamw03.mediasearch.indexing.computeIndexingDisplayState
 import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
@@ -61,16 +68,22 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -190,17 +203,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun deleteModel() {
-    // The app switches to the download screen; don't come back to a stale selection.
     exitSelectionMode()
     val app = getApplication<Application>()
-    // Stop the run before the file disappears. Otherwise every remaining item fails the
-    // isAvailable() check and is persisted as a permanently unreadable file.
     MediaIndexingWorker.bumpRunToken(app)
     viewModelScope.launch {
       MediaIndexingWorker.cancel(app)
-      MediaIndexingCoordinator.withExclusiveDatabase {
+      MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
         searchJob?.cancelAndJoin()
-        shutdownRetrievalService()
         ModelProvider.closeEmbedders()
         ModelStore.delete()
       }
@@ -475,145 +484,65 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   // Retrieval service + index state
   // ---------------------------------------------------------------------------------------------
 
-  private var retrievalService: SemanticRetrievalService? = null
-  private var serviceCreationJob: Job? = null
-  private var indexedIdsCollectJob: Job? = null
+  private var warmUpJob: Job? = null
 
   /** Asset/document IDs covered by the index, with audio-window and keyframe rows folded away. */
-  private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
-  val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
+  val indexedIds: StateFlow<Set<String>> =
+    MediaIndexingCoordinator.indexedIds
+      .map { records -> records.mapTo(HashSet(records.size)) { recordBaseAssetId(it) } }
+      .distinctUntilChanged()
+      .flowOn(Dispatchers.Default)
+      .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
   /**
    * True once the active index's record IDs have been read. Auto-indexing waits for this so a
    * launch cannot mistake "the index hasn't loaded yet" for "nothing is indexed" and start a
    * pointless worker run.
    */
-  private val _isIndexReady = MutableStateFlow(false)
-  val isIndexReady: StateFlow<Boolean> = _isIndexReady.asStateFlow()
+  val isIndexReady: StateFlow<Boolean> = MediaIndexingCoordinator.isIndexLoaded
 
-  /**
-   * Starts (or joins) creation of the shared retrieval service.
-   *
-   * Creation is asynchronous (opening the vector store touches disk). Callers that need the
-   * service right away use [awaitRetrievalService], which suspends until it is ready.
-   */
-  @Synchronized
-  private fun launchServiceCreation(): Job {
-    serviceCreationJob?.let { if (it.isActive) return it }
-    val job =
-      viewModelScope.launch {
-        val app = getApplication<Application>()
-        if (retrievalService != null) return@launch
-        val modelPath = ModelStore.modelPathOrNull() ?: return@launch
-        val service = ModelProvider.makeService(app, modelPath)
-        retrievalService = service
-        indexedIdsCollectJob?.cancel()
-        indexedIdsCollectJob =
-          viewModelScope.launch {
-            service.indexedIds
-              .map { records ->
-                records.mapTo(HashSet(records.size)) { recordBaseAssetId(it) }
-              }
-              .distinctUntilChanged()
-              .flowOn(Dispatchers.Default)
-              .collect { _indexedIds.value = it }
-          }
-        MediaIndexingCoordinator.withDatabaseIfIdle { service.loadFromDatabase() }
-        _isIndexReady.value = true
-        _indexStoreFallback.value = service.isUsingInMemoryStore
-        // Warm the embedder off the main thread so the first text search doesn't pay the model
-        // load. initializeEmbedder() is safe to call repeatedly and shared with the worker.
-        withContext(Dispatchers.Default) { service.initializeEmbedder() }
-        // Load the embeddings into memory too, so the first query is a Kotlin scan instead of a
-        // multi-second native top-K search.
-        service.preloadSearchIndex()
-        // The library may have finished loading before the index was ready; take the opportunity
-        // now that both sides are known.
-        pruneMissingRecordsIfPossible()
-      }
-    serviceCreationJob = job
-    return job
-  }
+  private val _indexStoreFallback = MutableStateFlow(false)
 
-  /** Creates the shared retrieval service on first use; safe to call from UI callbacks. */
+  /** True when the vector store failed to open and search runs on a process-local fallback. */
+  val indexStoreFallback: StateFlow<Boolean> = _indexStoreFallback.asStateFlow()
+
+  /** Warms the shared retrieval service on first use; safe to call from UI callbacks. */
   fun ensureRetrievalService() {
-    launchServiceCreation()
+    if (ModelStore.modelPathOrNull() == null) return
+    warmUpJob?.let { if (it.isActive) return }
+    warmUpJob =
+      viewModelScope.launch {
+        try {
+          MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+            service.loadFromDatabase()
+            _indexStoreFallback.value = service.isUsingInMemoryStore
+            withContext(Dispatchers.Default) { service.initializeEmbedder() }
+            service.preloadSearchIndex()
+          }
+          pruneMissingRecordsIfPossible()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "Could not warm retrieval service", e)
+        }
+      }
   }
 
-  /** Suspends until the retrieval service is ready, or returns null when the model is missing. */
-  suspend fun awaitRetrievalService(): SemanticRetrievalService? {
-    retrievalService?.let {
-      return it
-    }
-    launchServiceCreation().join()
-    return retrievalService
-  }
-
-  /** Closes the shared retrieval service and clears its bookkeeping, so files can be replaced. */
+  /** Closes the shared retrieval service cleanly. */
   private fun shutdownRetrievalService() {
-    ModelProvider.closeServices()
-    serviceCreationJob?.cancel()
-    serviceCreationJob = null
-    retrievalService = null
-    _isIndexReady.value = false
-    indexedIdsCollectJob?.cancel()
-    indexedIdsCollectJob = null
-    // The next service has its own record set; progress IDs from the old run must not leak in.
-    seenWorkerRecentIds.clear()
+    warmUpJob?.cancel()
+    warmUpJob = null
+    viewModelScope.launch { MediaIndexingCoordinator.closeVectorStore() }
   }
 
-  private suspend fun SemanticRetrievalService.readAssetIdentifiers(): Set<String> =
-    fetchRecordIdentifiers().mapTo(HashSet()) { recordBaseAssetId(it) }
-
-  /**
-   * Opens a brand-new retrieval service and reads the record IDs it can see. A service whose store
-   * failed to open can quietly report nothing, so when the first read comes back empty the whole
-   * service is rebuilt once and read again before the empty result is taken at face value.
-   */
-  private suspend fun openServiceAndReadIdentifiers():
-    Pair<SemanticRetrievalService?, Set<String>> {
-    // Closing the shared service under a live search would pull the database handle out from
-    // under the native store, so let any in-flight search finish cancelling first.
-    searchJob?.cancelAndJoin()
-    shutdownRetrievalService()
-    ensureRetrievalService()
-    var service = awaitRetrievalService()
-    var identifiers = service?.readAssetIdentifiers() ?: emptySet()
-    if (service != null && identifiers.isEmpty()) {
-      shutdownRetrievalService()
-      ensureRetrievalService()
-      service = awaitRetrievalService()
-      identifiers = service?.readAssetIdentifiers() ?: emptySet()
-    }
-    return service to identifiers
-  }
-
-  /** Re-reads indexed record IDs from the database (used while the indexing worker runs). */
-  fun syncIndex() {
-    val service = retrievalService ?: return
-    viewModelScope.launch {
-      MediaIndexingCoordinator.withDatabaseIfIdle { service.loadFromDatabase() }
-    }
-  }
-
-  /**
-   * Drops vector rows whose files are gone from the device.
-   *
-   * Files deleted outside the app (Gallery, Files, a computer) never pass through [hideIds], so
-   * without this their embeddings stay in the store: search can still return them and the Indexes
-   * page keeps counting them. Media is checked against every ID MediaStore knows, so rows for
-   * folders that are merely switched off survive and come back instantly when the folder is on.
-   * The pass runs after a complete library read and does nothing while an indexing run owns the
-   * database; the worker performs the same reconciliation at the start of every run.
-   */
   private fun pruneMissingRecordsIfPossible() {
-    if (!_isIndexReady.value || !_isDocumentLibraryLoaded.value) return
+    if (!isIndexReady.value || !_isDocumentLibraryLoaded.value) return
     if (MediaIndexingCoordinator.isWorkerActive) return
-    if (_indexedIds.value.isEmpty()) return
-    // A failed MediaStore query returns an empty list. Treating that as "the user deleted every
-    // file" would wipe the whole index, so an empty library is never a pruning signal.
+    if (indexedIds.value.isEmpty()) return
     if (_allAssets.value.isEmpty()) return
+    if (ModelStore.modelPathOrNull() == null) return
     viewModelScope.launch {
+      val app = getApplication<Application>()
       val everyMediaId =
         try {
           photoLibraryService.fetchEveryMediaId()
@@ -624,32 +553,35 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           null
         }
       if (everyMediaId.isNullOrEmpty()) return@launch
-      val service = awaitRetrievalService() ?: return@launch
-      val documentFiles =
-        service
-          .fetchDocumentMetadata()
-          .mapNotNull { (id, metadata) ->
-            documentFileFromMetadata(metadata)?.let { id to it }
-          }
-          .toMap()
+      val currentIndexed = indexedIds.value
       val missing =
-        missingRecordAssetIds(
-          recordIds = _indexedIds.value,
-          mediaIds = everyMediaId.toHashSet(),
-          documentFiles = documentFiles,
-          pruneMedia = isAllFilesGranted(),
-        )
+        MediaIndexingCoordinator.withVectorStore(app) { service ->
+          service.loadFromDatabase()
+          val documentFiles =
+            service
+              .fetchDocumentMetadata()
+              .mapNotNull { (id, metadata) ->
+                documentFileFromMetadata(metadata)?.let { id to it }
+              }
+              .toMap()
+          val toPrune =
+            missingRecordAssetIds(
+              recordIds = currentIndexed,
+              mediaIds = everyMediaId.toHashSet(),
+              documentFiles = documentFiles,
+              pruneMedia = isAllFilesGranted(),
+            )
+          if (toPrune.isEmpty()) return@withVectorStore emptySet()
+          val removed = service.deleteRecordsForAssets(toPrune)
+          if (removed <= 0) return@withVectorStore emptySet()
+          Log.d(TAG, "Pruned $removed index record(s) for ${toPrune.size} deleted file(s)")
+          toPrune
+        }
       if (missing.isEmpty()) return@launch
-      val removed =
-        MediaIndexingCoordinator.withDatabaseIfIdle { service.deleteRecordsForAssets(missing) }
-          ?: return@launch
-      if (removed <= 0) return@launch
-      Log.d(TAG, "Pruned $removed index record(s) for ${missing.size} deleted file(s)")
-      DocumentIndexMetaStore.remove(getApplication(), missing)
-      MediaIndexingWorker.forgetUnavailableIds(getApplication(), missing)
+      DocumentIndexMetaStore.remove(app, missing)
+      UnavailableAssetStore.remove(app, missing)
       refreshUnavailableIds()
       refreshIndexVersions()
-      // A visible result list may still contain a hit for a file that was just removed.
       val current = _searchState.value
       if (current is SearchUiState.Results &&
         current.matches.any { it.id in missing || recordBaseAssetId(it.id) in missing }
@@ -659,64 +591,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  private var lastIndexSyncAt = 0L
-
-  /**
-   * Throttled [syncIndex]. The main screen calls this on every WorkInfo emission, which happens
-   * once per indexed item; full re-reads are limited to [INDEX_SYNC_MIN_INTERVAL_MS] and callers
-   * force one when the worker finishes.
-   */
-  fun syncIndexThrottled(force: Boolean) {
-    val now = SystemClock.elapsedRealtime()
-    if (!force && now - lastIndexSyncAt < INDEX_SYNC_MIN_INTERVAL_MS) return
-    lastIndexSyncAt = now
-    syncIndex()
-    refreshUnavailableIds()
-    if (force) refreshDocumentLibrary()
-  }
-
-  private val seenWorkerRecentIds = ConcurrentHashMap.newKeySet<String>()
-
-  /**
-   * Called once when the unique work transitions from running to finished.
-   *
-   * The worker snapshots the library when it starts, so anything added while it ran (a document
-   * folder, for example) was not seen. Re-read the index and library, then start another run if
-   * items are still waiting and the latest run succeeded.
-   */
-  fun onIndexingRunFinished(succeeded: Boolean = true) {
-    seenWorkerRecentIds.clear()
-    viewModelScope.launch {
-      reloadAssets()
-      MediaIndexingCoordinator.withDatabaseIfIdle { retrievalService?.loadFromDatabase() }
-      // The union above re-adds rows this process deleted earlier, so reconcile before anything
-      // asks for counts or search results.
-      pruneMissingRecordsIfPossible()
-      refreshUnavailableIds()
-      refreshIndexVersions()
-      reloadDocumentLibrary()
-      if (succeeded) {
-        startIndexingIfNeeded()
-      }
-    }
-  }
-
-  /** Folds IDs reported in the worker's progress into the index set without a full scan. */
-  fun addRecentlyIndexedIds(ids: Collection<String>) {
-    if (ids.isEmpty()) return
-    val service = retrievalService ?: return
-    // WorkManager re-reports the whole recent-ID list on every progress update. Without this
-    // filter each emission would copy the entire indexed-ID set (O(N) per item).
-    val freshIds = ids.filter { seenWorkerRecentIds.add(it) }
-    if (freshIds.isEmpty()) return
-    service.addIndexedIds(freshIds)
-  }
-
-  private val _indexStoreFallback = MutableStateFlow(false)
-
-  /** True when the vector store failed to open and search runs on a process-local fallback. */
-  val indexStoreFallback: StateFlow<Boolean> = _indexStoreFallback.asStateFlow()
-
   // ---------------------------------------------------------------------------------------------
   // Indexing
   // ---------------------------------------------------------------------------------------------
@@ -725,6 +599,28 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   /** Whether the user paused indexing. Survives process death, so opening the app won't resume it. */
   val indexingPaused: StateFlow<Boolean> = _indexingPaused.asStateFlow()
+
+  private data class LibraryCounts(
+    val indexedCount: Int,
+    val unavailableCount: Int,
+    val libraryTotal: Int,
+  )
+
+  private fun computeCurrentLibraryCounts(): LibraryCounts {
+    val assets = _allAssets.value
+    val docs = _allDocuments.value
+    val indexed = indexedIds.value
+    val unavailable = _unavailableIds.value
+    val indexedCount = assets.count { it.id in indexed } + docs.count { it.id in indexed }
+    val unavailableCount =
+      assets.count { it.id !in indexed && it.id in unavailable } +
+        docs.count { it.id !in indexed && it.id in unavailable }
+    return LibraryCounts(
+      indexedCount = indexedCount,
+      unavailableCount = unavailableCount,
+      libraryTotal = assets.size + docs.size,
+    )
+  }
 
   private fun setIndexingPaused(paused: Boolean) {
     if (_indexingPaused.value == paused) return
@@ -737,11 +633,14 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     trigger: String = MediaIndexingWorker.TRIGGER_AUTO,
     resumePaused: Boolean = false,
   ) {
-    // Only an explicit Resume/Retry/Rebuild clears a user pause. Other callers (import, index
-    // switch, folder changes, auto-start) must not quietly undo it.
     if (_indexingPaused.value) {
       if (!resumePaused) return
       setIndexingPaused(false)
+    }
+    if (resumePaused) {
+      MediaIndexingCoordinator.intentController.requestResume()
+    } else {
+      MediaIndexingCoordinator.intentController.syncDesiredRunning(true)
     }
     val modelPath = ModelStore.modelPathOrNull() ?: return
     MediaIndexingWorker.enqueue(
@@ -754,8 +653,19 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   fun pauseIndexing() {
+    val generation = MediaIndexingCoordinator.intentController.requestPause()
     setIndexingPaused(true)
     MediaIndexingWorker.cancel(getApplication<Application>())
+    val counts = computeCurrentLibraryCounts()
+    MediaIndexingCoordinator.publishSnapshot(
+      IndexingProgressSnapshot(
+        phase = IndexingPhase.PAUSED,
+        runGeneration = generation,
+        processed = (counts.indexedCount + counts.unavailableCount).coerceIn(0, counts.libraryTotal),
+        total = counts.libraryTotal,
+        failed = counts.unavailableCount.coerceIn(0, counts.libraryTotal),
+      )
+    )
   }
 
   /**
@@ -763,14 +673,18 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * not a user pause: coming back to the app resumes the run.
    */
   fun pauseIndexingForBackground() {
+    MediaIndexingCoordinator.intentController.requestPause()
     MediaIndexingWorker.cancel(getApplication<Application>())
   }
 
   fun resumeIndexing() {
+    MediaIndexingCoordinator.intentController.requestResume()
     setIndexingPaused(false)
-    // REPLACE, not KEEP: the background-pause cancel is asynchronous, and KEEP would drop this
-    // resume if the old run had not settled yet.
     startIndexing(forceRestart = true, trigger = MediaIndexingWorker.TRIGGER_RESUME)
+  }
+
+  fun retryFailedIndexing() {
+    retryUnavailableAssets()
   }
 
   /**
@@ -869,12 +783,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * record IDs, so "still loading" is never mistaken for "nothing indexed".
    */
   fun startIndexingIfNeeded() {
-    if (_indexingPaused.value || !_isIndexReady.value || !_isDocumentLibraryLoaded.value) return
+    if (_indexingPaused.value || !isIndexReady.value || !_isDocumentLibraryLoaded.value) return
     if (!_backgroundIndexingEnabled.value && !MediaIndexingCoordinator.isScreenVisible) return
     val assets = _allAssets.value
     val documents = _allDocuments.value
     if (assets.isEmpty() && documents.isEmpty()) return
-    val indexed = _indexedIds.value
+    val indexed = indexedIds.value
     val unavailable = _unavailableIds.value
     val pending =
       assets.count { it.id !in indexed && it.id !in unavailable } +
@@ -890,20 +804,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       val app = getApplication<Application>()
       MediaIndexingWorker.bumpRunToken(app)
       MediaIndexingWorker.cancel(app)
-      MediaIndexingCoordinator.withExclusiveDatabase {
+      MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
         searchJob?.cancelAndJoin()
-        // Create the shared service if it was not open yet: deleting through a null service would
-        // leave the old vectors in the database while the UI claimed a rebuild.
-        awaitRetrievalService()?.deleteAllRecords()
-        // A rebuild must not resurrect parked rows from before it.
+        IndexCatalog.resetActive(app)
         ParkedRecordStore.clear(app)
+        MediaFingerprintStore.clear(app)
+        DocumentIndexMetaStore.clear(app)
+        UnavailableAssetStore.clear(app)
       }
-      _indexedIds.value = emptySet()
       _hasParkedRecords.value = false
-      MediaIndexingWorker.clearUnavailableIds(app)
       _unavailableIds.value = emptySet()
       _unavailableReasons.value = emptyMap()
       clearSearch()
+      if (ModelStore.modelPathOrNull() != null) {
+        MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
+      }
+      refreshIndexVersions()
       startIndexing(
         forceRestart = true,
         trigger = MediaIndexingWorker.TRIGGER_REBUILD,
@@ -966,9 +882,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   /** Re-reads the "could not index" list written by the background worker. */
   fun refreshUnavailableIds() {
-    val app = getApplication<Application>()
-    _unavailableIds.value = MediaIndexingWorker.unavailableAssetIds(app)
-    _unavailableReasons.value = MediaIndexingWorker.unavailableAssetReasons(app)
+    val loaded = UnavailableAssetStore.load(getApplication())
+    _unavailableIds.value = loaded.ids
+    _unavailableReasons.value = loaded.reasons
   }
 
   /**
@@ -977,7 +893,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    */
   fun retryUnavailableAssets() {
     val app = getApplication<Application>()
-    MediaIndexingWorker.clearUnavailableIds(app)
+    UnavailableAssetStore.clear(app)
     _unavailableIds.value = emptySet()
     _unavailableReasons.value = emptyMap()
     startIndexing(
@@ -1001,10 +917,59 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isIndexMaintenanceRunning = MutableStateFlow(false)
   val isIndexMaintenanceRunning: StateFlow<Boolean> = _isIndexMaintenanceRunning.asStateFlow()
 
+  private val libraryCountsFlow =
+    combine(_allAssets, _allDocuments, indexedIds, _unavailableIds) { assets, docs, indexed, unavailable ->
+      LibraryCounts(
+        indexedCount = assets.count { it.id in indexed } + docs.count { it.id in indexed },
+        unavailableCount =
+          assets.count { it.id !in indexed && it.id in unavailable } +
+            docs.count { it.id !in indexed && it.id in unavailable },
+        libraryTotal = assets.size + docs.size,
+      )
+    }
+
+  val indexingUiState: StateFlow<IndexingDisplayState> =
+    combine(
+      MediaIndexingCoordinator.progressSnapshot,
+      libraryCountsFlow,
+      _indexingPaused,
+      MediaIndexingCoordinator.isMaintenanceActive,
+      _isIndexMaintenanceRunning,
+    ) { snapshot, counts, paused, gateMaintenance, vmMaintenance ->
+      computeIndexingDisplayState(
+        snapshot = snapshot,
+        indexedCount = counts.indexedCount,
+        unavailableCount = counts.unavailableCount,
+        libraryTotal = counts.libraryTotal,
+        isPaused = paused,
+        isMaintenance = gateMaintenance || vmMaintenance,
+      )
+    }
+      .flowOn(Dispatchers.Default)
+      .stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        IndexingDisplayState(
+          phase = if (_indexingPaused.value) IndexingPhase.PAUSED else IndexingPhase.IDLE,
+          processed = 0,
+          total = 0,
+          failed = 0,
+        ),
+      )
+
+  init {
+    MediaIndexingCoordinator.intentController.syncDesiredRunning(!_indexingPaused.value)
+    viewModelScope.launch {
+      MediaIndexingCoordinator.progressSnapshot
+        .distinctUntilChangedBy { it?.let { snap -> snap.phase to snap.failed } }
+        .collect { refreshUnavailableIds() }
+    }
+  }
+
   /** Re-reads the index catalog (the active index plus the parked ones) with live stats. */
   fun refreshIndexVersions() {
     viewModelScope.launch {
-      val activeItemCount = if (_isIndexReady.value) _indexedIds.value.size else null
+      val activeItemCount = if (isIndexReady.value) indexedIds.value.size else null
       val snapshot = IndexCatalog.read(getApplication<Application>(), activeItemCount)
       _indexVersions.value = snapshot.versions
       _activeIndexVersionId.value = snapshot.activeId
@@ -1044,32 +1009,24 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       _indexExportStatus.value = null
       val app = getApplication<Application>()
       try {
-        // Close all native SqliteVectorStore handles before Android's SQLiteDatabase opens the
-        // live file for VACUUM INTO, so two different SQLite instances never share the WAL -shm
-        // file in the same process. The exclusive lock also holds off a worker that was enqueued
-        // just before the cancellation landed.
         MediaIndexingWorker.cancel(app)
-        MediaIndexingCoordinator.withExclusiveDatabase {
+        MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
           searchJob?.cancelAndJoin()
-          shutdownRetrievalService()
           val result = IndexExporter.exportToUri(app, uri)
-          val (_, identifiers) = openServiceAndReadIdentifiers()
-          _indexedIds.value = identifiers
           _indexExportStatus.value =
             when (result) {
               is IndexExporter.ExportResult.Success -> IndexExportStatus.Success(result.sizeBytes)
               is IndexExporter.ExportResult.Failure -> IndexExportStatus.Failure(result.message)
             }
         }
+        if (ModelStore.modelPathOrNull() != null) {
+          MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
+        }
         startIndexingIfNeeded()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Could not export index", e)
-        MediaIndexingCoordinator.withExclusiveDatabase {
-          val (_, identifiers) = openServiceAndReadIdentifiers()
-          _indexedIds.value = identifiers
-        }
         _indexExportStatus.value =
           IndexExportStatus.Failure("Export failed: ${e.message ?: "unknown error"}")
       } finally {
@@ -1078,19 +1035,16 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** Media IDs used to validate an imported index against the files on this device. */
+  /** Media and document IDs used to partition an imported index against the device library. */
   private data class DeviceLibrary(
-    val mediaIds: Set<String>,
-    val mediaReadable: Boolean,
+    val enabledAssetIds: Set<String>,
+    val allDiskMediaIds: Set<String>?,
+    val existingDocIds: Set<String>,
+    val allFilesGranted: Boolean,
   )
 
-  /**
-   * Re-reads media and documents and updates the screen state, so an imported index can be checked
-   * against what is actually on the device right now. Media is checked against every ID MediaStore
-   * knows, not the enabled folders: an imported index covers folders the user has not switched on
-   * yet, and those records must survive.
-   */
   private suspend fun readDeviceLibrary(): DeviceLibrary {
+    val allFilesGranted = isAllFilesGranted()
     val assets =
       try {
         photoLibraryService.fetchAllAssets()
@@ -1129,29 +1083,25 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       }
       _isDocumentLibraryLoaded.value = true
     }
+    val docIds = documentLoad?.documents?.mapTo(HashSet()) { it.id } ?: emptySet()
+    val enabledIds =
+      buildSet {
+        assets?.forEach { add(it.id) }
+        addAll(docIds)
+      }
+    val mediaReadable = !everyMediaId.isNullOrEmpty() && allFilesGranted
     return DeviceLibrary(
-      mediaIds = everyMediaId?.toHashSet() ?: emptySet(),
-      // An empty read is far more likely to be a failed query than a device with no media, and a
-      // revoked All files grant hides rows without an error. Both must look unreadable, not like
-      // "every file was deleted"; the same guard protects the worker.
-      mediaReadable = !everyMediaId.isNullOrEmpty() && isAllFilesGranted(),
+      enabledAssetIds = enabledIds,
+      allDiskMediaIds = if (mediaReadable) everyMediaId!!.toHashSet() else null,
+      existingDocIds = docIds,
+      allFilesGranted = allFilesGranted,
     )
   }
 
-  /**
-   * Installs the file the user picked as a new index and makes it active.
-   *
-   * The index in use is snapshotted to the versions folder first, so it stays available on the
-   * Index screen. Every database handle is closed before the files are touched, so no stale
-   * SQLite sidecar state can leak from the old index into the new one; the retrieval service is
-   * reopened afterwards and its own view of the imported records is what the user is told about.
-   * Anything the imported index does not cover is indexed in the background.
-   */
   fun importIndexFromUri(uri: Uri) {
     if (_isIndexMaintenanceRunning.value) return
     viewModelScope.launch {
       _isIndexMaintenanceRunning.value = true
-      // A result dialog from an earlier attempt must not read as this one's outcome.
       _indexImportStatus.value = null
       try {
         val app = getApplication<Application>()
@@ -1159,114 +1109,53 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         MediaIndexingWorker.bumpRunToken(app)
         MediaIndexingWorker.cancel(app)
 
+        val library = readDeviceLibrary()
         val importResult =
-          MediaIndexingCoordinator.withExclusiveDatabase {
-            // Close every open database handle before the files are touched.
+          MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
             searchJob?.cancelAndJoin()
-            shutdownRetrievalService()
-            // Preserve the index currently in use before the import replaces it. If that copy
-            // cannot be written, installing the new index would silently destroy the old one.
             val preserved = IndexCatalog.snapshotActive(app)
-            val result =
-              if (preserved) {
-                IndexImporter.importFromUri(app, uri)
-              } else {
-                IndexImporter.ImportResult.Failure(
-                  "Couldn't back up the current index, so the import was cancelled. Try again."
-                )
-              }
-
-            var removedMissingCount = 0
-            if (result is IndexImporter.ImportResult.Success) {
-              // An imported index may have been built on another device (or before files here were
-              // deleted). Read the live library first and drop every record whose file is absent,
-              // before the catalog and the UI count it.
-              val library = readDeviceLibrary()
-              val pruned =
-                IndexImporter.pruneRecordsNotInLibrary(
-                  context = app,
-                  mediaIds = library.mediaIds,
-                  pruneMedia = library.mediaReadable,
-                )
-              removedMissingCount = pruned.removedAssetIds.size
-              if (removedMissingCount > 0) {
-                DocumentIndexMetaStore.remove(app, pruned.removedAssetIds)
-                MediaIndexingWorker.forgetUnavailableIds(app, pruned.removedAssetIds)
-              }
-              IndexCatalog.registerImported(
-                app,
-                itemCount = pruned.itemCount ?: result.itemCount,
-                sizeBytes = pruned.sizeBytes,
+            if (!preserved) {
+              throw IllegalStateException(
+                "Couldn't back up the current index, so the import was cancelled. Try again."
               )
             }
-
-            // Reopen the retrieval service either way: on success it must read the imported
-            // database, on failure the previous one must stay usable.
-            val (service, identifiers) = openServiceAndReadIdentifiers()
-            _indexedIds.value = identifiers
-
-            when (result) {
-              is IndexImporter.ImportResult.Success -> {
-                clearSearch()
-                refreshAssets()
-                refreshIndexVersions()
-                refreshUnavailableIds()
-                if (service == null) {
-                  _indexImportStatus.value =
-                    IndexImportStatus.Failure(
-                      buildString {
-                        append("The index file was installed, but the embedding model isn't ")
-                        append("downloaded yet. Download the model, then import again if search ")
-                        append("stays empty.")
-                        if (removedMissingCount > 0) {
-                          append(
-                            " $removedMissingCount items whose files aren't on this device were " +
-                              "removed."
-                          )
-                        }
-                      }
-                    )
-                } else {
-                  if (identifiers.isNotEmpty()) {
-                    _indexImportStatus.value =
-                      IndexImportStatus.Success(identifiers.size, removedMissingCount)
-                  } else if (removedMissingCount > 0) {
-                    _indexImportStatus.value = IndexImportStatus.Success(0, removedMissingCount)
-                  } else {
-                    _indexImportStatus.value =
-                      IndexImportStatus.Failure(
-                        "The index file was installed, but the app could not read any records " +
-                          "from it. It may have been copied incompletely - send the file again " +
-                          "and import it once more."
-                      )
-                  }
-                }
-              }
-              is IndexImporter.ImportResult.Failure -> {
-                _indexImportStatus.value = IndexImportStatus.Failure(result.message)
-              }
-            }
-            result
+            IndexImporter.importFromUri(
+              context = app,
+              uri = uri,
+              enabledAssetIds = library.enabledAssetIds,
+              allDiskMediaIds = library.allDiskMediaIds,
+              existingDocIds = library.existingDocIds,
+              allFilesGranted = library.allFilesGranted,
+            )
           }
-        if (importResult is IndexImporter.ImportResult.Success) {
-          startIndexing()
+
+        if (ModelStore.modelPathOrNull() != null) {
+          MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
         }
+        clearSearch()
+        refreshAssets()
+        refreshIndexVersions()
+        refreshUnavailableIds()
+        refreshParkedStateNow()
+        _indexImportStatus.value =
+          IndexImportStatus.Success(
+            activeCount = importResult.activeCount,
+            parkedCount = importResult.parkedCount,
+            removedMissingCount = importResult.removedMissingCount,
+          )
+        startIndexing()
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "Could not import the index", e)
         _indexImportStatus.value =
-          IndexImportStatus.Failure("Import failed: ${e.message ?: "unknown error"}")
+          IndexImportStatus.Failure(e.message ?: "Import failed: unknown error")
       } finally {
         _isIndexMaintenanceRunning.value = false
       }
     }
   }
 
-  /**
-   * Switches to a parked index and continues indexing from wherever that index left off. The index
-   * in use right now is snapshotted first, so nothing is lost by switching.
-   */
   fun activateIndexVersion(id: String) {
     if (_isIndexMaintenanceRunning.value) return
     viewModelScope.launch {
@@ -1279,20 +1168,20 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         MediaIndexingWorker.cancel(app)
 
         val switched =
-          MediaIndexingCoordinator.withExclusiveDatabase {
+          MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
             searchJob?.cancelAndJoin()
-            shutdownRetrievalService()
-            val didSwitch = IndexCatalog.activate(app, id)
-            val (_, identifiers) = openServiceAndReadIdentifiers()
-            _indexedIds.value = identifiers
-            didSwitch
+            IndexCatalog.activate(app, id)
           }
 
         if (switched) {
+          if (ModelStore.modelPathOrNull() != null) {
+            MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
+          }
           clearSearch()
           refreshAssets()
           refreshIndexVersions()
           refreshUnavailableIds()
+          refreshParkedStateNow()
           startIndexing(trigger = MediaIndexingWorker.TRIGGER_RESUME)
         } else {
           _indexImportStatus.value =
@@ -1313,7 +1202,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Deletes a parked index. The active index keeps its data. */
   fun deleteIndexVersion(id: String) {
     viewModelScope.launch {
-      IndexCatalog.delete(getApplication<Application>(), id)
+      val app = getApplication<Application>()
+      MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
+        IndexCatalog.delete(app, id)
+      }
       refreshIndexVersions()
     }
   }
@@ -1454,11 +1346,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         _persistedFolderKeys.value = current
 
         val wasWorkerActive = MediaIndexingCoordinator.isWorkerActive
-        // Park/restore before the scanner and the indexing run, so a folder turned back on is
-        // already searchable when Apply completes.
-        val restoredParkedRows = syncFolderRecords(newlyDisabled, newlyEnabled)
-        // The scanner inserts rows for media the walk saw but MediaStore does not know yet (fresh
-        // files in a `.nomedia` folder). It stays asynchronous, so Apply never waits on it.
+        syncFolderRecords(newlyDisabled, newlyEnabled)
         if (newlyEnabled.isNotEmpty()) {
           folderSources.scanForMedia(newlyEnabled)
         }
@@ -1467,17 +1355,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         refreshAssets()
         reloadDocumentLibrary()
         refreshUnavailableIds()
-        if (restoredParkedRows) {
-          MediaIndexingCoordinator.withExclusiveDatabase {
-            val (_, identifiers) = openServiceAndReadIdentifiers()
-            _indexedIds.value = identifiers
-          }
+        if (ModelStore.modelPathOrNull() != null) {
+          MediaIndexingCoordinator.withVectorStore(getApplication()) { it.loadFromDatabase() }
         }
         if (newlyEnabled.isNotEmpty() || (wasWorkerActive && newlyDisabled.isNotEmpty())) {
           startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)
         }
         refreshParkedStateNow()
-        // Only acknowledge after everything above succeeded; doing this in `finally` hid failures.
         onApplied()
       } catch (e: CancellationException) {
         throw e
@@ -1490,59 +1374,38 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /**
-   * Parks the rows of folders being switched off and restores the rows of folders being switched
-   * on, in one exclusive pass.
-   *
-   * Both directions go through the native store, so the worker is stopped first; otherwise the
-   * exclusive database lock would queue behind a whole indexing run.
-   */
   private suspend fun syncFolderRecords(
     disabledKeys: Set<String>,
     enabledKeys: Set<String>,
   ): Boolean {
     if (disabledKeys.isEmpty() && enabledKeys.isEmpty()) return false
-    var restoredAny = false
+    var changedAny = false
     val app = getApplication<Application>()
     MediaIndexingWorker.cancel(app)
-    // A cancelled run may still be winding down; its bookkeeping must not overwrite this change.
     MediaIndexingWorker.bumpRunToken(app)
-    MediaIndexingCoordinator.withExclusiveDatabase {
+    MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
       searchJob?.cancelAndJoin()
-      // Both reads see a folder that is already switched off, which normal enumeration skips.
       val disabledAssetIds = assetIdsInFolders(disabledKeys)
       val enabledAssetIds = assetIdsInFolders(enabledKeys)
-      if (disabledAssetIds.isEmpty() && enabledAssetIds.isEmpty()) return@withExclusiveDatabase
-      // awaitRetrievalService() opens the store on demand. Using the nullable field would skip the
-      // change when the service had not been created yet, leaving the folder's rows searchable.
-      val service = awaitRetrievalService()
-      if (service == null && ModelStore.modelPathOrNull() != null) {
-        throw IllegalStateException(
-          "The search index could not be opened; the folder embeddings were left in place"
-        )
+      if (disabledAssetIds.isEmpty() && enabledAssetIds.isEmpty()) return@withExclusiveRawSqlite
+      val liveDbFile = File(ModelProvider.databasePath(app))
+      val versionId = IndexCatalog.activeVersionId(app)
+      if (disabledAssetIds.isNotEmpty() && liveDbFile.exists()) {
+        val parkedDbFile = IndexSidecars.parkedDbFile(app, versionId)
+        val parked = ParkedRecordStore.parkFromDbFile(liveDbFile, parkedDbFile, disabledAssetIds)
+        if (parked > 0) changedAny = true
+        Log.d(TAG, "Parked $parked record(s) for ${disabledKeys.size} folder(s)")
       }
-      if (service != null) service.loadFromDatabase()
-      if (disabledAssetIds.isNotEmpty()) {
-        if (service != null) {
-          val parked = service.parkRecordsForAssets(disabledAssetIds)
-          Log.d(TAG, "Parked $parked record(s) for ${disabledKeys.size} folder(s)")
-        } else {
-          // Without the model the native store cannot open, so nothing can be parked: delete the
-          // rows directly, exactly like the old folder-removal path.
-          val removed = IndexCatalog.deleteRecordsForAssets(app, disabledAssetIds)
-          DocumentIndexMetaStore.remove(app, disabledAssetIds)
-          MediaIndexingWorker.forgetUnavailableIds(app, disabledAssetIds)
-          if (removed > 0) _indexedIds.update { it - disabledAssetIds }
-          Log.d(TAG, "Removed $removed record(s) for ${disabledKeys.size} folder(s)")
+      if (enabledAssetIds.isNotEmpty()) {
+        val recordIds = ParkedRecordStore.recordIdsFor(app, enabledAssetIds, versionId)
+        if (recordIds.isNotEmpty()) {
+          val restored = ParkedRecordStore.restore(app, liveDbFile, recordIds, versionId)
+          if (restored > 0) changedAny = true
+          Log.d(TAG, "Restored $restored parked record(s) for ${enabledKeys.size} folder(s)")
         }
       }
-      if (service != null && enabledAssetIds.isNotEmpty()) {
-        val restored = service.restoreParkedRecords(enabledAssetIds)
-        restoredAny = restored > 0
-        Log.d(TAG, "Restored $restored parked record(s) for ${enabledKeys.size} folder(s)")
-      }
     }
-    return restoredAny
+    return changedAny
   }
 
   /** Media plus document IDs that live directly in [folderKeys]. */
@@ -1569,7 +1432,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun pruneParkedEmbeddings(onPruned: () -> Unit = {}) {
     viewModelScope.launch {
       try {
-        ParkedRecordStore.clear(getApplication<Application>())
+        val app = getApplication<Application>()
+        MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
+          ParkedRecordStore.clear(app)
+        }
         _hasParkedRecords.value = false
         onPruned()
       } catch (e: CancellationException) {
@@ -1718,7 +1584,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * Returns false when the document has no vectors yet; a short message explains why.
    */
   fun searchSimilarDocument(document: DocumentAsset): Boolean {
-    if (document.id !in _indexedIds.value) {
+    if (document.id !in indexedIds.value) {
       Toast.makeText(getApplication(), "Not indexed yet", Toast.LENGTH_SHORT).show()
       return false
     }
@@ -1756,7 +1622,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         continue
       }
       val document = documents[id] ?: resultDocuments[id]?.document ?: continue
-      if (document.id !in _indexedIds.value) {
+      if (document.id !in indexedIds.value) {
         skippedDocuments++
         continue
       }
@@ -2084,8 +1950,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             delay(SEARCH_DEBOUNCE_MS)
           }
           if (!isActive) return@launch
-          val service = awaitRetrievalService()
-          if (service == null) {
+          if (ModelStore.modelPathOrNull() == null) {
             Log.w(TAG, "Search model is unavailable")
             if (generation == searchGeneration) {
               _searchState.value =
@@ -2093,43 +1958,46 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             }
             return@launch
           }
-          val input = buildQueryInput(query, attachments, service)
-          if (generation != searchGeneration) return@launch
-          // The embed + store scan is blocking, so a cancelled search can't be interrupted.
-          // Serialize queries and re-check the generation inside the lock: stale queries queued
-          // behind a running one bail out instead of running one after another.
-          searchMutex.withLock {
-            if (generation != searchGeneration) return@launch
-            val textParts =
-              buildList {
-                if (input.typedText.isNotEmpty()) add(EmbedPart.Text(input.typedText))
-                if (input.attachedText.isNotEmpty()) add(EmbedPart.Text(input.attachedText))
-              }
-            val kinds = activeRetrievalKinds()
-            val results =
-              try {
-                // Tell background embedding to yield while this query needs the shared engine.
-                MediaIndexingCoordinator.isForegroundQueryActive = true
-                when {
-                  input.storedEmbedding != null ->
-                    service.retrieveByEmbedding(input.storedEmbedding, limit = 1000, kinds = kinds)
-                  textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
-                  input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
-                    service.retrieveEntities(input.typedText, limit = 1000, kinds = kinds)
-                  else ->
-                    service.retrieveEntities(
-                      parts = textParts + input.mediaParts,
-                      excludeIds = emptySet(),
-                      limit = 1000,
-                      kinds = kinds,
-                    )
+          val results =
+            MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+              service.loadFromDatabase()
+              val input = buildQueryInput(query, attachments, service)
+              if (generation != searchGeneration) return@withVectorStore null
+              // The embed + store scan is blocking, so a cancelled search can't be interrupted.
+              // Serialize queries and re-check the generation inside the lock: stale queries queued
+              // behind a running one bail out instead of running one after another.
+              searchMutex.withLock {
+                if (generation != searchGeneration) return@withVectorStore null
+                val textParts =
+                  buildList {
+                    if (input.typedText.isNotEmpty()) add(EmbedPart.Text(input.typedText))
+                    if (input.attachedText.isNotEmpty()) add(EmbedPart.Text(input.attachedText))
+                  }
+                val kinds = activeRetrievalKinds()
+                try {
+                  // Tell background embedding to yield while this query needs the shared engine.
+                  MediaIndexingCoordinator.isForegroundQueryActive = true
+                  when {
+                    input.storedEmbedding != null ->
+                      service.retrieveByEmbedding(input.storedEmbedding, limit = 1000, kinds = kinds)
+                    textParts.isEmpty() && input.mediaParts.isEmpty() -> emptyList()
+                    input.mediaParts.isEmpty() && input.attachedText.isEmpty() ->
+                      service.retrieveEntities(input.typedText, limit = 1000, kinds = kinds)
+                    else ->
+                      service.retrieveEntities(
+                        parts = textParts + input.mediaParts,
+                        excludeIds = emptySet(),
+                        limit = 1000,
+                        kinds = kinds,
+                      )
+                  }
+                } finally {
+                  MediaIndexingCoordinator.isForegroundQueryActive = false
                 }
-              } finally {
-                MediaIndexingCoordinator.isForegroundQueryActive = false
               }
-            if (generation != searchGeneration) return@launch
-            updateSearchResults(results)
-          }
+            } ?: return@launch
+          if (generation != searchGeneration) return@launch
+          updateSearchResults(results)
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
@@ -2470,9 +2338,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     cameraSearchJob =
       viewModelScope.launch {
         try {
+          if (ModelStore.modelPathOrNull() == null) return@launch
           val imageData = ImageUtils.encodeTga(bitmap)
-          val service = awaitRetrievalService() ?: return@launch
-          val results = service.retrieveEntities(imageData, limit = 100)
+          val results =
+            MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+              service.loadFromDatabase()
+              service.retrieveEntities(imageData, limit = 100)
+            }
           val assetMap = currentAssetMap()
           val matched =
             withContext(Dispatchers.Default) {
@@ -2610,26 +2482,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         _allDocuments.update { assets -> assets.filterNot { it.id in documentIds } }
         val removedIds = mediaIds + documentIds
         if (removedIds.isNotEmpty()) {
-          // Hold the same lock the worker uses so a cancelled run cannot insert a row after the
-          // deletion pass has swept these items.
-          val removed =
-            MediaIndexingCoordinator.withExclusiveDatabase {
-              val service = awaitRetrievalService()
-              if (service != null) {
-                // Re-read the store first so rows added since the last sync are removed too.
-                service.loadFromDatabase()
-                service.deleteRecordsForAssets(removedIds)
-              } else if (ModelStore.modelPathOrNull() == null) {
-                // Removing items must not depend on the embedding model being downloaded.
-                IndexCatalog.deleteRecordsForAssets(app, removedIds)
-              } else {
-                0
-              }
+          if (ModelStore.modelPathOrNull() != null) {
+            MediaIndexingCoordinator.withVectorStore(app) { service ->
+              service.loadFromDatabase()
+              service.deleteRecordsForAssets(removedIds)
             }
-          if (removed > 0) {
-            _indexedIds.update { it - removedIds }
+          } else {
+            MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
+              IndexCatalog.deleteRecordsForAssets(app, removedIds)
+            }
           }
-          MediaIndexingWorker.forgetUnavailableIds(app, removedIds)
+          UnavailableAssetStore.remove(app, removedIds)
           refreshUnavailableIds()
         }
         reloadDocumentLibrary()
@@ -2643,18 +2506,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   /** Loads the stored embedding for a record (for the vector details dialog). */
-  suspend fun fetchRecordEmbedding(id: String): SemanticRetrievalResult? =
-    awaitRetrievalService()?.fetchRecord(id)
+  suspend fun fetchRecordEmbedding(id: String): SemanticRetrievalResult? {
+    if (ModelStore.modelPathOrNull() == null) return null
+    return MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+      service.loadFromDatabase()
+      service.fetchRecord(id)
+    }
+  }
 
   override fun onCleared() {
     ++voiceSearchGeneration
     recordingCompletionJob?.cancel()
     audioClipRecorder.cancel()
     _searchAttachments.value.forEach(::deleteCachedCameraCapture)
-    // MakeService always creates a new instance, so finishing the activity used to leave one open
-    // database handle (and eventually a full in-memory index) behind per recreation.
-    retrievalService?.let { ModelProvider.releaseService(it) }
-    retrievalService = null
+    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+      MediaIndexingCoordinator.closeVectorStore()
+    }
     super.onCleared()
   }
 }
@@ -2662,10 +2529,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 /** Outcome of an index file import, surfaced to the UI. */
 sealed interface IndexImportStatus {
   /**
-   * The imported database replaced the current index; [itemCount] items are searchable and
-   * [removedMissingCount] entries for files that are not on this device were dropped.
+   * The imported database replaced the current index; [activeCount] items are active,
+   * [parkedCount] items are parked for disabled folders, and [removedMissingCount] entries for
+   * files that are not on this device were dropped.
    */
-  data class Success(val itemCount: Int, val removedMissingCount: Int = 0) : IndexImportStatus
+  data class Success(
+    val activeCount: Int,
+    val parkedCount: Int = 0,
+    val removedMissingCount: Int = 0,
+  ) : IndexImportStatus
 
   /** Nothing was changed; [message] explains why. */
   data class Failure(val message: String) : IndexImportStatus

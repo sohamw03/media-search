@@ -1,33 +1,23 @@
 package com.sohamw03.mediasearch.retrieval
 
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteStatement
 import android.util.Log
+import com.sohamw03.mediasearch.data.IndexCatalog
+import com.sohamw03.mediasearch.data.IndexSidecars
 import com.sohamw03.mediasearch.data.recordBaseAssetId
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val TAG = "ParkedRecordStore"
-
-/** Sidecar file beside the active index; excluded from backup along with the rest of `index/`. */
-private const val FILE_NAME = "parked_records.db"
-
 private const val TABLE = "rag_vector_store"
-
-/** Rows copied per transaction while parking or restoring. */
 private const val BATCH_SIZE = 400
 
-/**
- * Embeddings for folders that are switched off, copied row-for-row from the active store.
- *
- * The file uses the active index's `rag_vector_store` columns, but it is a separate database: the
- * worker's reconcile, `loadFromDatabase` and search never open it. Rows are moved with SQL rather
- * than rebuilt from records because MediaPipe rejects a record with no content parts.
- */
 internal object ParkedRecordStore {
 
-  /** Same columns as MediaPipe's active table, so a raw row copy needs no translation. */
   private const val CREATE_TABLE =
     """
     CREATE TABLE IF NOT EXISTS $TABLE (
@@ -43,135 +33,109 @@ internal object ParkedRecordStore {
     )
     """
 
-  /** `INSERT OR REPLACE` needs record_id to be unique; repeated Off->On->Off cycles then merge. */
   private const val CREATE_INDEX =
     "CREATE UNIQUE INDEX IF NOT EXISTS parked_record_id ON $TABLE(record_id)"
 
-  private fun databaseFile(context: Context): File = File(context.filesDir, "index/$FILE_NAME")
-
-  /**
-   * Copies [recordIds] verbatim from [activeDatabase] into the parked store and returns how many
-   * rows were copied. The caller removes them from the active index only after this succeeds.
-   */
   suspend fun park(
     context: Context,
     activeDatabase: File,
     recordIds: Collection<String>,
+    versionId: String = IndexCatalog.activeVersionId(context),
   ): Int =
     withContext(Dispatchers.IO) {
       if (recordIds.isEmpty() || !activeDatabase.exists()) return@withContext 0
-      val db = open(context)
-      var copied = 0
+      val parkedFile = IndexSidecars.parkedDbFile(context, versionId)
+      val sourceDb =
+        SQLiteDatabase.openDatabase(
+          activeDatabase.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READONLY,
+        )
+      val destDb = openFile(parkedFile)
       try {
-        db.execSQL("ATTACH DATABASE ? AS active", arrayOf(activeDatabase.absolutePath))
-        try {
-          // Copy whatever columns the active store actually has, so a schema difference only
-          // limits the copy instead of failing it.
-          val columns = columnsOf(db, "active")
-          if (columns.isNotEmpty()) {
-            for (batch in recordIds.chunked(BATCH_SIZE)) {
-              db.beginTransaction()
-              try {
-                val placeholders = batch.joinToString(",") { "?" }
-                db.execSQL(
-                  "INSERT OR REPLACE INTO main.$TABLE ($columns) " +
-                    "SELECT $columns FROM active.$TABLE WHERE record_id IN ($placeholders)",
-                  batch.toTypedArray(),
-                )
-                copied += changedRows(db)
-                db.setTransactionSuccessful()
-              } finally {
-                db.endTransaction()
-              }
-            }
-          }
-        } finally {
-          db.execSQL("DETACH DATABASE active")
-        }
+        copyRecords(sourceDb, destDb, recordIds.distinct())
       } finally {
-        db.close()
+        checkpointAndClose(destDb)
+        sourceDb.close()
       }
-      copied
     }
 
-  /**
-   * Copies [recordIds] verbatim back into [activeDatabase] and drops them from the parked store,
-   * active insert before sidecar delete, and returns how many rows were copied.
-   */
+  suspend fun parkFromDbFile(
+    liveDbFile: File,
+    parkedDbFile: File,
+    assetIds: Set<String>,
+  ): Int =
+    withContext(Dispatchers.IO) {
+      if (assetIds.isEmpty() || !liveDbFile.exists()) return@withContext 0
+      val liveDb =
+        SQLiteDatabase.openDatabase(
+          liveDbFile.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READWRITE,
+        )
+      val parkedDb = openFile(parkedDbFile)
+      try {
+        val matchingRecordIds = mutableListOf<String>()
+        liveDb.rawQuery("SELECT record_id FROM $TABLE", null).use { cursor ->
+          while (cursor.moveToNext()) {
+            val recordId = cursor.getString(0) ?: continue
+            if (recordBaseAssetId(recordId) in assetIds) matchingRecordIds += recordId
+          }
+        }
+        if (matchingRecordIds.isEmpty()) return@withContext 0
+        val copied = copyRecords(liveDb, parkedDb, matchingRecordIds)
+        deleteInBatches(liveDb, matchingRecordIds)
+        copied
+      } finally {
+        checkpointAndClose(parkedDb)
+        checkpointAndClose(liveDb)
+      }
+    }
+
   suspend fun restore(
     context: Context,
     activeDatabase: File,
     recordIds: Collection<String>,
+    versionId: String = IndexCatalog.activeVersionId(context),
   ): Int =
     withContext(Dispatchers.IO) {
-      if (recordIds.isEmpty() || !databaseFile(context).exists()) return@withContext 0
+      val parkedFile = IndexSidecars.parkedDbFile(context, versionId)
+      if (recordIds.isEmpty() || !parkedFile.exists()) return@withContext 0
+      val uniqueIds = recordIds.distinct()
       activeDatabase.parentFile?.mkdirs()
-      val db =
+      val activeDb =
         SQLiteDatabase.openDatabase(
           activeDatabase.absolutePath,
           null,
           SQLiteDatabase.CREATE_IF_NECESSARY or SQLiteDatabase.OPEN_READWRITE,
         )
-      var copied = 0
+      val parkedDb = openFile(parkedFile)
       try {
-        // A store that was never opened has no table yet; the DDL is a no-op on an existing one.
-        db.execSQL(CREATE_TABLE)
-        db.execSQL("ATTACH DATABASE ? AS parked", arrayOf(databaseFile(context).absolutePath))
-        try {
-          // The active table defines the columns to write; park copied the same set into the
-          // sidecar, so both sides line up even if the store schema differs from our DDL.
-          val columns = columnsOf(db, "main")
-          if (columns.isEmpty()) {
-            throw IllegalStateException("The active vector store has no writable columns")
-          }
-          for (batch in recordIds.chunked(BATCH_SIZE)) {
-            db.beginTransaction()
-            try {
-              val placeholders = batch.joinToString(",") { "?" }
-              db.execSQL(
-                "DELETE FROM main.$TABLE WHERE record_id IN ($placeholders)",
-                batch.toTypedArray(),
-              )
-              db.execSQL(
-                "INSERT OR REPLACE INTO main.$TABLE ($columns) " +
-                  "SELECT $columns FROM parked.$TABLE WHERE record_id IN ($placeholders)",
-                batch.toTypedArray(),
-              )
-              copied += changedRows(db)
-              db.setTransactionSuccessful()
-            } finally {
-              db.endTransaction()
-            }
-          }
-          val restoredIds = HashSet<String>(recordIds.size)
-          for (batch in recordIds.chunked(BATCH_SIZE)) {
-            val placeholders = batch.joinToString(",") { "?" }
-            db.rawQuery(
-                "SELECT record_id FROM main.$TABLE WHERE record_id IN ($placeholders)",
-                batch.toTypedArray(),
-              )
-              .use { cursor ->
-                while (cursor.moveToNext()) cursor.getString(0)?.let(restoredIds::add)
-              }
-          }
-          val missing = recordIds.toSet() - restoredIds
-          if (missing.isNotEmpty()) {
-            throw IllegalStateException("${missing.size} parked record(s) did not reach the index")
-          }
-          for (batch in recordIds.chunked(BATCH_SIZE)) {
-            val placeholders = batch.joinToString(",") { "?" }
-            db.execSQL(
-              "DELETE FROM parked.$TABLE WHERE record_id IN ($placeholders)",
+        activeDb.execSQL(CREATE_TABLE)
+        deleteInBatches(activeDb, uniqueIds)
+        val copied = copyRecords(parkedDb, activeDb, uniqueIds)
+        val restoredIds = HashSet<String>(uniqueIds.size)
+        for (batch in uniqueIds.chunked(BATCH_SIZE)) {
+          val placeholders = batch.joinToString(",") { "?" }
+          activeDb
+            .rawQuery(
+              "SELECT record_id FROM $TABLE WHERE record_id IN ($placeholders)",
               batch.toTypedArray(),
             )
-          }
-        } finally {
-          db.execSQL("DETACH DATABASE parked")
+            .use { cursor ->
+              while (cursor.moveToNext()) cursor.getString(0)?.let(restoredIds::add)
+            }
         }
+        val missing = uniqueIds.toSet() - restoredIds
+        if (missing.isNotEmpty()) {
+          throw IllegalStateException("${missing.size} parked record(s) did not reach the index")
+        }
+        deleteInBatches(parkedDb, uniqueIds)
+        copied
       } finally {
-        db.close()
+        checkpointAndClose(parkedDb)
+        checkpointAndClose(activeDb)
       }
-      copied
     }
 
   suspend fun activeRecordIdsFor(
@@ -182,37 +146,18 @@ internal object ParkedRecordStore {
   ): List<String> =
     withContext(Dispatchers.IO) {
       if (assetIds.isEmpty() || !activeDatabase.exists()) return@withContext emptyList()
-      val db = open(context)
+      val db =
+        SQLiteDatabase.openDatabase(
+          activeDatabase.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READONLY,
+        )
       val ids = mutableListOf<String>()
       try {
-        db.execSQL("ATTACH DATABASE ? AS active", arrayOf(activeDatabase.absolutePath))
-        try {
-          val query =
-            if (topLevelOnly) "SELECT record_id FROM active.$TABLE WHERE parent_id IS NULL"
-            else "SELECT record_id FROM active.$TABLE"
-          db.rawQuery(query, null).use { cursor ->
-            while (cursor.moveToNext()) {
-              val recordId = cursor.getString(0) ?: continue
-              if (recordBaseAssetId(recordId) in assetIds) ids += recordId
-            }
-          }
-        } finally {
-          db.execSQL("DETACH DATABASE active")
-        }
-      } finally {
-        db.close()
-      }
-      ids
-    }
-
-  /** Raw record IDs parked for the given base asset IDs, ready to be restored. */
-  suspend fun recordIdsFor(context: Context, assetIds: Set<String>): List<String> =
-    withContext(Dispatchers.IO) {
-      if (assetIds.isEmpty() || !databaseFile(context).exists()) return@withContext emptyList()
-      val db = open(context)
-      val ids = mutableListOf<String>()
-      try {
-        db.rawQuery("SELECT record_id FROM $TABLE", null).use { cursor ->
+        val query =
+          if (topLevelOnly) "SELECT record_id FROM $TABLE WHERE parent_id IS NULL"
+          else "SELECT record_id FROM $TABLE"
+        db.rawQuery(query, null).use { cursor ->
           while (cursor.moveToNext()) {
             val recordId = cursor.getString(0) ?: continue
             if (recordBaseAssetId(recordId) in assetIds) ids += recordId
@@ -224,10 +169,35 @@ internal object ParkedRecordStore {
       ids
     }
 
-  /** Deletes every parked row by removing the file, so the space is reclaimed too. */
-  suspend fun clear(context: Context): Unit =
+  suspend fun recordIdsFor(
+    context: Context,
+    assetIds: Set<String>,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ): List<String> =
     withContext(Dispatchers.IO) {
-      val file = databaseFile(context)
+      val parkedFile = IndexSidecars.parkedDbFile(context, versionId)
+      if (assetIds.isEmpty() || !parkedFile.exists()) return@withContext emptyList()
+      val db = openFile(parkedFile)
+      val ids = mutableListOf<String>()
+      try {
+        db.rawQuery("SELECT record_id FROM $TABLE", null).use { cursor ->
+          while (cursor.moveToNext()) {
+            val recordId = cursor.getString(0) ?: continue
+            if (recordBaseAssetId(recordId) in assetIds) ids += recordId
+          }
+        }
+      } finally {
+        checkpointAndClose(db)
+      }
+      ids
+    }
+
+  suspend fun clear(
+    context: Context,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ): Unit =
+    withContext(Dispatchers.IO) {
+      val file = IndexSidecars.parkedDbFile(context, versionId)
       if (!file.exists()) return@withContext
       var allDeleted = true
       for (suffix in listOf("", "-wal", "-shm", "-journal")) {
@@ -237,19 +207,19 @@ internal object ParkedRecordStore {
       if (!allDeleted) Log.w(TAG, "Could not delete every part of the parked record store")
     }
 
-  /**
-   * Whether any rows are parked. A corrupt sidecar reports true so the prune action stays
-   * available to remove it.
-   */
-  suspend fun hasRecords(context: Context): Boolean =
+  suspend fun hasRecords(
+    context: Context,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ): Boolean =
     withContext(Dispatchers.IO) {
-      if (!databaseFile(context).exists()) return@withContext false
+      val parkedFile = IndexSidecars.parkedDbFile(context, versionId)
+      if (!parkedFile.exists()) return@withContext false
       try {
-        val db = open(context)
+        val db = openFile(parkedFile)
         try {
           db.rawQuery("SELECT 1 FROM $TABLE LIMIT 1", null).use { it.moveToFirst() }
         } finally {
-          db.close()
+          checkpointAndClose(db)
         }
       } catch (t: Throwable) {
         Log.w(TAG, "Could not read the parked record store", t)
@@ -257,12 +227,15 @@ internal object ParkedRecordStore {
       }
     }
 
-  /** Base asset IDs of every parked row; empty when nothing has been parked. */
-  suspend fun parkedAssetIds(context: Context): Set<String> =
+  suspend fun parkedAssetIds(
+    context: Context,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ): Set<String> =
     withContext(Dispatchers.IO) {
-      if (!databaseFile(context).exists()) return@withContext emptySet()
+      val parkedFile = IndexSidecars.parkedDbFile(context, versionId)
+      if (!parkedFile.exists()) return@withContext emptySet()
       try {
-        val db = open(context)
+        val db = openFile(parkedFile)
         try {
           val ids = mutableSetOf<String>()
           db.rawQuery("SELECT record_id FROM $TABLE", null).use { cursor ->
@@ -272,17 +245,20 @@ internal object ParkedRecordStore {
           }
           ids
         } finally {
-          db.close()
+          checkpointAndClose(db)
         }
       } catch (t: Throwable) {
-        // A broken sidecar must not fail an indexing run; the prune action can still remove it.
         Log.w(TAG, "Could not read parked asset IDs", t)
         emptySet()
       }
     }
 
-  private fun open(context: Context): SQLiteDatabase {
-    val file = databaseFile(context)
+  suspend fun parkedAssetCount(
+    context: Context,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ): Int = parkedAssetIds(context, versionId).size
+
+  private fun openFile(file: File): SQLiteDatabase {
     file.parentFile?.mkdirs()
     val db =
       SQLiteDatabase.openDatabase(
@@ -295,26 +271,102 @@ internal object ParkedRecordStore {
     return db
   }
 
-  /** Rows affected by the statement just executed, for an accurate park/restore count. */
-  private fun changedRows(db: SQLiteDatabase): Int =
-    db.rawQuery("SELECT changes()", null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+  private fun copyRecords(
+    sourceDb: SQLiteDatabase,
+    destDb: SQLiteDatabase,
+    recordIds: List<String>,
+  ): Int {
+    val sourceCols = columnsOf(sourceDb)
+    val destCols = columnsOf(destDb).toSet()
+    val commonCols = sourceCols.filter { it in destCols }
+    if (commonCols.isEmpty()) return 0
 
-  /**
-   * Quoted data columns of the store table in [schema], without the auto-assigned rowid; empty
-   * when the table does not exist yet.
-   */
-  private fun columnsOf(db: SQLiteDatabase, schema: String): String {
+    val quotedCols = commonCols.joinToString(", ") { "\"$it\"" }
+    val valuePlaceholders = commonCols.joinToString(", ") { "?" }
+    val stmt =
+      destDb.compileStatement(
+        "INSERT OR REPLACE INTO $TABLE ($quotedCols) VALUES ($valuePlaceholders)"
+      )
+    var copied = 0
+    try {
+      for (batch in recordIds.chunked(BATCH_SIZE)) {
+        val inPlaceholders = batch.joinToString(",") { "?" }
+        destDb.beginTransaction()
+        try {
+          sourceDb
+            .rawQuery(
+              "SELECT $quotedCols FROM $TABLE WHERE record_id IN ($inPlaceholders)",
+              batch.toTypedArray(),
+            )
+            .use { cursor ->
+              while (cursor.moveToNext()) {
+                bindRow(stmt, cursor, commonCols.size)
+                stmt.executeInsert()
+                copied++
+              }
+            }
+          destDb.setTransactionSuccessful()
+        } finally {
+          destDb.endTransaction()
+        }
+      }
+    } finally {
+      stmt.close()
+    }
+    return copied
+  }
+
+  private fun bindRow(stmt: SQLiteStatement, cursor: Cursor, columnCount: Int) {
+    stmt.clearBindings()
+    for (i in 0 until columnCount) {
+      val bindIdx = i + 1
+      when (cursor.getType(i)) {
+        Cursor.FIELD_TYPE_NULL -> stmt.bindNull(bindIdx)
+        Cursor.FIELD_TYPE_INTEGER -> stmt.bindLong(bindIdx, cursor.getLong(i))
+        Cursor.FIELD_TYPE_FLOAT -> stmt.bindDouble(bindIdx, cursor.getDouble(i))
+        Cursor.FIELD_TYPE_STRING -> stmt.bindString(bindIdx, cursor.getString(i))
+        Cursor.FIELD_TYPE_BLOB -> stmt.bindBlob(bindIdx, cursor.getBlob(i))
+        else -> stmt.bindNull(bindIdx)
+      }
+    }
+  }
+
+  private fun deleteInBatches(db: SQLiteDatabase, recordIds: List<String>) {
+    if (recordIds.isEmpty()) return
+    for (batch in recordIds.chunked(BATCH_SIZE)) {
+      db.beginTransaction()
+      try {
+        val placeholders = batch.joinToString(",") { "?" }
+        db.delete(TABLE, "record_id IN ($placeholders)", batch.toTypedArray())
+        db.setTransactionSuccessful()
+      } finally {
+        db.endTransaction()
+      }
+    }
+  }
+
+  private fun checkpointAndClose(db: SQLiteDatabase) {
+    try {
+      if (!db.isReadOnly) {
+        db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+      }
+    } catch (_: Throwable) {} finally {
+      db.close()
+    }
+  }
+
+  private fun columnsOf(db: SQLiteDatabase): List<String> {
     val columns = mutableListOf<String>()
-    db.rawQuery("PRAGMA $schema.table_info($TABLE)", null).use { cursor ->
+    db.rawQuery("PRAGMA table_info($TABLE)", null).use { cursor ->
       val nameIndex = cursor.getColumnIndex("name")
       val pkIndex = cursor.getColumnIndex("pk")
-      if (nameIndex < 0) return ""
+      if (nameIndex < 0) return emptyList()
       while (cursor.moveToNext()) {
         if (pkIndex >= 0 && cursor.getInt(pkIndex) == 1) continue
         val name = cursor.getString(nameIndex)
-        if (!name.isNullOrBlank()) columns += "\"$name\""
+        if (!name.isNullOrBlank()) columns += name
       }
     }
-    return columns.joinToString(", ")
+    return columns
   }
 }

@@ -8,6 +8,7 @@ import android.os.Process
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
@@ -17,22 +18,24 @@ import androidx.work.workDataOf
 import com.sohamw03.mediasearch.R
 import com.sohamw03.mediasearch.common.isAllFilesGranted
 import com.sohamw03.mediasearch.data.Accelerator
+import com.sohamw03.mediasearch.data.AppPreferences
+import com.sohamw03.mediasearch.data.IndexCatalog
+import com.sohamw03.mediasearch.data.UnavailableAssetStore
 import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentIndexMeta
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
-import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.DocumentLoadResult
 import com.sohamw03.mediasearch.documents.DocumentTextExtractor
+import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.ParkedRecordStore
-import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
 import com.sohamw03.mediasearch.sources.SourceMigration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -40,7 +43,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 data class IndexingProgressUpdate(
   val processedCount: Int = 0,
@@ -49,10 +51,6 @@ data class IndexingProgressUpdate(
   val isInitializing: Boolean = false,
 )
 
-/**
- * Background [CoroutineWorker] that embeds and indexes the device photo library into the vector
- * store, running as a foreground service via [WorkManager].
- */
 class MediaIndexingWorker
 @JvmOverloads
 constructor(
@@ -66,8 +64,6 @@ constructor(
 
   private val notificationId: Int = params.id.hashCode()
 
-  // Per-run bookkeeping, used to persist the "could not index" list and edit-detection metadata
-  // even when the run is interrupted (paused) or throws.
   private var runReachedLibrary = false
   private val runFailedIds = linkedSetOf<String>()
   private val runFailedReasons = linkedMapOf<String, String>()
@@ -75,19 +71,9 @@ constructor(
   private var runPreviouslyUnavailable: Set<String> = emptySet()
   private val runDocumentMetaUpdates = LinkedHashMap<String, DocumentIndexMeta>()
   private val runMediaFingerprintUpdates = LinkedHashMap<String, String>()
-
-  /**
-   * Baselines (media fingerprints or document meta) to drop for items whose attempt failed. They
-   * are applied even when the run is superseded, so a failed edit cannot keep looking indexed.
-   */
   private val runBaselineRemovals = linkedSetOf<String>()
   private var runCompleted = false
   private var runCompleteFingerprints: Map<String, String>? = null
-
-  /**
-   * Identifies the enqueue this run belongs to. Retry/rebuild bump the persisted token; a
-   * cancelled older run must not write its failure list back after that clear.
-   */
   private var runToken = 0L
 
   init {
@@ -107,6 +93,9 @@ constructor(
     notificationManager.createNotificationChannel(foregroundChannel)
   }
 
+  private fun shouldYieldOrStop(generation: Long): Boolean =
+    isStopped || MediaIndexingCoordinator.intentController.shouldStop(generation)
+
   override suspend fun doWork(): Result =
     withContext(ioDispatcher) {
       try {
@@ -121,43 +110,37 @@ constructor(
       }
       runToken = inputData.getLong(KEY_RUN_TOKEN, 0L)
 
-      // Promote to the foreground immediately, before creating the embedder or scanning the
-      // library. WorkManager starts the foreground service with startForegroundService(); on
-      // Android 12+ that call is denied when it happens from the background. Doing it here keeps
-      // the first promotion inside the window where the user just started indexing from the app,
-      // and gives the notification something to show while the model and library load.
-      val foregroundStarted =
-        safeSetForeground(
-          createForegroundInfo(processedCount = 0, totalCount = 0, isInitializing = true)
-        )
-      if (!foregroundStarted && !MediaIndexingCoordinator.isScreenVisible) {
-        Log.e(TAG, "Cannot promote indexing to the foreground from the background; stopping")
-        return@withContext Result.failure()
+      val myGeneration = MediaIndexingCoordinator.intentController.currentGeneration()
+      if (myGeneration == 0L && !AppPreferences.indexingPaused(applicationContext)) {
+        MediaIndexingCoordinator.intentController.syncDesiredRunning(true)
       }
 
-      val dbPath = ModelProvider.databasePath(applicationContext)
+      val initialSnapshot =
+        IndexingProgressSnapshot(
+          phase = IndexingPhase.PREPARING,
+          runGeneration = myGeneration,
+          processed = 0,
+          total = 0,
+          failed = 0,
+          isInitializing = true,
+        )
+      MediaIndexingCoordinator.publishSnapshot(initialSnapshot)
+      setProgress(snapshotToWorkData(initialSnapshot, emptyList()))
+
+      val foregroundStarted = safeSetForeground(createForegroundInfo(initialSnapshot))
+      if (!foregroundStarted && !MediaIndexingCoordinator.isScreenVisible) {
+        Log.e(TAG, "Cannot promote indexing to the foreground from the background; stopping")
+        MediaIndexingCoordinator.clearActiveSnapshot(myGeneration)
+        return@withContext Result.failure()
+      }
 
       val accelerator =
         Accelerator.fromLabel(inputData.getString(KEY_ACCELERATOR))
           ?: ModelProvider.getDefaultAccelerator()
-
       val maxInputSequenceLength =
         inputData.getInt(KEY_MAX_INPUT_SEQUENCE_LENGTH, ModelProvider.DEFAULT_MAX_INPUT_SEQUENCE_LENGTH)
       val visionTokenBudget =
         inputData.getInt(KEY_VISION_TOKEN_BUDGET, ModelProvider.DEFAULT_VISION_TOKEN_BUDGET)
-
-      val embedder =
-        ModelProvider.getOrCreateEmbedder(
-          modelPath = modelPath,
-          accelerator = accelerator,
-          context = applicationContext,
-          maxInputSequenceLength = maxInputSequenceLength,
-          visionTokenBudget = visionTokenBudget,
-        )
-      if (!embedder.isAvailable()) {
-        Log.e(TAG, "Embedding model not available at path: $modelPath")
-        return@withContext Result.failure()
-      }
 
       val photoService: PhotoLibraryService =
         DefaultPhotoLibraryService(applicationContext, ioDispatcher = ioDispatcher)
@@ -166,58 +149,76 @@ constructor(
       val documentTextExtractor =
         DocumentTextExtractor(applicationContext, ioDispatcher = ioDispatcher)
 
-      MediaIndexingCoordinator.withActiveWorker {
-        if (isStopped) {
-          return@withActiveWorker Result.success()
-        }
-        val retrievalService =
-          SemanticRetrievalService(
-            context = applicationContext,
-            customEmbedder = embedder,
-            databaseName = dbPath,
-            ioDispatcher = ioDispatcher,
-          )
+      MediaIndexingCoordinator.registerWorkerRun {
+        val versionId = IndexCatalog.activeVersionId(applicationContext)
+        var lastProcessed = 0
+        var lastTotal = 0
+        var workerResult: Result = Result.success()
 
         try {
-          indexLibrary(
-            photoLibraryService = photoService,
-            documentLibraryService = documentLibraryService,
-            documentTextExtractor = documentTextExtractor,
-            semanticRetrievalService = retrievalService,
-            embedder = embedder,
-          )
-          withContext(NonCancellable) { flushRunBookkeeping() }
-          Result.success()
-        } catch (e: CancellationException) {
-          withContext(NonCancellable) { flushRunBookkeeping() }
-          throw e
-        } catch (e: Exception) {
-          Log.e(TAG, "Indexing worker encountered an error: ${e.message}", e)
-          withContext(NonCancellable) { flushRunBookkeeping() }
-          if (isStopped) {
-            Result.success()
-          } else {
-            Result.failure()
+          if (shouldYieldOrStop(myGeneration)) {
+            return@registerWorkerRun Result.success()
           }
+
+          val embedder =
+            ModelProvider.getOrCreateEmbedder(
+              modelPath = modelPath,
+              accelerator = accelerator,
+              context = applicationContext,
+              maxInputSequenceLength = maxInputSequenceLength,
+              visionTokenBudget = visionTokenBudget,
+            )
+          if (!embedder.isAvailable()) {
+            Log.e(TAG, "Embedding model not available at path: $modelPath")
+            workerResult = Result.failure()
+            return@registerWorkerRun workerResult
+          }
+
+          val outcome =
+            indexLibrary(
+              myGeneration = myGeneration,
+              versionId = versionId,
+              photoLibraryService = photoService,
+              documentLibraryService = documentLibraryService,
+              documentTextExtractor = documentTextExtractor,
+              embedder = embedder,
+            )
+          lastProcessed = outcome.processedCount
+          lastTotal = outcome.totalCount
+          workerResult
+        } catch (e: CancellationException) {
+          throw e
+        } catch (t: Throwable) {
+          Log.e(TAG, "Indexing worker encountered an error: ${t.message}", t)
+          workerResult = if (shouldYieldOrStop(myGeneration)) Result.success() else Result.failure()
+          workerResult
         } finally {
-          retrievalService.close()
+          withContext(NonCancellable) {
+            flushRunBookkeeping(versionId)
+            publishTerminalSnapshot(myGeneration, lastProcessed, lastTotal)
+          }
         }
       }
     }
 
+  private data class LibraryOutcome(val processedCount: Int, val totalCount: Int)
+
+  private data class DbPlanInputs(
+    val indexedAssetIds: Set<String>,
+    val embeddedMeta: Map<String, EmbeddedVectorMeta>,
+  )
+
   private suspend fun indexLibrary(
+    myGeneration: Long,
+    versionId: String,
     photoLibraryService: PhotoLibraryService,
     documentLibraryService: DocumentLibraryService,
     documentTextExtractor: DocumentTextExtractor,
-    semanticRetrievalService: SemanticRetrievalService,
     embedder: OnDeviceEmbedder,
-  ): Int {
-    // One MediaStore pass supplies both the IDs and the metadata the loop needs, instead of a
-    // fetchAsset() query per item. A missing All files grant must not prevent document indexing,
-    // and the folder allow-list already limits which rows are returned, so only a complete grant
-    // makes this pass safe to use as "the whole library" for pruning and fingerprint replacement.
+  ): LibraryOutcome {
     var mediaLibraryReadable = isAllFilesGranted()
     SourceMigration.runIfNeeded(applicationContext, ioDispatcher)
+
     val allAssets =
       try {
         photoLibraryService.fetchAllAssets()
@@ -228,6 +229,7 @@ constructor(
         emptyList()
       }
     val assetById = allAssets.associateBy { it.id }
+
     val documentLoad =
       try {
         documentLibraryService.fetchDocuments()
@@ -242,9 +244,7 @@ constructor(
       }
     val allDocuments = documentLoad.documents
     val documentById = allDocuments.associateBy { it.id }
-    val mediaIds = allAssets.map { it.id }
-    val documentIds = allDocuments.map { it.id }
-    val allIds = mediaIds + documentIds
+
     val everyMediaId =
       try {
         photoLibraryService.fetchEveryMediaId()
@@ -254,152 +254,168 @@ constructor(
         mediaLibraryReadable = false
         emptyList()
       }
-    val documentFiles =
-      semanticRetrievalService
-        .fetchDocumentMetadata()
-        .mapNotNull { (id, metadata) ->
-          documentFileFromMetadata(metadata)?.let { id to it }
-        }
-        .toMap()
-    val incompleteAssetIds = semanticRetrievalService.incompleteRecordAssetIds()
-    val indexedRecords = semanticRetrievalService.fetchRecordIdentifiers()
-    // Windowed audio keeps one row per window; the reconcile pass still works on raw rows.
-    var indexedAssetIds: Set<String> =
-      indexedRecords.mapTo(HashSet()) { recordBaseAssetId(it) }
-    indexedAssetIds = indexedAssetIds - incompleteAssetIds
-    // Files deleted outside the app never pass through the in-app removal paths, so their vectors
-    // used to stay in the store forever: search kept returning them and the Indexes page kept their
-    // count. Reconcile at the start of every run, but only against sources that were actually read
-    // completely; a failed enumeration must not look like a deleted library.
-    val missingAssetIds =
-      missingRecordAssetIds(
-        recordIds = indexedRecords,
-        mediaIds = everyMediaId.toSet(),
-        documentFiles = documentFiles,
-        // An empty media read is far more likely to be a failed MediaStore query than a user who
-        // deleted every photo; leave the vectors alone and let a later readable run decide.
-        pruneMedia = mediaLibraryReadable && everyMediaId.isNotEmpty(),
-      )
-    if (missingAssetIds.isNotEmpty()) {
-      val removedRecords = semanticRetrievalService.deleteRecordsForAssets(missingAssetIds)
-      if (removedRecords > 0) {
-        // The rows are gone, so their edit-detection metadata and failure entries are meaningless.
-        DocumentIndexMetaStore.remove(applicationContext, missingAssetIds)
-        forgetUnavailableIds(applicationContext, missingAssetIds)
-        Log.d(
-          TAG,
-          "Pruned $removedRecords record(s) for ${missingAssetIds.size} file(s) deleted outside the app",
-        )
-      }
-      indexedAssetIds = indexedAssetIds - missingAssetIds
-    }
-    // ID membership alone treated an edited file as done forever. Compare the timestamp/size the
-    // file had when it was embedded against what the provider reports now (documents keep it in
-    // DocumentIndexMetaStore; media uses a compact TSV beside the index).
-    val documentMeta = DocumentIndexMetaStore.read(applicationContext)
-    // Compare against the fingerprints actually on disk. Writing a missing baseline before this
-    // comparison made imported or older installations look unchanged forever.
-    val mediaFingerprints = MediaFingerprintStore.read(applicationContext)
 
-    // Files that already failed are skipped until the user explicitly retries them. Only an ID with
-    // a stored baseline counts as successfully indexed: a failed edit keeps its restored old vector
-    // but still has no fingerprint, so it stays on the skip list instead of retrying on every run.
-    val successfullyIndexedIds =
-      indexedAssetIds.filterTo(HashSet()) { it in mediaFingerprints || it in documentMeta }
-    val unavailableIds = unavailableAssetIds(applicationContext)
-    runPreviouslyUnavailable = unavailableIds - successfullyIndexedIds
-    // A run that died between writing baselines and persisting failures can leave an item it did
-    // index on the failure list. Clear those so the skipped count stops over-reporting; items
-    // without both rows and a baseline keep their skip entry untouched.
-    val healedIds = unavailableIds - runPreviouslyUnavailable
-    if (healedIds.isNotEmpty()) {
-      persistUnavailableIds(
-        applicationContext,
-        runPreviouslyUnavailable,
-        unavailableAssetReasons(applicationContext) - healedIds,
-      )
+    if (shouldYieldOrStop(myGeneration)) {
+      return LibraryOutcome(0, allAssets.size + allDocuments.size)
     }
 
-    // An indexed document with no stored metadata cannot be compared to the file it was built from.
-    // Treat it as changed instead of accepting its current metadata as the baseline. Skipped items
-    // are excluded here because their old rows must not be deleted when there is no replacement.
-    val changedDocumentIds =
-      allDocuments
-        .asSequence()
-        .filter { document ->
-          if (document.id !in indexedAssetIds) return@filter false
-          if (document.id in runPreviouslyUnavailable) return@filter false
-          val previous = documentMeta[document.id] ?: return@filter true
-          previous.lastModified != document.lastModified || previous.sizeBytes != document.sizeBytes
+    val mediaFingerprints = MediaFingerprintStore.read(applicationContext, versionId)
+    val documentMeta = DocumentIndexMetaStore.read(applicationContext, versionId)
+    val unavailableIds = UnavailableAssetStore.loadIds(applicationContext, versionId)
+
+    val dbInputs =
+      MediaIndexingCoordinator.withVectorStore(applicationContext) { service ->
+        val indexedRecords = service.fetchRecordIdentifiers()
+        var indexedAssetIds: Set<String> =
+          indexedRecords.mapTo(HashSet()) { recordBaseAssetId(it) }
+
+        val documentFiles =
+          service
+            .fetchDocumentMetadata()
+            .mapNotNull { (id, metadata) ->
+              documentFileFromMetadata(metadata)?.let { id to it }
+            }
+            .toMap()
+
+        val missingAssetIds =
+          missingRecordAssetIds(
+            recordIds = indexedRecords,
+            mediaIds = everyMediaId.toSet(),
+            documentFiles = documentFiles,
+            pruneMedia = mediaLibraryReadable && everyMediaId.isNotEmpty(),
+          )
+        if (missingAssetIds.isNotEmpty()) {
+          val removedRecords = service.deleteRecordsForAssets(missingAssetIds)
+          if (removedRecords > 0) {
+            DocumentIndexMetaStore.remove(applicationContext, missingAssetIds, versionId)
+            UnavailableAssetStore.remove(applicationContext, missingAssetIds, versionId)
+            MediaFingerprintStore.removeAll(applicationContext, missingAssetIds, versionId)
+            Log.d(
+              TAG,
+              "Pruned $removedRecords record(s) for ${missingAssetIds.size} file(s) deleted outside the app",
+            )
+          }
+          indexedAssetIds = indexedAssetIds - missingAssetIds
         }
-        .map { it.id }
-        .toSet()
-    val changedMediaIds =
-      allAssets
-        .asSequence()
-        .filter { asset ->
-          if (asset.id !in indexedAssetIds) return@filter false
-          if (asset.id in runPreviouslyUnavailable) return@filter false
-          val previous = mediaFingerprints[asset.id] ?: return@filter true
-          previous != asset.fingerprint
+
+        val assetsNeedingMeta = HashSet<String>()
+        for (asset in allAssets) {
+          if (asset.id in indexedAssetIds && asset.id !in mediaFingerprints) {
+            assetsNeedingMeta.add(asset.id)
+          }
         }
-        .map { it.id }
-        .toSet()
-    val changedIds = changedDocumentIds + changedMediaIds
-    // Keep a copy of the old rows so a failed replacement can put them back. Deleting before the
-    // new embedding is produced is still required because the store may append on insert.
-    val reindexSnapshots =
-      if (changedIds.isNotEmpty()) {
-        val snapshots = semanticRetrievalService.snapshotRecordsForAssets(changedIds)
-        semanticRetrievalService.deleteRecordsForAssets(changedIds)
-        Log.d(TAG, "Re-indexing ${changedIds.size} edited item(s)")
-        snapshots
-      } else {
-        emptyMap()
+        for (doc in allDocuments) {
+          if (doc.id in indexedAssetIds && doc.id !in documentMeta) {
+            assetsNeedingMeta.add(doc.id)
+          }
+        }
+
+        val embeddedMeta =
+          if (assetsNeedingMeta.isEmpty()) {
+            emptyMap()
+          } else {
+            val representativeRecords = HashMap<String, String>(assetsNeedingMeta.size)
+            for (recordId in indexedRecords) {
+              val base = recordBaseAssetId(recordId)
+              if (base in assetsNeedingMeta) {
+                representativeRecords.putIfAbsent(base, recordId)
+              }
+            }
+            val rawMeta = service.fetchRecordMetadata(representativeRecords.values)
+            buildMap {
+              for ((recordId, metaMap) in rawMeta) {
+                val base = recordBaseAssetId(recordId)
+                put(
+                  base,
+                  EmbeddedVectorMeta(
+                    fingerprint = metaMap["fingerprint"],
+                    docLastModified = metaMap["lastModified"]?.toLongOrNull(),
+                    docSizeBytes = metaMap["sizeBytes"]?.toLongOrNull(),
+                  ),
+                )
+              }
+            }
+          }
+
+        DbPlanInputs(indexedAssetIds = indexedAssetIds, embeddedMeta = embeddedMeta)
       }
-    val unindexedIds =
-      allIds.filter {
-        (!indexedAssetIds.contains(it) || it in changedIds) && it !in runPreviouslyUnavailable
-      }
-    val totalCount = allIds.size
-    var processedCount = allIds.size - unindexedIds.size
-    var addedCount = 0
+
+    if (shouldYieldOrStop(myGeneration)) {
+      return LibraryOutcome(0, allAssets.size + allDocuments.size)
+    }
+
+    val plan =
+      IndexingPlanner.plan(
+        mediaCandidates = allAssets.map { MediaCandidate(it.id, it.fingerprint) },
+        documentCandidates =
+          allDocuments.map { DocumentCandidate(it.id, it.lastModified, it.sizeBytes) },
+        indexedAssetIds = dbInputs.indexedAssetIds,
+        localMediaFingerprints = mediaFingerprints,
+        localDocumentBaselines =
+          documentMeta.mapValues { DocumentBaseline(it.value.lastModified, it.value.sizeBytes) },
+        embeddedMeta = dbInputs.embeddedMeta,
+        unavailableAssetIds = unavailableIds,
+      )
+
+    if (plan.adoptedMediaFingerprints.isNotEmpty()) {
+      MediaFingerprintStore.writeAll(applicationContext, plan.adoptedMediaFingerprints, versionId)
+    }
+    if (plan.adoptedDocumentMeta.isNotEmpty()) {
+      val adoptedDocs =
+        plan.adoptedDocumentMeta.mapValues { (_, baseline) ->
+          DocumentIndexMeta(
+            lastModified = baseline.lastModified,
+            sizeBytes = baseline.sizeBytes,
+          )
+        }
+      DocumentIndexMetaStore.writeAll(applicationContext, adoptedDocs, versionId)
+    }
+    if (plan.healedUnavailableIds.isNotEmpty()) {
+      UnavailableAssetStore.remove(applicationContext, plan.healedUnavailableIds, versionId)
+    }
+
+    runPreviouslyUnavailable = plan.activeUnavailableIds
     runReachedLibrary = true
-    // Only a run that saw the whole media library may replace the stored media fingerprint map.
-    // A permission or provider failure must not look like "these files no longer exist". Document
-    // edit detection lives in DocumentIndexMetaStore and is unaffected by this map.
+
+    val pendingItems =
+      buildList<Pair<String, Boolean>> {
+        for (id in plan.mediaToEmbed) add(id to false)
+        for (id in plan.mediaToReplace) add(id to true)
+        for (id in plan.documentsToEmbed) add(id to false)
+        for (id in plan.documentsToReplace) add(id to true)
+      }
+
+    val replaceIds = (plan.mediaToReplace + plan.documentsToReplace).toSet()
+    val totalCount = allAssets.size + allDocuments.size
+    var processedCount = plan.initialProcessedCount
     val libraryFullyRead = mediaLibraryReadable
-    // A switched-off folder is absent from allAssets, so the snapshot below would drop its
-    // fingerprints. Carry the stored entries over for parked rows, so restoring a folder skips
-    // re-embedding; failed items stay out, exactly as they would for a live asset.
+
     val parkedFingerprints =
       if (!libraryFullyRead) {
         emptyMap()
       } else {
-        val parkedIds = ParkedRecordStore.parkedAssetIds(applicationContext)
+        val parkedIds = ParkedRecordStore.parkedAssetIds(applicationContext, versionId)
         if (parkedIds.isEmpty()) {
           emptyMap()
         } else {
-          MediaFingerprintStore.read(applicationContext).filterKeys {
+          MediaFingerprintStore.read(applicationContext, versionId).filterKeys {
             it in parkedIds && it !in runFailedIds && it !in runBaselineRemovals
           }
         }
       }
+
     fun completeFingerprints(): Map<String, String> =
       buildMap {
         putAll(parkedFingerprints)
         for (asset in allAssets) {
           if (asset.id in runFailedIds) continue
           if (asset.id in runPreviouslyUnavailable && asset.id !in runAttemptedIds) continue
-          // A changed item whose old rows were deleted must not get its new baseline unless the
-          // replacement actually succeeded; otherwise a stopped/cancelled run would mark it done
-          // with no searchable vector.
-          if (asset.id in changedIds && asset.id !in runMediaFingerprintUpdates) continue
+          if (asset.id in replaceIds && asset.id !in runMediaFingerprintUpdates) continue
           put(asset.id, asset.fingerprint)
         }
       }
 
-    if (unindexedIds.isEmpty()) {
+    if (pendingItems.isEmpty()) {
       if (libraryFullyRead) {
         runCompleted = true
         runCompleteFingerprints = completeFingerprints()
@@ -409,121 +425,77 @@ constructor(
         "All readable media and documents already indexed; skipping background worker " +
           "(${runPreviouslyUnavailable.size} unreadable file(s) left alone)",
       )
-      setProgress(
-        workDataOf(
-          PROGRESS_KEY_PROCESSED to processedCount,
-          PROGRESS_KEY_TOTAL to totalCount,
-          PROGRESS_KEY_FAILED to runFailedIds.size,
-          PROGRESS_KEY_IS_INITIALIZING to false,
-          PROGRESS_KEY_RECENT_IDS to emptyArray<String>(),
+      val doneSnapshot =
+        IndexingProgressSnapshot(
+          phase = IndexingPhase.RUNNING,
+          runGeneration = myGeneration,
+          processed = processedCount,
+          total = totalCount,
+          failed = 0,
+          isInitializing = false,
         )
-      )
-      return 0
+      MediaIndexingCoordinator.publishSnapshot(doneSnapshot)
+      setProgress(snapshotToWorkData(doneSnapshot, emptyList()))
+      return LibraryOutcome(processedCount, totalCount)
     }
 
     val recentIds = mutableListOf<String>()
-    setProgress(
-      workDataOf(
-        PROGRESS_KEY_PROCESSED to processedCount,
-        PROGRESS_KEY_TOTAL to totalCount,
-        PROGRESS_KEY_FAILED to runFailedIds.size,
-        PROGRESS_KEY_IS_INITIALIZING to true,
-        PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-      )
-    )
-    safeSetForeground(
-      createForegroundInfo(
-        processedCount = processedCount,
-        totalCount = totalCount,
+    val prepSnapshot =
+      IndexingProgressSnapshot(
+        phase = IndexingPhase.PREPARING,
+        runGeneration = myGeneration,
+        processed = processedCount,
+        total = totalCount,
+        failed = runFailedIds.size,
         isInitializing = true,
       )
-    )
+    MediaIndexingCoordinator.publishSnapshot(prepSnapshot)
+    setProgress(snapshotToWorkData(prepSnapshot, recentIds))
+    safeSetForeground(createForegroundInfo(prepSnapshot))
 
     embedder.initialize()
 
-    if (isStopped) {
-      return 0
+    if (shouldYieldOrStop(myGeneration)) {
+      return LibraryOutcome(processedCount, totalCount)
     }
 
     Log.d(
       TAG,
       "Background indexing media: $processedCount already indexed or unreadable, " +
-        "${unindexedIds.size} remaining",
+        "${pendingItems.size} remaining",
     )
 
-    setProgress(
-      workDataOf(
-        PROGRESS_KEY_PROCESSED to processedCount,
-        PROGRESS_KEY_TOTAL to totalCount,
-        PROGRESS_KEY_FAILED to runFailedIds.size,
-        PROGRESS_KEY_IS_INITIALIZING to false,
-        PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-      )
-    )
-    safeSetForeground(
-      createForegroundInfo(
-        processedCount = processedCount,
-        totalCount = totalCount,
+    suspend fun emitProgress(snapshot: IndexingProgressSnapshot) {
+      MediaIndexingCoordinator.publishSnapshot(snapshot)
+      setProgress(snapshotToWorkData(snapshot, recentIds))
+      safeSetForeground(createForegroundInfo(snapshot))
+    }
+
+    emitProgress(
+      IndexingProgressSnapshot(
+        phase = IndexingPhase.RUNNING,
+        runGeneration = myGeneration,
+        processed = processedCount,
+        total = totalCount,
+        failed = runFailedIds.size,
         isInitializing = false,
       )
     )
 
-    // Progress and the notification update for every processed item.
-    suspend fun publishProgress() {
-      setProgress(
-        workDataOf(
-          PROGRESS_KEY_PROCESSED to processedCount,
-          PROGRESS_KEY_TOTAL to totalCount,
-          PROGRESS_KEY_FAILED to runFailedIds.size,
-          PROGRESS_KEY_IS_INITIALIZING to false,
-          PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-        )
-      )
-      safeSetForeground(
-        createForegroundInfo(processedCount = processedCount, totalCount = totalCount)
-      )
-    }
-
-    // Metadata for every document and media item indexed in this run, written in one pass in
-    // flushRunBookkeeping() so even an interrupted run preserves edit-detection metadata for items
-    // it finished embedding.
-    val documentMetaUpdates = runDocumentMetaUpdates
-
-    suspend fun restoreChangedSnapshot(id: String) {
-      reindexSnapshots[id]?.let { snapshot ->
-        runCatching { semanticRetrievalService.restoreRecords(snapshot) }
-          .onFailure { Log.w(TAG, "Could not restore the previous embedding for $id", it) }
-      }
-    }
-
-    // Every early exit after the old rows were deleted goes through here, so a changed item that
-    // cannot be re-embedded keeps its previous vector instead of disappearing from search.
-    suspend fun failItem(id: String, reason: String?) {
-      restoreChangedSnapshot(id)
-      if (reason != null) recordFailure(id, reason)
-      processedCount++
-      publishProgress()
-    }
-
-    // Snapshot the folder allow-list once: a folder switched off mid-run must not be re-added,
-    // and re-reading the preference per item would be one prefs read per asset.
     val enabledFolderKeys = photoLibraryService.getEnabledFolderKeys()
-    for (id in unindexedIds) {
-      if (isStopped) {
-        Log.d(TAG, "Worker stopped; saving progress and exiting indexing loop")
+    for ((id, replaceExisting) in pendingItems) {
+      if (shouldYieldOrStop(myGeneration)) {
+        Log.d(TAG, "Worker stopped or yielded; saving progress and exiting indexing loop")
         break
       }
-      // Yield the shared embedder to a foreground query as well as to scrolling. The worker
-      // releases the engine lock between items, so pausing here lets a query get in instead of
-      // waiting behind the rest of a document or audio track.
       while (
         MediaIndexingCoordinator.isScrollInProgress ||
           MediaIndexingCoordinator.isForegroundQueryActive
       ) {
-        if (isStopped) break
+        if (shouldYieldOrStop(myGeneration)) break
         delay(50)
       }
-      if (isStopped) break
+      if (shouldYieldOrStop(myGeneration)) break
 
       try {
         runAttemptedIds.add(id)
@@ -531,130 +503,220 @@ constructor(
         if (id.startsWith(DOCUMENT_ID_PREFIX)) {
           val document = documentById[id]
           if (document == null) {
-            Log.d(TAG, "Skipping $id: document is no longer in the library")
-            failItem(id, "No longer in the library (removed or unreadable)")
+            recordFailure(id, "No longer in the library (removed or unreadable)")
+            processedCount++
+            emitProgress(
+              IndexingProgressSnapshot(
+                IndexingPhase.RUNNING,
+                myGeneration,
+                processedCount,
+                totalCount,
+                runFailedIds.size,
+              )
+            )
             continue
           }
-          // Same race as media: the folder can be switched off after this run snapshotted it.
           if (document.sourceUri.isNotBlank() && document.sourceUri !in enabledFolderKeys) {
-            failItem(id, null)
+            processedCount++
+            emitProgress(
+              IndexingProgressSnapshot(
+                IndexingPhase.RUNNING,
+                myGeneration,
+                processedCount,
+                totalCount,
+                runFailedIds.size,
+              )
+            )
             continue
           }
           indexedRecordIds =
             indexDocument(
+              myGeneration = myGeneration,
               document = document,
               documentTextExtractor = documentTextExtractor,
-              semanticRetrievalService = semanticRetrievalService,
-              metaUpdates = documentMetaUpdates,
+              replaceExisting = replaceExisting,
+              metaUpdates = runDocumentMetaUpdates,
             )
         } else {
           val asset = assetById[id]
           if (asset == null) {
-            Log.d(TAG, "Skipping $id: no longer in the library (removed, excluded, or unreadable)")
-            failItem(id, "No longer in the library (removed or excluded)")
+            recordFailure(id, "No longer in the library (removed or excluded)")
+            processedCount++
+            emitProgress(
+              IndexingProgressSnapshot(
+                IndexingPhase.RUNNING,
+                myGeneration,
+                processedCount,
+                totalCount,
+                runFailedIds.size,
+              )
+            )
             continue
           }
-          // Re-check exclusions and hidden IDs before embedding so a folder switched off while this
-          // worker was already running cannot have its assets inserted after the deletion pass.
           if (
             id in photoLibraryService.getRemovedAssetIdentifiers() ||
               (asset.folderKey != null && asset.folderKey !in enabledFolderKeys)
           ) {
-            failItem(id, null)
+            processedCount++
+            emitProgress(
+              IndexingProgressSnapshot(
+                IndexingPhase.RUNNING,
+                myGeneration,
+                processedCount,
+                totalCount,
+                runFailedIds.size,
+              )
+            )
             continue
           }
           if (asset.isAudio) {
             if (!embedder.supportsAudio()) {
-              failItem(id, "The embedding model build on this device cannot embed audio")
+              recordFailure(id, "The embedding model build on this device cannot embed audio")
+              processedCount++
+              emitProgress(
+                IndexingProgressSnapshot(
+                  IndexingPhase.RUNNING,
+                  myGeneration,
+                  processedCount,
+                  totalCount,
+                  runFailedIds.size,
+                )
+              )
               continue
             }
+            if (shouldYieldOrStop(myGeneration)) break
             val audio = photoLibraryService.loadAudioWindows(asset)
+            if (shouldYieldOrStop(myGeneration)) break
             if (audio.windows.isEmpty()) {
-              failItem(id, audio.failureReason ?: "No audible audio could be decoded")
+              recordFailure(id, audio.failureReason ?: "No audible audio could be decoded")
+              processedCount++
+              emitProgress(
+                IndexingProgressSnapshot(
+                  IndexingPhase.RUNNING,
+                  myGeneration,
+                  processedCount,
+                  totalCount,
+                  runFailedIds.size,
+                )
+              )
               continue
             }
             indexedRecordIds =
-              semanticRetrievalService.addAudioWindowRecords(
-                assetId = id,
-                windows = audio.windows,
+              MediaIndexingCoordinator.withVectorStore(applicationContext) { service ->
+                service.addAudioWindowRecords(
+                  assetId = id,
+                  windows = audio.windows,
+                  metadata =
+                    mapOf(
+                      "displayName" to asset.displayName,
+                      "locationName" to "",
+                      "isVideo" to "false",
+                      "isAudio" to "true",
+                    ),
+                  fingerprint = asset.fingerprint,
+                  replaceExisting = replaceExisting,
+                )
+              }
+            if (shouldYieldOrStop(myGeneration)) {
+              runMediaFingerprintUpdates[asset.id] = asset.fingerprint
+              break
+            }
+          } else {
+            if (shouldYieldOrStop(myGeneration)) break
+            val imageDataList = photoLibraryService.loadKeyframeImages(asset, targetDimension = 1024)
+            if (shouldYieldOrStop(myGeneration)) break
+            if (imageDataList.isEmpty()) {
+              recordFailure(id, "No readable frames could be extracted")
+              processedCount++
+              emitProgress(
+                IndexingProgressSnapshot(
+                  IndexingPhase.RUNNING,
+                  myGeneration,
+                  processedCount,
+                  totalCount,
+                  runFailedIds.size,
+                )
+              )
+              continue
+            }
+            MediaIndexingCoordinator.withVectorStore(applicationContext) { service ->
+              service.addRecord(
+                id = id,
+                imageDataList = imageDataList,
                 metadata =
                   mapOf(
                     "displayName" to asset.displayName,
                     "locationName" to "",
-                    "isVideo" to "false",
-                    "isAudio" to "true",
+                    "isVideo" to asset.isVideo.toString(),
                   ),
+                fingerprint = asset.fingerprint,
+                replaceExisting = replaceExisting,
               )
-          } else {
-            val imageDataList = photoLibraryService.loadKeyframeImages(asset, targetDimension = 1024)
-            if (imageDataList.isEmpty()) {
-              failItem(id, "No readable frames could be extracted")
-              continue
             }
-
-            semanticRetrievalService.addRecord(
-              id = id,
-              imageDataList = imageDataList,
-              metadata =
-                mapOf(
-                  "displayName" to asset.displayName,
-                  "locationName" to "",
-                  "isVideo" to asset.isVideo.toString(),
-                ),
-            )
+            if (shouldYieldOrStop(myGeneration)) {
+              runMediaFingerprintUpdates[asset.id] = asset.fingerprint
+              break
+            }
           }
           runMediaFingerprintUpdates[asset.id] = asset.fingerprint
         }
-        recentIds.addAll(indexedRecordIds)
 
-        processedCount++
-        addedCount++
+        recentIds.addAll(indexedRecordIds)
         val overflow = recentIds.size - MAX_RECENT_INDEXED_IDS
         if (overflow > 0) {
           recentIds.subList(0, overflow).clear()
         }
-        publishProgress()
-      } catch (e: Exception) {
-        // A failed replacement must not leave the item unsearchable: put its old rows back first.
-        restoreChangedSnapshot(id)
-        if (e is CancellationException) throw e
-        val reason = "${e.javaClass.simpleName}: ${e.message}"
-        Log.w(TAG, "*** Failed to index $id: $reason", e)
+        processedCount++
+        emitProgress(
+          IndexingProgressSnapshot(
+            IndexingPhase.RUNNING,
+            myGeneration,
+            processedCount,
+            totalCount,
+            runFailedIds.size,
+          )
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (t: Throwable) {
+        val reason = "${t.javaClass.simpleName}: ${t.message}"
+        Log.w(TAG, "*** Failed to index $id: $reason", t)
         recordFailure(id, reason)
         processedCount++
-        publishProgress()
+        emitProgress(
+          IndexingProgressSnapshot(
+            IndexingPhase.RUNNING,
+            myGeneration,
+            processedCount,
+            totalCount,
+            runFailedIds.size,
+          )
+        )
       }
-      // The scroll gate above already pauses during scrolling, so the old flat 100 ms sleep on
-      // top of every item only stretched each run out (and kept the device warm for longer).
-      // When the app is not visible, index slowly: this is the "keeps indexing while you're away"
-      // mode, where a sustained max-speed run is what makes the phone feel hot.
+
       delay(
         if (MediaIndexingCoordinator.isScreenVisible) FOREGROUND_ITEM_DELAY_MS
         else BACKGROUND_ITEM_DELAY_MS
       )
     }
-    // The run saw the whole library snapshot, so replace the stored fingerprint map: this keeps
-    // edit detection working for assets indexed by earlier versions and drops entries for files
-    // that no longer exist. An interrupted run only merges what it actually indexed.
-    if (libraryFullyRead) {
+
+    if (!shouldYieldOrStop(myGeneration) && libraryFullyRead) {
       runCompleted = true
       runCompleteFingerprints = completeFingerprints()
     }
-    return addedCount
+    return LibraryOutcome(processedCount, totalCount)
   }
 
-  /**
-   * Extracts one document and stores one vector per passage (page, text chunk, or page image).
-   * Child IDs use the indexer's existing `_part_<n>` convention, so search keeps collapsing them
-   * into a single best result per document and edit/prune operations still target the base ID.
-   */
   private suspend fun indexDocument(
+    myGeneration: Long,
     document: DocumentAsset,
     documentTextExtractor: DocumentTextExtractor,
-    semanticRetrievalService: SemanticRetrievalService,
+    replaceExisting: Boolean,
     metaUpdates: MutableMap<String, DocumentIndexMeta>,
   ): List<String> {
+    if (shouldYieldOrStop(myGeneration)) throw CancellationException("Indexing stopped")
     val extraction = documentTextExtractor.extract(document)
+    if (shouldYieldOrStop(myGeneration)) throw CancellationException("Indexing stopped")
     if (extraction.textChars == 0 && extraction.parts.none { it is EmbedPart.Image }) {
       throw IllegalStateException("No readable content was found")
     }
@@ -677,12 +739,21 @@ constructor(
         if (extraction.snippet.isNotBlank()) put("snippet", extraction.snippet)
       }
     val groups = documentRecordGroups(extraction.parts)
-    val recordIds =
-      groups.mapIndexed { index, parts ->
-        val id = "${document.id}_part_$index"
-        semanticRetrievalService.addMultimodalRecord(id = id, parts = parts, metadata = metadata)
-        id
+    val recordIds = ArrayList<String>(groups.size)
+    for ((index, parts) in groups.withIndex()) {
+      if (shouldYieldOrStop(myGeneration)) throw CancellationException("Indexing stopped")
+      val id = "${document.id}_part_$index"
+      MediaIndexingCoordinator.withVectorStore(applicationContext) { service ->
+        service.addMultimodalRecord(
+          id = id,
+          parts = parts,
+          metadata = metadata,
+          replaceExisting = replaceExisting && index == 0,
+        )
       }
+      recordIds += id
+      if (shouldYieldOrStop(myGeneration)) throw CancellationException("Indexing stopped")
+    }
     metaUpdates[document.id] =
       DocumentIndexMeta(
         scanned = extraction.scanned,
@@ -695,10 +766,6 @@ constructor(
     return recordIds
   }
 
-  /**
-   * Groups extracted parts into per-passage records. The title part is folded into the first group
-   * so each document keeps its name in the embedding without spending an inference on it alone.
-   */
   private fun documentRecordGroups(parts: List<EmbedPart>): List<List<EmbedPart>> {
     if (parts.isEmpty()) return emptyList()
     val groups = parts.drop(1).map { listOf(it) }.toMutableList()
@@ -709,71 +776,75 @@ constructor(
     return capped
   }
 
-  /**
-   * Persists the ids that could not be indexed during this run, along with edit-detection metadata
-   * for items that succeeded before the run finished or was cancelled.
-   */
-  private suspend fun flushRunBookkeeping() {
+  private fun flushRunBookkeeping(versionId: String) {
     if (!runReachedLibrary) return
-    // A failed attempt loses its edit-detection baseline so the next run treats it as previously
-    // unavailable instead of retrying it as an edited file forever. Removals only ever make the
-    // next run skip more, so they stay valid even when this run was superseded.
     if (runBaselineRemovals.isNotEmpty()) {
-      MediaFingerprintStore.removeAll(applicationContext, runBaselineRemovals)
-      DocumentIndexMetaStore.remove(applicationContext, runBaselineRemovals)
+      MediaFingerprintStore.removeAll(applicationContext, runBaselineRemovals, versionId)
+      DocumentIndexMetaStore.remove(applicationContext, runBaselineRemovals, versionId)
     }
-    // A Retry/Rebuild bumps the persisted token before enqueueing. If it no longer matches, this
-    // run was superseded: its records are being wiped, so neither metadata nor the failure
-    // snapshot may be written back over the new state.
     if (currentRunToken(applicationContext) != runToken) {
       Log.d(TAG, "Skipping bookkeeping flush from a superseded indexing run")
       return
     }
     if (runDocumentMetaUpdates.isNotEmpty()) {
-      DocumentIndexMetaStore.writeAll(applicationContext, runDocumentMetaUpdates)
+      DocumentIndexMetaStore.writeAll(applicationContext, runDocumentMetaUpdates, versionId)
     }
     if (runCompleted) {
-      runCompleteFingerprints?.let { MediaFingerprintStore.write(applicationContext, it) }
+      runCompleteFingerprints?.let { MediaFingerprintStore.write(applicationContext, it, versionId) }
     } else if (runMediaFingerprintUpdates.isNotEmpty()) {
-      // Interrupted (paused, cancelled, or failed): merge what this run indexed so the next run
-      // does not mistake those items for edited files, but keep the rest of the map intact.
-      MediaFingerprintStore.writeAll(applicationContext, runMediaFingerprintUpdates)
+      MediaFingerprintStore.writeAll(applicationContext, runMediaFingerprintUpdates, versionId)
     }
-    // Read the current list rather than reusing the start-of-run snapshot: a Retry clears the
-    // preferences while the old worker is being cancelled, and writing the snapshot back here
-    // would resurrect the skipped failures and defeat the retry. Keep anything still present,
-    // remove IDs this run attempted, and refresh the reasons for anything that failed again.
-    val currentUnavailable = unavailableAssetIds(applicationContext)
-    val currentReasons = unavailableAssetReasons(applicationContext)
-    val remainingIds = (currentUnavailable - runAttemptedIds) + runFailedIds
+    val current = UnavailableAssetStore.load(applicationContext, versionId)
+    val remainingIds = (current.ids - runAttemptedIds) + runFailedIds
     val remainingReasons =
       buildMap {
         for (id in remainingIds) {
-          val reason = runFailedReasons[id] ?: currentReasons[id]
+          val reason = runFailedReasons[id] ?: current.reasons[id]
           if (reason != null) put(id, reason)
         }
       }
-    persistUnavailableIds(applicationContext, remainingIds, remainingReasons)
+    UnavailableAssetStore.save(applicationContext, remainingIds, remainingReasons, versionId)
   }
 
-  /**
-   * Records that [id] could not be indexed, and why, for the post-run report, and drops its
-   * edit-detection baseline: with a stale baseline the item counts as "already indexed" and is
-   * re-selected as edited on every run. Without one it stays on the unavailable list instead.
-   */
+  private fun publishTerminalSnapshot(generation: Long, processed: Int, total: Int) {
+    val controller = MediaIndexingCoordinator.intentController
+    val phase =
+      when {
+        controller.isMaintenanceActive() -> IndexingPhase.MAINTENANCE
+        AppPreferences.indexingPaused(applicationContext) || !controller.desiredRunning ->
+          IndexingPhase.PAUSED
+        else -> IndexingPhase.IDLE
+      }
+    MediaIndexingCoordinator.publishSnapshot(
+      IndexingProgressSnapshot(
+        phase = phase,
+        runGeneration = generation,
+        processed = processed,
+        total = total,
+        failed = runFailedIds.size,
+        isInitializing = false,
+      )
+    )
+  }
+
   private fun recordFailure(id: String, reason: String) {
     runFailedIds.add(id)
     runFailedReasons[id] = reason.take(MAX_FAILURE_REASON_CHARS)
     runBaselineRemovals.add(id)
   }
 
-  /**
-   * Requests foreground-service status, returning false when the system refuses it.
-   *
-   * A refusal is normal on Android 12+ when the app is in the background: WorkManager's
-   * startForegroundService() call throws and is caught here. The run must not continue invisibly in
-   * that case, because the process can then be frozen while WorkManager still reports it as running.
-   */
+  private fun snapshotToWorkData(
+    snapshot: IndexingProgressSnapshot,
+    recentIds: List<String>,
+  ): Data =
+    workDataOf(
+      PROGRESS_KEY_PROCESSED to snapshot.processed,
+      PROGRESS_KEY_TOTAL to snapshot.total,
+      PROGRESS_KEY_FAILED to snapshot.failed,
+      PROGRESS_KEY_IS_INITIALIZING to snapshot.isInitializing,
+      PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
+    )
+
   private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo): Boolean =
     try {
       setForeground(foregroundInfo)
@@ -785,24 +856,20 @@ constructor(
       false
     }
 
-  private fun createForegroundInfo(
-    processedCount: Int,
-    totalCount: Int,
-    isIndeterminate: Boolean = false,
-    isInitializing: Boolean = false,
-  ): ForegroundInfo {
+  private fun createForegroundInfo(snapshot: IndexingProgressSnapshot): ForegroundInfo {
     val title = applicationContext.getString(R.string.app_name)
+    val isIndeterminate = snapshot.isInitializing || snapshot.total == 0
     val contentText =
-      if (isInitializing) {
+      if (snapshot.isInitializing) {
         applicationContext.getString(R.string.indexing_initializing_model)
-      } else if (isIndeterminate || totalCount == 0) {
+      } else if (isIndeterminate) {
         applicationContext.getString(R.string.indexing_preparing)
       } else {
-        val pct = (processedCount * 100) / totalCount
+        val pct = (snapshot.processed * 100) / snapshot.total
         applicationContext.getString(
           R.string.indexing_progress,
-          processedCount,
-          totalCount,
+          snapshot.processed,
+          snapshot.total,
           pct,
         )
       }
@@ -813,7 +880,7 @@ constructor(
         .setContentText(contentText)
         .setSmallIcon(R.drawable.ic_notification)
         .setOngoing(true)
-        .setProgress(totalCount, processedCount, isIndeterminate || isInitializing)
+        .setProgress(snapshot.total, snapshot.processed, isIndeterminate)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .build()
 
@@ -826,11 +893,7 @@ constructor(
 
   companion object {
     private const val TAG = "MediaIndexingWork"
-
-    /** Maximum number of recent record IDs kept in progress updates for the UI. */
     private const val MAX_RECENT_INDEXED_IDS = 64
-
-    /** Caps rows per document; overflow parts are merged into the last record. */
     private const val MAX_DOCUMENT_RECORDS = 40
 
     const val KEY_MODEL_PATH = "key_media_indexing_model_path"
@@ -840,7 +903,6 @@ constructor(
     const val KEY_TRIGGER = "key_media_indexing_trigger"
     const val KEY_RUN_TOKEN = "key_media_indexing_run_token"
 
-    /** Trigger labels attached to enqueued runs. */
     const val TRIGGER_AUTO = "auto"
     const val TRIGGER_REBUILD = "rebuild"
     const val TRIGGER_RESUME = "resume"
@@ -848,83 +910,27 @@ constructor(
     const val TRIGGER_DOCUMENTS = "documents"
     const val TRIGGER_RETRY = "retry"
 
-    /** Per-item pacing while the app is visible: fast enough to finish, slow enough to stay cool. */
     private const val FOREGROUND_ITEM_DELAY_MS = 20L
-
-    /** Per-item pacing while the app is away. Background indexing must not run at full tilt. */
     private const val BACKGROUND_ITEM_DELAY_MS = 100L
 
     private const val PREFS_NAME = "media_search_indexing_prefs"
-    private const val KEY_UNAVAILABLE_IDS = "unavailable_asset_ids"
-    private const val KEY_UNAVAILABLE_REASONS = "unavailable_asset_reasons"
     private const val KEY_CURRENT_RUN_TOKEN = "current_run_token"
-
-    /** Longest failure reason kept per asset, so one bad message cannot bloat the prefs. */
     private const val MAX_FAILURE_REASON_CHARS = 200
 
-    /**
-     * Asset IDs that could not be indexed (missing files, decode failures). They are excluded from
-     * automatic runs so a few unreadable files cannot spin up the worker forever; the user can
-     * retry them explicitly.
-     */
     fun unavailableAssetIds(context: Context): Set<String> =
-      context
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getStringSet(KEY_UNAVAILABLE_IDS, emptySet())
-        ?.toSet() ?: emptySet()
+      UnavailableAssetStore.loadIds(context)
 
-    /** Forgets the remembered failures so the next run tries those assets again. */
     fun clearUnavailableIds(context: Context) {
-      context
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .remove(KEY_UNAVAILABLE_IDS)
-        .remove(KEY_UNAVAILABLE_REASONS)
-        .apply()
+      UnavailableAssetStore.clear(context)
     }
 
-    /** Drops [ids] from the failure list, e.g. after the document source that owned them was removed. */
     fun forgetUnavailableIds(context: Context, ids: Set<String>) {
-      if (ids.isEmpty()) return
-      val current = unavailableAssetIds(context)
-      if (current.none { it in ids }) return
-      val reasons = unavailableAssetReasons(context).filterKeys { it !in ids }
-      persistUnavailableIds(context, current - ids, reasons)
+      UnavailableAssetStore.remove(context, ids)
     }
 
-    /**
-     * Why each asset in [unavailableAssetIds] failed, as reported by the run that last tried it,
-     * so failures stay explainable even after the system log has rolled over.
-     */
-    fun unavailableAssetReasons(context: Context): Map<String, String> {
-      val raw =
-        context
-          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-          .getString(KEY_UNAVAILABLE_REASONS, null)
-      if (raw.isNullOrEmpty()) return emptyMap()
-      return try {
-        val obj = JSONObject(raw)
-        buildMap { for (key in obj.keys()) put(key, obj.optString(key)) }
-      } catch (t: Throwable) {
-        Log.w(TAG, "Could not read the unavailable-asset reasons", t)
-        emptyMap()
-      }
-    }
+    fun unavailableAssetReasons(context: Context): Map<String, String> =
+      UnavailableAssetStore.loadReasons(context)
 
-    private fun persistUnavailableIds(
-      context: Context,
-      ids: Set<String>,
-      reasons: Map<String, String>,
-    ) {
-      val reasonsJson =
-        JSONObject().apply { for ((id, reason) in reasons) put(id, reason) }.toString()
-      context
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putStringSet(KEY_UNAVAILABLE_IDS, HashSet(ids))
-        .putString(KEY_UNAVAILABLE_REASONS, reasonsJson)
-        .apply()
-    }
     const val PROGRESS_KEY_PROCESSED = "progress_processed"
     const val PROGRESS_KEY_TOTAL = "progress_total"
     const val PROGRESS_KEY_FAILED = "progress_failed"
@@ -949,8 +955,6 @@ constructor(
         add(KEY_MAX_INPUT_SEQUENCE_LENGTH to maxInputSequenceLength)
         add(KEY_VISION_TOKEN_BUDGET to visionTokenBudget)
         add(KEY_TRIGGER to trigger)
-        // A run that replaces the unique work is a fresh start: bump the token so a cancelled
-        // older worker cannot flush its failure list over the state this run is about to rebuild.
         add(KEY_RUN_TOKEN to if (forceRestart) bumpRunToken(context) else currentRunToken(context))
       }
       val workRequest =
@@ -962,8 +966,6 @@ constructor(
       val policy =
         when {
           forceRestart -> ExistingWorkPolicy.REPLACE
-          // A document/folder added while a run is active used to be discarded by KEEP: the
-          // running worker had already snapshotted the library. Queue a follow-up run instead.
           trigger == TRIGGER_DOCUMENTS || trigger == TRIGGER_FOLDERS ->
             ExistingWorkPolicy.APPEND_OR_REPLACE
           else -> ExistingWorkPolicy.KEEP
@@ -971,13 +973,11 @@ constructor(
       WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, workRequest)
     }
 
-    /** The token the next non-replacing enqueue should carry. */
     fun currentRunToken(context: Context): Long =
       context
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .getLong(KEY_CURRENT_RUN_TOKEN, 0L)
 
-    /** Invalidates the bookkeeping of any run that is still winding down. */
     fun bumpRunToken(context: Context): Long {
       val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       val next = prefs.getLong(KEY_CURRENT_RUN_TOKEN, 0L) + 1L
@@ -989,7 +989,6 @@ constructor(
       try {
         WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
       } catch (e: IllegalStateException) {
-        // WorkManager may not be initialized in certain test environments.
       }
     }
   }

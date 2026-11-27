@@ -63,6 +63,13 @@ object IndexCatalog {
   data class Snapshot(val activeId: String?, val versions: List<IndexVersion>)
 
   private val mutex = Mutex()
+  private val catalogLock = Any()
+
+  fun activeVersionId(context: Context): String =
+    synchronized(catalogLock) {
+      val catalog = readLocked(context)
+      catalog.activeId ?: catalog.versions.firstOrNull()?.id ?: initLocked(context).activeId!!
+    }
 
   // ---------------------------------------------------------------------------------------------
   // Paths
@@ -322,7 +329,7 @@ object IndexCatalog {
   }
 
   /** Records a freshly imported database as the new active index. */
-  suspend fun registerImported(context: Context, itemCount: Int, sizeBytes: Long) {
+  suspend fun registerImported(context: Context, itemCount: Int, sizeBytes: Long): String =
     withContext(Dispatchers.IO) {
       mutex.withLock {
         val catalog = readLocked(context)
@@ -337,13 +344,15 @@ object IndexCatalog {
             itemCount = itemCount,
             sizeBytes = sizeBytes,
           )
+        IndexSidecars.deleteVersionSidecars(context, entry.id)
+        IndexSidecars.ensureVersionDir(context, entry.id)
         writeLocked(
           context,
           catalog.copy(activeId = entry.id, versions = listOf(entry) + catalog.versions),
         )
+        entry.id
       }
     }
-  }
 
   /**
    * Deletes the active index entirely and replaces it with a fresh, empty on-device index.
@@ -361,6 +370,7 @@ object IndexCatalog {
         deleteWithSidecars(liveFile(context))
         if (previousId != null) {
           deleteWithSidecars(versionFile(context, previousId))
+          IndexSidecars.deleteVersionSidecars(context, previousId)
         }
         val now = System.currentTimeMillis()
         val fresh =
@@ -373,6 +383,7 @@ object IndexCatalog {
             itemCount = 0,
             sizeBytes = 0,
           )
+        IndexSidecars.ensureVersionDir(context, fresh.id)
         writeLocked(
           context,
           Catalog(
@@ -391,6 +402,7 @@ object IndexCatalog {
         val catalog = readLocked(context)
         if (catalog.activeId == id) return@withLock false
         deleteWithSidecars(versionFile(context, id))
+        IndexSidecars.deleteVersionSidecars(context, id)
         writeLocked(context, catalog.copy(versions = catalog.versions.filterNot { it.id == id }))
         true
       }
@@ -570,10 +582,10 @@ object IndexCatalog {
   // ---------------------------------------------------------------------------------------------
 
   /** Reads the catalog from disk, creating (and persisting) a fresh one when missing or broken. */
-  private fun readLocked(context: Context): Catalog {
+  private fun readLocked(context: Context): Catalog = synchronized(catalogLock) {
     val file = catalogFile(context)
-    if (!file.exists()) return initLocked(context)
-    return try {
+    if (!file.exists()) return@synchronized initLocked(context)
+    return@synchronized try {
       val obj = JSONObject(file.readText())
       val activeId = obj.optString("activeId").takeIf { it.isNotEmpty() }
       val versionsArray = obj.optJSONArray("versions") ?: JSONArray()
@@ -617,11 +629,12 @@ object IndexCatalog {
         sizeBytes = 0,
       )
     val catalog = Catalog(activeId = entry.id, versions = listOf(entry))
+    IndexSidecars.ensureVersionDir(context, entry.id)
     writeLocked(context, catalog)
     return catalog
   }
 
-  private fun writeLocked(context: Context, catalog: Catalog) {
+  private fun writeLocked(context: Context, catalog: Catalog) = synchronized(catalogLock) {
     try {
       val file = catalogFile(context)
       file.parentFile?.mkdirs()

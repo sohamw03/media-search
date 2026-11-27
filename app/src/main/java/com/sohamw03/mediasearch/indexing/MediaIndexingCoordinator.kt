@@ -1,69 +1,145 @@
 package com.sohamw03.mediasearch.indexing
 
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import android.content.Context
+import com.sohamw03.mediasearch.retrieval.ModelProvider
+import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
-/**
- * Coordinates indexing throughput with user interaction state and serializes active worker
- * database ownership against index maintenance operations.
- */
 object MediaIndexingCoordinator {
-  /** Indicates whether the gallery or search results grid is actively scrolling. */
   @Volatile var isScrollInProgress: Boolean = false
-
-  /** Indicates whether the main screen is currently in the foreground. */
   @Volatile var isScreenVisible: Boolean = false
-
-  /**
-   * True while a foreground search is waiting on the shared embedder. Background embedding pauses
-   * on this so a typed query does not queue behind an entire document or audio track.
-   */
   @Volatile var isForegroundQueryActive: Boolean = false
 
-  private val databaseMutex = Mutex()
+  val intentController = IndexingIntentController()
 
-  /** True while a [MediaIndexingWorker] holds an open retrieval service / vector database handle. */
-  @Volatile var isWorkerActive: Boolean = false
-    private set
+  private val _progressSnapshot = MutableStateFlow<IndexingProgressSnapshot?>(null)
+  val progressSnapshot: StateFlow<IndexingProgressSnapshot?> = _progressSnapshot.asStateFlow()
 
-  /**
-   * Serializes the active worker's database handle lifetime so index maintenance can wait until
-   * a cancelled worker has finished closing its vector store.
-   */
-  suspend fun <T> withActiveWorker(block: suspend () -> T): T =
-    databaseMutex.withLock {
-      isWorkerActive = true
-      try {
-        block()
-      } finally {
-        isWorkerActive = false
+  private val activeWorkerCount = AtomicInteger(0)
+  private val workerLock = Any()
+  private var workerIdleSignal: CompletableDeferred<Unit>? = null
+
+  val isWorkerActive: Boolean
+    get() = activeWorkerCount.get() > 0
+
+  @Volatile private var gateContext: Context? = null
+  private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  @Volatile private var mirrorJob: Job? = null
+
+  private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
+  val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
+
+  private val _isIndexLoaded = MutableStateFlow(false)
+  val isIndexLoaded: StateFlow<Boolean> = _isIndexLoaded.asStateFlow()
+
+  private val vectorStoreGate =
+    ExclusiveResourceGate<SemanticRetrievalService>(
+      openResource = {
+        val ctx = checkNotNull(gateContext) { "Vector store gate requires an application context" }
+        val service = ModelProvider.createRetrievalService(ctx)
+        startMirroring(service)
+        service
+      },
+      closeResource = { service ->
+        stopMirroring()
+        service.close()
+      },
+    )
+
+  private fun startMirroring(service: SemanticRetrievalService) {
+    mirrorJob?.cancel()
+    _indexedIds.value = service.indexedIds.value
+    _isIndexLoaded.value = service.isIndexLoaded.value
+    mirrorJob =
+      mirrorScope.launch {
+        launch { service.indexedIds.collect { _indexedIds.value = it } }
+        launch { service.isIndexLoaded.collect { _isIndexLoaded.value = it } }
       }
-    }
+  }
 
-  /**
-   * Holds the same database lock as [withActiveWorker] for the duration of an index maintenance
-   * operation (import, switch, export, delete, model removal). A worker that starts while the lock
-   * is held blocks here and then sees its cancellation before opening the database.
-   */
-  suspend fun <T> withExclusiveDatabase(block: suspend () -> T): T =
-    databaseMutex.withLock { block() }
+  private fun stopMirroring() {
+    mirrorJob?.cancel()
+    mirrorJob = null
+    _isIndexLoaded.value = false
+  }
 
-  /**
-   * Runs [block] only when no worker or maintenance pass owns the database, and never queues
-   * behind one. Used for opportunistic maintenance (for example dropping vectors of files deleted
-   * outside the app): a background indexing run of several minutes must not make the caller wait,
-   * and the worker performs the same reconciliation itself when it runs.
-   *
-   * Returns null when the database was busy.
-   */
-  suspend fun <T> withDatabaseIfIdle(block: suspend () -> T): T? =
-    if (databaseMutex.tryLock()) {
-      try {
-        block()
-      } finally {
-        databaseMutex.unlock()
-      }
-    } else {
-      null
+  val isMaintenanceActive: StateFlow<Boolean> = vectorStoreGate.isExclusiveActive
+
+  fun publishSnapshot(snapshot: IndexingProgressSnapshot) {
+    _progressSnapshot.value = snapshot
+  }
+
+  fun clearActiveSnapshot(expectedGeneration: Long? = null) {
+    if (expectedGeneration == null || _progressSnapshot.value?.runGeneration == expectedGeneration) {
+      _progressSnapshot.value = null
     }
+  }
+
+  suspend fun <R> registerWorkerRun(block: suspend () -> R): R {
+    activeWorkerCount.incrementAndGet()
+    try {
+      return block()
+    } finally {
+      val idleSignal =
+        synchronized(workerLock) {
+          if (activeWorkerCount.decrementAndGet() == 0) {
+            workerIdleSignal.also { workerIdleSignal = null }
+          } else {
+            null
+          }
+        }
+      idleSignal?.complete(Unit)
+    }
+  }
+
+  suspend fun awaitWorkerIdle() {
+    while (true) {
+      val signal =
+        synchronized(workerLock) {
+          if (activeWorkerCount.get() == 0) {
+            null
+          } else {
+            workerIdleSignal ?: CompletableDeferred<Unit>().also { workerIdleSignal = it }
+          }
+        } ?: return
+      signal.await()
+    }
+  }
+
+  suspend fun <R> withVectorStore(
+    context: Context,
+    block: suspend (SemanticRetrievalService) -> R,
+  ): R {
+    gateContext = context.applicationContext
+    return vectorStoreGate.withShared(block)
+  }
+
+  suspend fun <R> withExclusiveRawSqlite(
+    context: Context,
+    block: suspend () -> R,
+  ): R {
+    gateContext = context.applicationContext
+    intentController.beginMaintenance()
+    try {
+      return vectorStoreGate.withExclusiveClosed(
+        onBeforeClose = { awaitWorkerIdle() },
+        block = block,
+      )
+    } finally {
+      intentController.endMaintenance()
+    }
+  }
+
+  suspend fun closeVectorStore() {
+    vectorStoreGate.closeIfOpen()
+  }
 }

@@ -16,6 +16,7 @@ playServicesTfliteJava = "16.4.0"
 playServicesTfliteGpu = "16.4.0"
 litertlm = "0.18.0"
 tasksRetrieval = "1.1.0"
+kotlinxCoroutines = "1.10.2"
 junit = "4.13.2"
 
 [libraries]
@@ -43,6 +44,7 @@ tflite-support = { group = "com.google.android.gms", name = "play-services-tflit
 litertlm = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlm" }
 tasks-retrieval = { group = "com.google.mediapipe", name = "tasks-retrieval", version.ref = "tasksRetrieval" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinxCoroutines" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

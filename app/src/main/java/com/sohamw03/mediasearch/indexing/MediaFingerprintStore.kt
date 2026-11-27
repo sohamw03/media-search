@@ -2,48 +2,83 @@ package com.sohamw03.mediasearch.indexing
 
 import android.content.Context
 import android.util.Log
+import com.sohamw03.mediasearch.data.IndexCatalog
+import com.sohamw03.mediasearch.data.IndexSidecars
 import java.io.File
 
-/**
- * Remembers a cheap per-asset fingerprint (MediaStore modified time + size) after a successful
- * index, so an in-place edit is embedded again on the next run.
- *
- * This lives beside the vector database, in the index directory that is already excluded from
- * backup and device transfer. A plain TSV is used instead of preferences because a large library
- * would otherwise rewrite one growing JSON object on every save.
- */
 internal object MediaFingerprintStore {
   private const val TAG = "MediaFingerprintStore"
-  private const val FILE_NAME = "media_fingerprints.tsv"
+  private val lock = Any()
 
-  fun read(context: Context): Map<String, String> {
-    val file = file(context)
+  fun read(
+    context: Context,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ): Map<String, String> {
+    val file = IndexSidecars.fingerprintsFile(context, versionId)
     if (!file.exists()) return emptyMap()
-    return try {
-      buildMap {
-        file.forEachLine { line ->
-          val firstTab = line.indexOf('\t')
-          if (firstTab <= 0 || firstTab == line.lastIndex) return@forEachLine
-          val id = line.substring(0, firstTab)
-          val fingerprint = line.substring(firstTab + 1)
-          put(id, fingerprint)
+    return synchronized(lock) {
+      if (!file.exists()) return@synchronized emptyMap()
+      try {
+        buildMap {
+          file.forEachLine { line ->
+            val firstTab = line.indexOf('\t')
+            if (firstTab <= 0 || firstTab == line.lastIndex) return@forEachLine
+            put(line.substring(0, firstTab), line.substring(firstTab + 1))
+          }
         }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Could not read media fingerprints", t)
+        emptyMap()
       }
-    } catch (t: Throwable) {
-      Log.w(TAG, "Could not read media fingerprints", t)
-      emptyMap()
     }
   }
 
-  /**
-   * Replaces the stored fingerprints with [fingerprints].
-   *
-   * The file is rewritten through a temp file so a crash cannot leave a half-written map behind
-   * that would make untouched assets look edited.
-   */
-  fun write(context: Context, fingerprints: Map<String, String>) {
-    val file = file(context)
-    val temp = File(file.parentFile, "$FILE_NAME.tmp")
+  fun write(
+    context: Context,
+    fingerprints: Map<String, String>,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ) {
+    synchronized(lock) { writeLocked(context, versionId, fingerprints) }
+  }
+
+  fun writeAll(
+    context: Context,
+    updates: Map<String, String>,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ) {
+    if (updates.isEmpty()) return
+    synchronized(lock) {
+      val merged = read(context, versionId).toMutableMap()
+      merged.putAll(updates)
+      writeLocked(context, versionId, merged)
+    }
+  }
+
+  fun removeAll(
+    context: Context,
+    ids: Set<String>,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ) {
+    if (ids.isEmpty()) return
+    synchronized(lock) {
+      val current = read(context, versionId)
+      if (current.none { it.key in ids }) return
+      writeLocked(context, versionId, current - ids)
+    }
+  }
+
+  fun clear(
+    context: Context,
+    versionId: String = IndexCatalog.activeVersionId(context),
+  ) {
+    synchronized(lock) {
+      IndexSidecars.fingerprintsFile(context, versionId).delete()
+    }
+  }
+
+  private fun writeLocked(context: Context, versionId: String, fingerprints: Map<String, String>) {
+    val file = IndexSidecars.fingerprintsFile(context, versionId)
+    val temp = File(file.parentFile, "${file.name}.tmp")
     try {
       file.parentFile?.mkdirs()
       temp.bufferedWriter().use { writer ->
@@ -63,36 +98,4 @@ internal object MediaFingerprintStore {
       temp.delete()
     }
   }
-
-  /**
-   * Merges [updates] into the stored fingerprints without dropping entries for assets that were
-   * not part of this scan or before an interrupted run finished.
-   */
-  fun writeAll(context: Context, updates: Map<String, String>) {
-    if (updates.isEmpty()) return
-    val merged = read(context).toMutableMap()
-    merged.putAll(updates)
-    write(context, merged)
-  }
-
-  /**
-   * Drops [ids] from the stored fingerprints without touching the rest of the map.
-   *
-   * A failed attempt loses its baseline so the next automatic run classifies the item as
-   * previously unavailable instead of retrying it as edited. The TSV has no in-place delete, so
-   * this is one rewrite; callers batch the whole run's removals into a single call.
-   */
-  fun removeAll(context: Context, ids: Set<String>) {
-    if (ids.isEmpty()) return
-    val current = read(context)
-    if (current.none { it.key in ids }) return
-    write(context, current - ids)
-  }
-
-  fun clear(context: Context) {
-    file(context).delete()
-  }
-
-  private fun file(context: Context): File =
-    File(context.applicationContext.filesDir, "index/$FILE_NAME")
 }

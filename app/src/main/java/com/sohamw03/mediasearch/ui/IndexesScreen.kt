@@ -72,11 +72,12 @@ fun IndexesScreen(
   viewModel: MediaSearchViewModel,
   onDismiss: () -> Unit,
   onExport: () -> Unit,
-  isIndexingRunning: Boolean,
 ) {
   val versions by viewModel.indexVersions.collectAsState()
   val activeId by viewModel.activeIndexVersionId.collectAsState()
-  val isBusy by viewModel.isIndexMaintenanceRunning.collectAsState()
+  val indexingState by viewModel.indexingUiState.collectAsState()
+  val isBusy = indexingState.isMaintenance
+  val isIndexingActive = indexingState.isRunning
   val indexedIds by viewModel.indexedIds.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
   var showRebuildConfirm by remember { mutableStateOf(false) }
@@ -88,7 +89,9 @@ fun IndexesScreen(
       if (uri != null) viewModel.importIndexFromUri(uri)
     }
 
-  LaunchedEffect(indexedIds.size, isIndexReady) { viewModel.refreshIndexVersions() }
+  LaunchedEffect(indexedIds.size, isIndexReady, indexingState.processed) {
+    viewModel.refreshIndexVersions()
+  }
 
   val activeVersion = versions.firstOrNull { it.id == activeId }
   // Without an active entry the list is still loading; showing it as "other" would be wrong.
@@ -97,7 +100,7 @@ fun IndexesScreen(
   val statusLabel =
     when {
       isBusy -> "Working…"
-      isIndexingRunning -> "Indexing…"
+      isIndexingActive -> "Indexing…"
       else -> "Active"
     }
 

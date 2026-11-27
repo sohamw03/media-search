@@ -6,18 +6,12 @@ import android.net.Uri
 import android.util.Log
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val TAG = "IndexExporter"
 
-/**
- * Writes a transferable copy of the active vector index.
- *
- * The live database is in WAL mode and may be open by search or indexing, so a plain file copy
- * would miss recent rows. SQLite's `VACUUM INTO` produces a complete, self-contained snapshot from
- * a separate connection without stopping either user of the database.
- */
 object IndexExporter {
   sealed interface ExportResult {
     data class Success(val sizeBytes: Long) : ExportResult
@@ -33,14 +27,13 @@ object IndexExporter {
       }
 
       val temp = File.createTempFile("media-search-index-export-", ".db", context.cacheDir)
-      // VACUUM INTO refuses to overwrite an existing file.
       temp.delete()
       try {
         val db =
           SQLiteDatabase.openDatabase(live.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
         try {
-          // A run may hold the write lock for a moment; wait rather than failing immediately.
           db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+          db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
           val escapedPath = temp.absolutePath.replace("'", "''")
           db.execSQL("VACUUM INTO '$escapedPath'")
         } finally {
@@ -65,6 +58,8 @@ object IndexExporter {
         val sizeBytes = temp.length()
         Log.d(TAG, "Exported index: $sizeBytes bytes")
         ExportResult.Success(sizeBytes)
+      } catch (e: CancellationException) {
+        throw e
       } catch (t: Throwable) {
         Log.e(TAG, "Index export failed", t)
         ExportResult.Failure("Couldn't export the index: ${t.message ?: "unknown error"}")
@@ -74,7 +69,7 @@ object IndexExporter {
     }
 
   private fun deleteWithSidecars(db: File) {
-    for (suffix in listOf("-wal", "-shm", "-journal")) {
+    for (suffix in SQLITE_SIDECAR_SUFFIXES) {
       File(db.absolutePath + suffix).delete()
     }
     db.delete()

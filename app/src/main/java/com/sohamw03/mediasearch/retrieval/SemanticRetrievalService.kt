@@ -19,12 +19,12 @@ import com.sohamw03.mediasearch.data.recordBaseAssetId
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
 import com.sohamw03.mediasearch.embedding.toAudioData
-import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.photolibrary.AudioWindow
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sqrt
 import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -243,6 +243,41 @@ open class SemanticRetrievalService(
       val denom = Math.sqrt(norm1.toDouble()) * Math.sqrt(norm2.toDouble())
       return if (denom > 0) (dot / denom).toFloat() else 0f
     }
+
+    /** Only safe to call when [SqliteVectorStore] is closed (e.g. inside `withExclusiveRawSqlite`). */
+    fun findIncompleteRecordAssetIdsClosed(dbFile: File): Set<String> {
+      if (!dbFile.exists()) return emptySet()
+      val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+      try {
+        val present = HashSet<String>()
+        val parents = ArrayList<Pair<String, String>>()
+        db.rawQuery("SELECT record_id, child_ids FROM rag_vector_store", null).use { cursor ->
+          val idCol = cursor.getColumnIndex("record_id")
+          val childCol = cursor.getColumnIndex("child_ids")
+          while (cursor.moveToNext()) {
+            val id = if (idCol >= 0) cursor.getString(idCol) else null
+            if (id.isNullOrBlank()) continue
+            present += id
+            val children = if (childCol >= 0) cursor.getString(childCol) else null
+            if (!children.isNullOrBlank()) parents += id to children
+          }
+        }
+        val incomplete = HashSet<String>()
+        for ((id, children) in parents) {
+          val array = runCatching { JSONArray(children) }.getOrNull() ?: continue
+          for (index in 0 until array.length()) {
+            val child = runCatching { array.getString(index) }.getOrNull() ?: continue
+            if (child !in present) {
+              incomplete += recordBaseAssetId(id)
+              break
+            }
+          }
+        }
+        return incomplete
+      } finally {
+        db.close()
+      }
+    }
   }
 
   private val onDeviceEmbedder: OnDeviceEmbedder? = customEmbedder
@@ -282,8 +317,11 @@ open class SemanticRetrievalService(
 
   /** Guards the one-time load performed by [ensureIndexLoaded]. */
   private val loadMutex = Mutex()
+  private val storeLock = Any()
   @Volatile private var indexLoaded = false
   @Volatile private var isClosed = false
+  private val _isIndexLoaded = MutableStateFlow(false)
+  val isIndexLoaded: StateFlow<Boolean> = _isIndexLoaded.asStateFlow()
 
   /**
    * Initializes the on-device embedder.
@@ -344,16 +382,18 @@ open class SemanticRetrievalService(
   private fun loadIndexedIdsBlocking(replaceExisting: Boolean = false) {
     if (isClosed) return
     try {
-      val ids = vectorStore.getAllRecordIds().toSet()
-      // Only latch after a successful read. A failed read (say, while the database file is being
-      // swapped underneath) must be retried by the next caller instead of pinning this instance to
-      // a permanently empty record set.
-      indexLoaded = true
+      val ids =
+        synchronized(storeLock) {
+          if (isClosed) return
+          vectorStore.getAllRecordIds().toSet()
+        }
       if (replaceExisting) {
         _indexedIds.value = ids
       } else {
         _indexedIds.update { it + ids }
       }
+      indexLoaded = true
+      _isIndexLoaded.value = true
       Log.d(TAG, "Loaded ${ids.size} vector record(s) from database: $databaseName")
     } catch (e: Exception) {
       Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}")
@@ -379,110 +419,153 @@ open class SemanticRetrievalService(
     return withContext(ioDispatcher) { _indexedIds.value }
   }
 
-  suspend fun fetchRecord(id: String): SemanticRetrievalResult? =
-    MediaIndexingCoordinator.withDatabaseIfIdle {
-      ensureIndexLoaded()
-      withContext(ioDispatcher) {
-        val firstWindowId = audioWindowRecordId(id, 0)
-        val recordId =
-          when {
-            id in _indexedIds.value -> id
-            firstWindowId in _indexedIds.value -> firstWindowId
-            else -> _indexedIds.value.firstOrNull { recordBaseAssetId(it) == id }
-          } ?: return@withContext null
-        val record = vectorStore.get(listOf(recordId)).firstOrNull() ?: return@withContext null
-        SemanticRetrievalResult(
-          id = id,
-          embeddings = record.embeddings,
-          metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
-          similarityScore = null,
-        )
-      }
+  suspend fun fetchRecord(id: String): SemanticRetrievalResult? {
+    if (isClosed) return null
+    ensureIndexLoaded()
+    return withContext(ioDispatcher) {
+      if (isClosed) return@withContext null
+      val firstWindowId = audioWindowRecordId(id, 0)
+      val recordId =
+        when {
+          id in _indexedIds.value -> id
+          firstWindowId in _indexedIds.value -> firstWindowId
+          else -> _indexedIds.value.firstOrNull { recordBaseAssetId(it) == id }
+        } ?: return@withContext null
+      val record =
+        synchronized(storeLock) {
+          if (isClosed) return@withContext null
+          vectorStore.get(listOf(recordId)).firstOrNull()
+        } ?: return@withContext null
+      SemanticRetrievalResult(
+        id = id,
+        embeddings = record.embeddings,
+        metadata = decodeMetadataFromStore(record.metadata.orEmpty()),
+        similarityScore = null,
+      )
     }
+  }
+
+  private fun withFingerprint(
+    metadata: Map<String, String>,
+    fingerprint: String?,
+  ): Map<String, String> =
+    if (fingerprint.isNullOrBlank()) metadata else metadata + ("fingerprint" to fingerprint)
 
   suspend fun addRecord(
     id: String,
     imageData: ByteArray,
     metadata: Map<String, String> = emptyMap(),
-  ): Unit = addRecord(id, listOf(imageData), metadata)
+    fingerprint: String? = null,
+    replaceExisting: Boolean = false,
+  ): Unit = addRecord(id, listOf(imageData), metadata, fingerprint, replaceExisting)
 
   suspend fun addRecord(
     id: String,
     imageDataList: List<ByteArray>,
     metadata: Map<String, String> = emptyMap(),
+    fingerprint: String? = null,
+    replaceExisting: Boolean = false,
   ) {
+    if (isClosed) return
     ensureIndexLoaded()
     withContext(ioDispatcher) {
-      if (imageDataList.isEmpty()) return@withContext
+      if (isClosed || imageDataList.isEmpty()) return@withContext
       val taskParts: List<Part> = imageDataList.map { ImagePart(id.toUri(), it) }
+      val effectiveMetadata = withFingerprint(metadata, fingerprint)
+      insertTaskParts(
+        id = id,
+        taskParts = taskParts,
+        metadata = effectiveMetadata,
+        replaceExisting = replaceExisting,
+      ) {
+        generateEmbeddingForImages(imageDataList)
+      }
       forgetMemoryRecords(setOf(id))
-      insertTaskParts(id, taskParts, metadata) { generateEmbeddingForImages(imageDataList) }
       markIndexed(id)
     }
   }
 
-  /**
-   * Indexes [parts] as a single record under [id], embedding them in the order they are listed.
-   *
-   * Everything other than the embedding call matches the image-only [addRecord]: the stored record,
-   * its metadata encoding, and [indexedIds] bookkeeping are modality agnostic.
-   */
   suspend fun addMultimodalRecord(
     id: String,
     parts: List<EmbedPart>,
     metadata: Map<String, String> = emptyMap(),
+    fingerprint: String? = null,
+    replaceExisting: Boolean = false,
   ) {
+    if (isClosed) return
     ensureIndexLoaded()
     withContext(ioDispatcher) {
-      if (parts.isEmpty()) return@withContext
+      if (isClosed || parts.isEmpty()) return@withContext
       val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
+      val effectiveMetadata = withFingerprint(metadata, fingerprint)
+      insertTaskParts(
+        id = id,
+        taskParts = taskParts,
+        metadata = effectiveMetadata,
+        replaceExisting = replaceExisting,
+      ) {
+        generateEmbeddingForParts(parts)
+      }
       forgetMemoryRecords(setOf(id))
-      insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
       markIndexed(id)
     }
   }
 
-  /**
-   * Indexes one record per audio [window] so a short passage is not averaged away by the rest of
-   * the track. Failed inserts are rolled back and the IDs are returned in window order.
-   */
   suspend fun addAudioWindowRecords(
     assetId: String,
     windows: List<AudioWindow>,
     metadata: Map<String, String> = emptyMap(),
+    fingerprint: String? = null,
+    replaceExisting: Boolean = false,
   ): List<String> {
-    if (windows.isEmpty()) return emptyList()
+    if (windows.isEmpty() || isClosed) return emptyList()
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
+      if (isClosed) return@withContext emptyList()
       val ids = List(windows.size) { audioWindowRecordId(assetId, it) }
-      forgetMemoryRecords(ids.toSet())
-      try {
-        windows.forEachIndexed { index, window ->
-          // The embedder call is blocking; stop between windows when the worker is paused.
-          currentCoroutineContext().ensureActive()
-          val id = ids[index]
-          val parts = listOf(EmbedPart.Audio(window.samples))
-          val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
-          insertTaskParts(id, taskParts, metadata) { generateEmbeddingForParts(parts) }
-        }
-      } catch (t: Throwable) {
-        runCatching { deleteIdsBlocking(ids) }
-          .onFailure { Log.w(TAG, "Could not roll back audio windows for $assetId", it) }
-        throw t
+      val encodedMetadata = encodeMetadataForStore(withFingerprint(metadata, fingerprint))
+      val records = ArrayList<RetrievalRecord>(windows.size)
+      windows.forEachIndexed { index, window ->
+        currentCoroutineContext().ensureActive()
+        if (isClosed) return@withContext emptyList()
+        val id = ids[index]
+        val parts = listOf(EmbedPart.Audio(window.samples))
+        val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
+        val embedding = generateEmbeddingForParts(parts)
+        records += RetrievalRecord(id, taskParts, embedding, encodedMetadata, null, null)
       }
-      _indexedIds.update { it + ids.toSet() }
+      val staleIds =
+        if (replaceExisting) {
+          _indexedIds.value.filter { baseAssetIdOf(it) == baseAssetIdOf(assetId) }
+        } else {
+          emptyList()
+        }
+      synchronized(storeLock) {
+        if (isClosed) return@withContext emptyList()
+        if (staleIds.isNotEmpty()) {
+          deleteIdsBlockingLocked(staleIds)
+        }
+        vectorStore.upsert(records)
+      }
+      val staleSet = staleIds.toSet()
+      val idSet = ids.toSet()
+      _indexedIds.update { (it - staleSet) + idSet }
+      forgetMemoryRecords(staleSet + idSet)
       ids
     }
   }
 
-  private fun insertTaskParts(
+  private suspend fun insertTaskParts(
     id: String,
     taskParts: List<Part>,
     metadata: Map<String, String>,
+    replaceExisting: Boolean = false,
     computeEmbedding: () -> FloatArray,
   ) {
     val encodedMetadata = encodeMetadataForStore(metadata)
     val embedding = computeEmbedding()
+    currentCoroutineContext().ensureActive()
+    if (isClosed) return
     val record =
       RetrievalRecord(
         id,
@@ -492,7 +575,24 @@ open class SemanticRetrievalService(
         /* parentId= */ null,
         /* childIds= */ null,
       )
-    vectorStore.upsert(listOf(record))
+    val staleIds =
+      if (replaceExisting) {
+        _indexedIds.value.filter { baseAssetIdOf(it) == baseAssetIdOf(id) }
+      } else {
+        emptyList()
+      }
+    synchronized(storeLock) {
+      if (isClosed) return
+      if (staleIds.isNotEmpty()) {
+        deleteIdsBlockingLocked(staleIds)
+      }
+      vectorStore.upsert(listOf(record))
+    }
+    if (staleIds.isNotEmpty()) {
+      val staleSet = staleIds.toSet()
+      _indexedIds.update { it - staleSet }
+      forgetMemoryRecords(staleSet)
+    }
   }
 
   private fun markIndexed(id: String) {
@@ -520,13 +620,19 @@ open class SemanticRetrievalService(
    * then restores only the snapshot of an item whose replacement embedding failed.
    */
   suspend fun snapshotRecordsForAssets(assetIds: Set<String>): Map<String, RecordSnapshot> {
-    if (assetIds.isEmpty()) return emptyMap()
+    if (assetIds.isEmpty() || isClosed) return emptyMap()
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
+      if (isClosed) return@withContext emptyMap()
       val matches = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
       val grouped = HashMap<String, MutableList<RetrievalRecord>>()
       for (batch in matches.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
-        for (record in vectorStore.get(batch)) {
+        val records =
+          synchronized(storeLock) {
+            if (isClosed) return@withContext emptyMap()
+            vectorStore.get(batch)
+          }
+        for (record in records) {
           grouped.getOrPut(baseAssetIdOf(record.id)) { mutableListOf() }.add(record)
         }
       }
@@ -536,11 +642,15 @@ open class SemanticRetrievalService(
 
   /** Puts a snapshot back after a failed re-index so the previous embedding stays searchable. */
   suspend fun restoreRecords(snapshot: RecordSnapshot) {
-    if (snapshot.records.isEmpty()) return
+    if (snapshot.records.isEmpty() || isClosed) return
     // Restoration must finish even when the worker is being cancelled, or the old vector is lost.
     withContext(ioDispatcher + NonCancellable) {
+      if (isClosed) return@withContext
       for (batch in snapshot.records.chunked(STORE_DELETE_BATCH_SIZE)) {
-        vectorStore.upsert(batch)
+        synchronized(storeLock) {
+          if (isClosed) return@withContext
+          vectorStore.upsert(batch)
+        }
       }
       val ids = snapshot.records.map { it.id }.toSet()
       _indexedIds.update { it + ids }
@@ -558,8 +668,10 @@ open class SemanticRetrievalService(
   }
 
   suspend fun deleteAllRecords() {
+    if (isClosed) return
     ensureIndexLoaded()
     withContext(ioDispatcher) {
+      if (isClosed) return@withContext
       val ids = _indexedIds.value.toList()
       if (ids.isNotEmpty()) {
         deleteIdsBlocking(ids)
@@ -577,24 +689,17 @@ open class SemanticRetrievalService(
     }
   }
 
-  /**
-   * Deletes every record that belongs to any of [assetIds] and returns how many rows were removed.
-   *
-   * A record belongs to an asset when its ID is the asset ID itself or extends it - indexer-made
-   * child rows such as keyframe parts are named `<assetId>_part_<n>`, and windowed audio records
-   * are namespaced as `<assetId>/<window>`. The matches are collected in one pass over
-   * [indexedIds] and deleted in batches, so clearing a whole excluded folder costs a handful of
-   * store operations instead of two per asset.
-   */
   suspend fun deleteRecordsForAssets(assetIds: Set<String>): Int {
-    if (assetIds.isEmpty()) return 0
+    if (assetIds.isEmpty() || isClosed) return 0
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
+      if (isClosed) return@withContext 0
       val matches = _indexedIds.value.filter { baseAssetIdOf(it) in assetIds }
       if (matches.isEmpty()) return@withContext 0
       deleteIdsBlocking(matches)
-      _indexedIds.update { it - matches.toSet() }
-      forgetMemoryRecords(matches.toSet())
+      val matchSet = matches.toSet()
+      _indexedIds.update { it - matchSet }
+      forgetMemoryRecords(matchSet)
       matches.size
     }
   }
@@ -671,70 +776,42 @@ open class SemanticRetrievalService(
     }
   }
 
-  /** Stored metadata of every document row, keyed by base document ID. */
-  suspend fun fetchDocumentMetadata(): Map<String, String> =
-    withContext(ioDispatcher) {
-      val file = activeDatabaseFile()
-      if (!file.exists()) return@withContext emptyMap()
-      val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      try {
-        val metadata = HashMap<String, String>()
-        db.rawQuery(
-            "SELECT record_id, metadata FROM rag_vector_store " +
-              "WHERE metadata IS NOT NULL AND record_id LIKE 'doc:%'",
-            null,
-          )
-          .use { cursor ->
-            val idCol = cursor.getColumnIndex("record_id")
-            val metaCol = cursor.getColumnIndex("metadata")
-            while (cursor.moveToNext()) {
-              val id = if (idCol >= 0) cursor.getString(idCol) else null
-              val meta = if (metaCol >= 0) cursor.getString(metaCol) else null
-              if (id.isNullOrBlank() || meta.isNullOrBlank()) continue
-              metadata.putIfAbsent(baseAssetIdOf(id), meta)
-            }
+  suspend fun fetchRecordMetadata(recordIds: Collection<String>): Map<String, Map<String, String>> {
+    if (recordIds.isEmpty() || isClosed) return emptyMap()
+    ensureIndexLoaded()
+    return withContext(ioDispatcher) {
+      if (isClosed) return@withContext emptyMap()
+      val result = HashMap<String, Map<String, String>>(recordIds.size)
+      for (batch in recordIds.distinct().chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
+        val records =
+          synchronized(storeLock) {
+            if (isClosed) return@withContext result
+            vectorStore.get(batch)
           }
-        metadata
-      } finally {
-        db.close()
+        for (record in records) {
+          val decoded = decodeMetadataFromStore(record.metadata.orEmpty())
+          if (decoded.isNotEmpty()) {
+            result[record.id] = decoded
+          }
+        }
       }
+      result
     }
+  }
 
-  suspend fun incompleteRecordAssetIds(): Set<String> =
-    withContext(ioDispatcher) {
-      val file = activeDatabaseFile()
-      if (!file.exists()) return@withContext emptySet()
-      val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      try {
-        val present = HashSet<String>()
-        val parents = ArrayList<Pair<String, String>>()
-        db.rawQuery("SELECT record_id, child_ids FROM rag_vector_store", null).use { cursor ->
-          val idCol = cursor.getColumnIndex("record_id")
-          val childCol = cursor.getColumnIndex("child_ids")
-          while (cursor.moveToNext()) {
-            val id = if (idCol >= 0) cursor.getString(idCol) else null
-            if (id.isNullOrBlank()) continue
-            present += id
-            val children = if (childCol >= 0) cursor.getString(childCol) else null
-            if (!children.isNullOrBlank()) parents += id to children
-          }
-        }
-        val incomplete = HashSet<String>()
-        for ((id, children) in parents) {
-          val array = runCatching { JSONArray(children) }.getOrNull() ?: continue
-          for (index in 0 until array.length()) {
-            val child = runCatching { array.getString(index) }.getOrNull() ?: continue
-            if (child !in present) {
-              incomplete += baseAssetIdOf(id)
-              break
-            }
-          }
-        }
-        incomplete
-      } finally {
-        db.close()
-      }
+  /** Stored metadata of every document row, keyed by base document ID. */
+  suspend fun fetchDocumentMetadata(): Map<String, String> {
+    if (isClosed) return emptyMap()
+    ensureIndexLoaded()
+    val docIds = _indexedIds.value.filter { it.startsWith("doc:") }
+    if (docIds.isEmpty()) return emptyMap()
+    val rawMeta = fetchRecordMetadata(docIds)
+    val result = HashMap<String, String>(rawMeta.size)
+    for ((id, map) in rawMeta) {
+      result.putIfAbsent(baseAssetIdOf(id), JSONObject(map).toString())
     }
+    return result
+  }
 
   /** The file this service's vector store lives in, matching how [ModelProvider] resolves names. */
   private fun activeDatabaseFile(): File {
@@ -764,6 +841,13 @@ open class SemanticRetrievalService(
    * store is called directly instead of performing every deletion twice.
    */
   private fun deleteIdsBlocking(ids: List<String>) {
+    synchronized(storeLock) {
+      if (isClosed) return
+      deleteIdsBlockingLocked(ids)
+    }
+  }
+
+  private fun deleteIdsBlockingLocked(ids: List<String>) {
     for (batch in ids.chunked(STORE_DELETE_BATCH_SIZE)) {
       vectorStore.delete(batch)
     }
@@ -814,10 +898,11 @@ open class SemanticRetrievalService(
    * runs pays for the handful of rows added since the previous query.
    */
   private suspend fun ensureMemoryIndex() {
-    MediaIndexingCoordinator.withDatabaseIfIdle { ensureMemoryIndexLocked() }
+    ensureMemoryIndexLocked()
   }
 
   private suspend fun ensureMemoryIndexLocked() {
+    if (isClosed) return
     ensureIndexLoaded()
     if (memoryIndexReady && memoryRecordIds == _indexedIds.value) return
     memoryIndexMutex.withLock {
@@ -825,6 +910,7 @@ open class SemanticRetrievalService(
       val ids = _indexedIds.value
       if (memoryIndexReady && ids == memoryRecordIds) return
       withContext(ioDispatcher) {
+        if (isClosed) return@withContext
         val cappedIds =
           if (ids.size <= MAX_MEMORY_INDEX_RECORDS) ids
           else ids.asSequence().take(MAX_MEMORY_INDEX_RECORDS).toSet()
@@ -833,7 +919,12 @@ open class SemanticRetrievalService(
         val additions = ArrayList<MemoryRecord>(missing.size)
         val fetched = HashSet<String>(missing.size)
         for (batch in missing.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
-          for (record in vectorStore.get(batch)) {
+          val records =
+            synchronized(storeLock) {
+              if (isClosed) return@withContext
+              vectorStore.get(batch)
+            }
+          for (record in records) {
             fetched += record.id
             if (record.embeddings.isNotEmpty()) {
               additions += MemoryRecord(record.id, record.embeddings, recordKind(record))
@@ -975,11 +1066,16 @@ open class SemanticRetrievalService(
     // through it instead of the in-memory copy.
     ensureIndexLoaded()
     return withContext(ioDispatcher) {
+      if (isClosed) return@withContext emptyList()
       val startedAt = System.nanoTime()
       val encodedFilter = encodeMetadataForStore(metadataFilter)
       val queryVec = generateEmbeddingForText(normalizedQuery)
-      vectorStore
-        .search(queryVec, limit, encodedFilter)
+      val hits =
+        synchronized(storeLock) {
+          if (isClosed) return@withContext emptyList()
+          vectorStore.search(queryVec, limit, encodedFilter)
+        }
+      hits
         .map { record ->
           val emb = record.embeddings
           SemanticRetrievalResult(
@@ -1110,12 +1206,14 @@ open class SemanticRetrievalService(
   override fun close() {
     if (isClosed) return
     isClosed = true
-    // Release the embedding copies promptly; a rebuilt service loads its own.
+    indexLoaded = false
+    _isIndexLoaded.value = false
     memoryRecords = emptyList()
     memoryRecordIds = emptySet()
+    memoryIndexReady = false
     synchronized(textEmbeddingCacheLock) { textEmbeddingCache.clear() }
     try {
-      vectorStore.close()
+      synchronized(storeLock) { vectorStore.close() }
     } catch (e: Exception) {
       Log.w(TAG, "Error closing VectorStore", e)
     }

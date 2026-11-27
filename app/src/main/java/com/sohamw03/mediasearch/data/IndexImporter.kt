@@ -5,54 +5,36 @@ import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.util.Log
 import com.sohamw03.mediasearch.documents.documentFileFromMetadata
+import com.sohamw03.mediasearch.indexing.IndexingPlanner
 import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.retrieval.ModelProvider
+import com.sohamw03.mediasearch.retrieval.ParkedRecordStore
+import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val TAG = "IndexImporter"
-
-/** Keeps DELETE statements below SQLite's bound-parameter limit. */
 private const val SQLITE_DELETE_BATCH_SIZE = 900
 
-/**
- * Installs an existing vector index database into the app.
- *
- * The app does not ship a pre-built index; instead the user can pick a database file (for example
- * one exported from another install of this app) through the Indexes screen. The file must be a
- * MediaPipe `SqliteVectorStore` database (`rag_vector_store` table with embeddings), and it
- * becomes the app's active index.
- */
 object IndexImporter {
-  /** Anything smaller than this is treated as a truncated or invalid database. */
   private const val MIN_VALID_DB_BYTES = 64L * 1024
-
   private const val VECTOR_TABLE = "rag_vector_store"
+  private val REQUIRED_COLUMNS = setOf("record_id", "embeddings", "metadata", "child_ids")
 
-  sealed interface ImportResult {
-    data class Success(val itemCount: Int, val sizeBytes: Long) : ImportResult
+  data class ImportResult(
+    val activeCount: Int,
+    val parkedCount: Int,
+    val removedMissingCount: Int,
+    val versionId: String,
+  )
 
-    data class Failure(val message: String) : ImportResult
-  }
-
-  /**
-   * Finishes or undoes an import that was interrupted by process death.
-   *
-   * Import parks the current database at `<name>.previous` while the selected file is installed.
-   * If the process died in that window the live path is missing (or holds a partial copy) and the
-   * parked file is the only complete index. This must run before anything opens the vector store;
-   * otherwise the next import would sweep the parked file and the user's index would be gone.
-   *
-   * @return true when a database was restored from the parked copy.
-   */
   fun recoverInterruptedImport(context: Context): Boolean {
     val target = File(ModelProvider.databasePath(context))
     val dir = target.parentFile ?: return false
     val tmp = File(dir, "${target.name}.import")
     val backup = File(dir, "${target.name}.previous")
-    // A partially copied import is never usable.
     deleteWithSidecars(tmp)
     if (!backup.exists()) return false
 
@@ -63,17 +45,13 @@ object IndexImporter {
         backup.renameTo(target) ||
           runCatching {
             backup.copyTo(target, overwrite = true)
-            // A short copy still starts with the SQLite header, so compare the full length.
             target.length() == backup.length()
           }.getOrDefault(false)
       if (!restored) {
         Log.e(TAG, "Could not restore the parked index at ${backup.absolutePath}")
-        // Never leave a half-written live file next to the only good copy: the next launch
-        // would treat it as intact and delete the parked database.
         deleteWithSidecars(target)
         return false
       }
-      // The parked WAL/journal belongs to the restored database.
       for (suffix in SQLITE_SIDECAR_SUFFIXES) {
         val parked = File(dir, backup.name + suffix)
         val live = File(dir, target.name + suffix)
@@ -84,7 +62,6 @@ object IndexImporter {
       return true
     }
 
-    // The live database is intact, so the parked rollback is stale.
     deleteWithSidecars(backup)
     for (suffix in SQLITE_SIDECAR_SUFFIXES) {
       File(dir, backup.name + suffix).delete()
@@ -92,190 +69,264 @@ object IndexImporter {
     return false
   }
 
-  /**
-   * Copies the database at [uri] over the app's vector store, after validating it.
-   *
-   * The current database is kept aside as a rollback until the new file is in place, so a failed
-   * import cannot destroy the existing index.
-   */
-  suspend fun importFromUri(context: Context, uri: Uri): ImportResult =
+  suspend fun importFromUri(
+    context: Context,
+    uri: Uri,
+    enabledAssetIds: Set<String>?,
+    allDiskMediaIds: Set<String>?,
+    existingDocIds: Set<String>?,
+    allFilesGranted: Boolean,
+  ): ImportResult =
     withContext(Dispatchers.IO) {
       val target = File(ModelProvider.databasePath(context))
-      val dir = target.parentFile
-      if (dir == null) {
-        return@withContext ImportResult.Failure("The index directory is unavailable.")
-      }
+      val dir = target.parentFile ?: throw IllegalStateException("The index directory is unavailable.")
       dir.mkdirs()
 
-      // Settle any earlier interrupted import before looking at the scratch files, so a stale
-      // `.previous` is either restored or removed deliberately rather than swept.
       recoverInterruptedImport(context)
 
       val tmp = File(dir, "${target.name}.import")
       val backup = File(dir, "${target.name}.previous")
-      // Sweep the scratch file and its sidecars from previous attempts.
       deleteWithSidecars(tmp)
 
+      var swapped = false
       try {
-        val input = context.contentResolver.openInputStream(uri)
-        if (input == null) {
-          return@withContext ImportResult.Failure("Couldn't open the selected file.")
-        }
+        val input =
+          context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Couldn't open the selected file.")
         input.use { source ->
           tmp.outputStream().use { dest -> source.copyTo(dest, bufferSize = 1 shl 20) }
         }
 
-        if (tmp.length() < MIN_VALID_DB_BYTES) {
-          deleteWithSidecars(tmp)
-          return@withContext ImportResult.Failure("That file is too small to be an index database.")
-        }
-        val rowCount = countVectorRows(tmp)
-        if (rowCount == null) {
-          deleteWithSidecars(tmp)
-          return@withContext ImportResult.Failure(
-            "That file isn't a Media Search index (no vector data found)."
-          )
-        }
-        if (rowCount == 0) {
-          deleteWithSidecars(tmp)
-          return@withContext ImportResult.Failure("That index contains no usable vectors.")
-        }
+        validateTempDatabase(tmp)
 
-        // Swap the files, keeping the current database - and its SQLite sidecar files - as a
-        // rollback until the new one is in place. The sidecars matter: SQLite locates "-wal",
-        // "-shm" and "-journal" files by name next to the database, so a stale sidecar left over
-        // from the old database makes the freshly imported one read as empty (or refuse to open).
-        val sidecarSuffixes = listOf("-wal", "-shm", "-journal")
         if (target.exists() && !target.renameTo(backup)) {
           deleteWithSidecars(tmp)
-          return@withContext ImportResult.Failure("Couldn't replace the current index.")
+          throw IllegalStateException("Couldn't replace the current index.")
         }
         val parkedSidecars = mutableListOf<Pair<File, File>>()
-        for (suffix in sidecarSuffixes) {
+        for (suffix in SQLITE_SIDECAR_SUFFIXES) {
           val from = File(dir, target.name + suffix)
           val to = File(dir, backup.name + suffix)
           to.delete()
-          if (from.exists() && from.renameTo(to)) parkedSidecars.add(Pair(from, to))
+          if (from.exists() && from.renameTo(to)) parkedSidecars.add(from to to)
         }
 
         deleteSidecars(tmp)
-        // Rename rather than copy over the live file: a copy interrupted by process death would
-        // leave a truncated database whose SQLite header still looks valid, and startup recovery
-        // would then discard the parked rollback.
-        val installed = tmp.renameTo(target)
-        if (!installed) {
+        if (!tmp.renameTo(target)) {
           deleteWithSidecars(tmp)
-          // Put the previous database back, sidecars and all.
           if (backup.exists()) {
             target.delete()
             backup.renameTo(target)
             for ((from, to) in parkedSidecars) if (to.exists()) to.renameTo(from)
           }
-          return@withContext ImportResult.Failure("Couldn't write the index into app storage.")
+          throw IllegalStateException("Couldn't write the index into app storage.")
         }
+        swapped = true
         backup.delete()
-        // Remove the parked sidecars once the new database is in place, and sweep any strays a
-        // still-winding-down indexing worker may have recreated for the old file.
-        for (suffix in sidecarSuffixes) {
+        for (suffix in SQLITE_SIDECAR_SUFFIXES) {
           File(dir, backup.name + suffix).delete()
           File(dir, target.name + suffix).delete()
         }
 
-        val stats = IndexCatalog.readDbStats(target)
-        Log.d(TAG, "Imported index: ${stats.itemCount} items, ${stats.fileBytes} bytes")
-        ImportResult.Success(itemCount = stats.itemCount, sizeBytes = stats.fileBytes)
-      } catch (t: Throwable) {
-        Log.e(TAG, "Index import failed", t)
-        deleteWithSidecars(tmp)
-        ImportResult.Failure("Import failed: ${t.message ?: "unknown error"}")
-      }
-    }
-
-  /** Result of dropping imported rows whose files are not on this device. */
-  data class LibraryPruneResult(
-    val removedAssetIds: Set<String>,
-    /** Distinct items left after the deletion, or null when the check itself failed. */
-    val itemCount: Int?,
-    val sizeBytes: Long,
-  )
-
-  /**
-   * Deletes rows in the active index whose file is provably gone.
-   *
-   * Media is checked against [mediaIds], the complete set of IDs MediaStore knows, rather than the
-   * folders that are currently enabled: an imported index legitimately covers folders the user has
-   * not switched on yet, and those rows must survive until the file itself disappears. Documents are
-   * checked by the file their stored metadata points at.
-   *
-   * This runs while the import holds the exclusive database lock and before the retrieval service
-   * opens the file, so a plain SQLite write is safe. [pruneMedia] must only be true when the caller
-   * read MediaStore completely; a failed query must never look like "every file was deleted".
-   */
-  suspend fun pruneRecordsNotInLibrary(
-    context: Context,
-    mediaIds: Set<String>,
-    pruneMedia: Boolean,
-  ): LibraryPruneResult =
-    withContext(Dispatchers.IO) {
-      val file = File(ModelProvider.databasePath(context))
-      if (!file.exists()) return@withContext LibraryPruneResult(emptySet(), 0, 0)
-      var removed = emptySet<String>()
-      var remaining: Int? = null
-      try {
-        val db =
-          SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
-        try {
-          val recordIds = LinkedHashSet<String>()
-          db.rawQuery("SELECT record_id FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
-            .use { cursor ->
-              while (cursor.moveToNext()) cursor.getString(0)?.let(recordIds::add)
-            }
-          val missing =
-            missingRecordAssetIds(
-              recordIds = recordIds,
-              mediaIds = mediaIds,
-              documentFiles = documentFilesByBase(db),
-              pruneMedia = pruneMedia,
-            )
-          if (missing.isNotEmpty()) {
-            val rows = recordIds.filter { recordBaseAssetId(it) in missing }
-            db.beginTransaction()
-            try {
-              for (batch in rows.chunked(SQLITE_DELETE_BATCH_SIZE)) {
-                val placeholders = batch.joinToString(",") { "?" }
-                db.delete(VECTOR_TABLE, "record_id IN ($placeholders)", batch.toTypedArray())
-              }
-              db.setTransactionSuccessful()
-            } finally {
-              db.endTransaction()
-            }
-            removed = missing
-          }
-          remaining =
-            recordIds
-              .asSequence()
-              .map { recordBaseAssetId(it) }
-              .filter { it !in removed }
-              .toHashSet()
-              .size
-        } finally {
-          db.close()
+        val incompleteIds = SemanticRetrievalService.findIncompleteRecordAssetIdsClosed(target)
+        if (incompleteIds.isNotEmpty()) {
+          deleteAssetsFromDbFile(target, incompleteIds)
         }
+
+        val snapshot = readPresentRecords(target)
+        val newVersionId =
+          IndexCatalog.registerImported(
+            context = context,
+            itemCount = snapshot.presentAssetIds.size,
+            sizeBytes = target.length(),
+          )
+
+        val activeCount: Int
+        val parkedCount: Int
+        val removedMissingCount: Int
+
+        if (allFilesGranted && enabledAssetIds != null) {
+          val partition =
+            IndexingPlanner.partitionImportedAssets(
+              presentAssetIds = snapshot.presentAssetIds,
+              enabledAssetIds = enabledAssetIds,
+              allDiskMediaIds = allDiskMediaIds,
+              existingDocIds = existingDocIds ?: emptySet(),
+            )
+          if (partition.missingIds.isNotEmpty()) {
+            deleteAssetsFromDbFile(target, partition.missingIds)
+          }
+          if (partition.toParkIds.isNotEmpty()) {
+            ParkedRecordStore.parkFromDbFile(
+              liveDbFile = target,
+              parkedDbFile = IndexSidecars.parkedDbFile(context, newVersionId),
+              assetIds = partition.toParkIds,
+            )
+          }
+          activeCount = partition.activeIds.size
+          parkedCount = partition.toParkIds.size
+          removedMissingCount = partition.missingIds.size
+        } else {
+          val missingIds =
+            missingRecordAssetIds(
+              recordIds = snapshot.recordIds,
+              mediaIds = allDiskMediaIds ?: emptySet(),
+              documentFiles = snapshot.documentFiles,
+              pruneMedia = allFilesGranted && !allDiskMediaIds.isNullOrEmpty(),
+            )
+          if (missingIds.isNotEmpty()) {
+            deleteAssetsFromDbFile(target, missingIds)
+          }
+          activeCount = (snapshot.presentAssetIds - missingIds).size
+          parkedCount = 0
+          removedMissingCount = missingIds.size
+        }
+
+        checkpointAndCloseFile(target)
+        Log.d(
+          TAG,
+          "Imported index $newVersionId: active=$activeCount, parked=$parkedCount, removed=$removedMissingCount",
+        )
+        ImportResult(
+          activeCount = activeCount,
+          parkedCount = parkedCount,
+          removedMissingCount = removedMissingCount,
+          versionId = newVersionId,
+        )
       } catch (e: CancellationException) {
+        if (!swapped) deleteWithSidecars(tmp)
         throw e
       } catch (t: Throwable) {
-        Log.w(TAG, "Could not check the imported index against the device library", t)
-        return@withContext LibraryPruneResult(emptySet(), null, file.length())
+        if (!swapped) deleteWithSidecars(tmp)
+        Log.e(TAG, "Index import failed", t)
+        throw t
       }
-      val result = LibraryPruneResult(removed, remaining, file.length())
-      Log.d(
-        TAG,
-        "Imported index covers ${result.itemCount} item(s); removed ${removed.size} missing file(s)",
-      )
-      result
     }
 
-  /** File behind each stored document row, keyed by base document ID. */
+  private fun validateTempDatabase(file: File) {
+    if (file.length() < MIN_VALID_DB_BYTES) {
+      throw IllegalStateException("That file is too small to be an index database.")
+    }
+    if (!looksLikeSqliteDatabase(file)) {
+      throw IllegalStateException("That file isn't a valid SQLite database.")
+    }
+    val db =
+      try {
+        SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+      } catch (t: Throwable) {
+        throw IllegalStateException("That file isn't a readable SQLite database.", t)
+      }
+    try {
+      val quickCheckOk =
+        db.rawQuery("PRAGMA quick_check", null).use { cursor ->
+          cursor.moveToFirst() && cursor.getString(0).equals("ok", ignoreCase = true)
+        }
+      if (!quickCheckOk) {
+        throw IllegalStateException("That index database failed integrity verification.")
+      }
+      val tableExists =
+        db.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+            arrayOf(VECTOR_TABLE),
+          )
+          .use { it.moveToFirst() }
+      if (!tableExists) {
+        throw IllegalStateException("That file isn't a Media Search index (no vector data found).")
+      }
+      val columns = HashSet<String>()
+      db.rawQuery("PRAGMA table_info($VECTOR_TABLE)", null).use { cursor ->
+        val nameCol = cursor.getColumnIndex("name")
+        while (cursor.moveToNext()) {
+          if (nameCol >= 0) {
+            cursor.getString(nameCol)?.let(columns::add)
+          }
+        }
+      }
+      if (!columns.containsAll(REQUIRED_COLUMNS)) {
+        throw IllegalStateException("That file isn't a compatible Media Search index.")
+      }
+      val rowCount =
+        db.rawQuery("SELECT count(*) FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
+          .use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+      if (rowCount <= 0) {
+        throw IllegalStateException("That index contains no usable vectors.")
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  private data class PresentRecordsSnapshot(
+    val recordIds: Set<String>,
+    val presentAssetIds: Set<String>,
+    val documentFiles: Map<String, File>,
+  )
+
+  private fun readPresentRecords(dbFile: File): PresentRecordsSnapshot {
+    val recordIds = LinkedHashSet<String>()
+    val presentAssetIds = LinkedHashSet<String>()
+    val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+    try {
+      db.rawQuery("SELECT record_id FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
+        .use { cursor ->
+          while (cursor.moveToNext()) {
+            val id = cursor.getString(0) ?: continue
+            recordIds += id
+            presentAssetIds += recordBaseAssetId(id)
+          }
+        }
+      val documentFiles = documentFilesByBase(db)
+      return PresentRecordsSnapshot(
+        recordIds = recordIds,
+        presentAssetIds = presentAssetIds,
+        documentFiles = documentFiles,
+      )
+    } finally {
+      db.close()
+    }
+  }
+
+  private fun deleteAssetsFromDbFile(dbFile: File, assetIds: Set<String>) {
+    if (assetIds.isEmpty() || !dbFile.exists()) return
+    val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+    try {
+      val matchingRows = mutableListOf<String>()
+      db.rawQuery("SELECT record_id FROM $VECTOR_TABLE", null).use { cursor ->
+        while (cursor.moveToNext()) {
+          val recordId = cursor.getString(0) ?: continue
+          if (recordBaseAssetId(recordId) in assetIds) {
+            matchingRows += recordId
+          }
+        }
+      }
+      if (matchingRows.isNotEmpty()) {
+        db.beginTransaction()
+        try {
+          for (batch in matchingRows.chunked(SQLITE_DELETE_BATCH_SIZE)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            db.delete(VECTOR_TABLE, "record_id IN ($placeholders)", batch.toTypedArray())
+          }
+          db.setTransactionSuccessful()
+        } finally {
+          db.endTransaction()
+        }
+      }
+      db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+    } finally {
+      db.close()
+    }
+  }
+
+  private fun checkpointAndCloseFile(dbFile: File) {
+    if (!dbFile.exists()) return
+    val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+    try {
+      db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+    } finally {
+      db.close()
+    }
+  }
+
   private fun documentFilesByBase(db: SQLiteDatabase): Map<String, File> {
     val files = HashMap<String, File>()
     db.rawQuery(
@@ -293,40 +344,14 @@ object IndexImporter {
     return files
   }
 
-  /** Deletes a scratch database and any SQLite sidecar files it may have created. */
   private fun deleteWithSidecars(db: File) {
     deleteSidecars(db)
     db.delete()
   }
 
   private fun deleteSidecars(db: File) {
-    for (suffix in listOf("-wal", "-shm", "-journal")) {
+    for (suffix in SQLITE_SIDECAR_SUFFIXES) {
       File(db.absolutePath + suffix).delete()
     }
   }
-
-  /** Returns the number of embedded records in [file], or `null` when it is not a vector database. */
-  private fun countVectorRows(file: File): Int? =
-    try {
-      val db = SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      try {
-        val tableExists =
-          db.rawQuery(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
-              arrayOf(VECTOR_TABLE),
-            )
-            .use { it.moveToFirst() }
-        if (!tableExists) {
-          null
-        } else {
-          db.rawQuery("SELECT count(*) FROM $VECTOR_TABLE WHERE embeddings IS NOT NULL", null)
-            .use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
-        }
-      } finally {
-        db.close()
-      }
-    } catch (t: Throwable) {
-      Log.w(TAG, "Not a readable SQLite database: ${file.name}", t)
-      null
-    }
 }

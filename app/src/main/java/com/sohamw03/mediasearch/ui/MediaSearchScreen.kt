@@ -188,12 +188,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.work.WorkInfo
-import androidx.work.WorkManager
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.documents.DocumentAsset
+import com.sohamw03.mediasearch.indexing.IndexingDisplayState
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
-import com.sohamw03.mediasearch.indexing.MediaIndexingWorker
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
 import com.sohamw03.mediasearch.search.SearchAttachment
@@ -405,97 +403,16 @@ fun MediaSearchApp(viewModel: MediaSearchViewModel = viewModel()) {
  */
 @Composable
 fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
-  val context = LocalContext.current
   val isCameraActive by viewModel.isLiveCameraSearchActive.collectAsState()
   val gridState = rememberLazyGridState()
-
-  val workManager = remember { WorkManager.getInstance(context) }
-  // Hoisted: building this flow inside composition re-registered the WorkManager observer and
-  // re-queried its database on every recomposition (including every keystroke).
-  val workInfosFlow =
-    remember(workManager) {
-      workManager.getWorkInfosForUniqueWorkFlow(MediaIndexingWorker.UNIQUE_WORK_NAME)
-    }
-  // The raw WorkInfo list changes once per indexed item. Only the running flag and the folded
-  // progress IDs are observed, so per-item progress does not recompose the grid.
-  var isIndexingRunning by remember { mutableStateOf(false) }
-  var lastIndexingRunFailed by remember { mutableStateOf(false) }
-  // The worker's per-item snapshot, the single source the notification also reads. It is only
-  // consulted while a run is active; at rest the library and index below are authoritative.
-  var workerProcessed by remember { mutableStateOf(0) }
-  var workerTotal by remember { mutableStateOf(0) }
-  var workerFailed by remember { mutableStateOf(0) }
-
-  LaunchedEffect(workInfosFlow) {
-    workInfosFlow.collect { infos ->
-      isIndexingRunning = infos.any { !it.state.isFinished }
-      lastIndexingRunFailed = infos.lastOrNull()?.state == WorkInfo.State.FAILED
-      val running = infos.lastOrNull { it.state == WorkInfo.State.RUNNING }
-      if (running != null) {
-        val progress = running.progress
-        workerProcessed = progress.getInt(MediaIndexingWorker.PROGRESS_KEY_PROCESSED, 0)
-        workerTotal = progress.getInt(MediaIndexingWorker.PROGRESS_KEY_TOTAL, 0)
-        workerFailed = progress.getInt(MediaIndexingWorker.PROGRESS_KEY_FAILED, 0)
-      }
-      val recentIds =
-        infos
-          .filter { it.state == WorkInfo.State.RUNNING }
-          .flatMap { info ->
-            info.progress
-              .getNullableStringArray(MediaIndexingWorker.PROGRESS_KEY_RECENT_IDS)
-              ?.filterNotNull()
-              .orEmpty()
-          }
-      viewModel.addRecentlyIndexedIds(recentIds)
-      viewModel.syncIndexThrottled(force = false)
-    }
-  }
-
-  val indexingPaused by viewModel.indexingPaused.collectAsState()
-  val folderApplyRunning by viewModel.isApplyingFolderChanges.collectAsState()
-  val indexMaintenanceRunning by viewModel.isIndexMaintenanceRunning.collectAsState()
-
-  // WorkManager's unique-work chain briefly drops the only non-finished entry while a run is
-  // replaced: the old work is CANCELLED and its successor is not in the list yet. Folder Apply
-  // and index maintenance cancel and re-enqueue too, and their database work can outlast that
-  // window. Keep the last active state through the whole operation so the card's title, bar, and
-  // play/pause button cannot flap; a user pause always wins immediately.
-  var isIndexingActive by remember { mutableStateOf(false) }
-  LaunchedEffect(
-    isIndexingRunning,
-    indexingPaused,
-    folderApplyRunning,
-    indexMaintenanceRunning,
-  ) {
-    when {
-      indexingPaused -> isIndexingActive = false
-      isIndexingRunning -> isIndexingActive = true
-      // Hold the current state; a successor is expected, or the operation was already idle.
-      folderApplyRunning || indexMaintenanceRunning -> Unit
-      isIndexingActive -> {
-        delay(INDEXING_ACTIVE_GRACE_MS)
-        isIndexingActive = false
-      }
-    }
-  }
-
-  // A finished WorkInfo stays in the unique-work chain, so `any { isFinished }` was permanently
-  // true and forced a full index + document reload on every per-item progress emission. React
-  // only to the running -> finished transition.
-  var wasIndexingRunning by remember { mutableStateOf(false) }
-  LaunchedEffect(isIndexingRunning) {
-    if (wasIndexingRunning && !isIndexingRunning) {
-      viewModel.onIndexingRunFinished(succeeded = !lastIndexingRunFailed)
-    }
-    wasIndexingRunning = isIndexingRunning
-  }
+  val indexingState by viewModel.indexingUiState.collectAsState()
 
   // Visibility tracking and the "pause when backgrounded" behavior live at the page-host level so
   // they still apply while the camera page has replaced the library.
   val lifecycleOwner = LocalLifecycleOwner.current
   val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
   val latestBackgroundIndexingEnabled by rememberUpdatedState(backgroundIndexingEnabled)
-  val latestIsIndexingRunning by rememberUpdatedState(isIndexingRunning)
+  val latestIsIndexingRunning by rememberUpdatedState(indexingState.isRunning)
   var backgroundPausedIndexing by remember { mutableStateOf(false) }
   DisposableEffect(lifecycleOwner) {
     val observer =
@@ -541,13 +458,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
       MediaSearchHomeContent(
         viewModel = viewModel,
         gridState = gridState,
-        isIndexingRunning = isIndexingRunning,
-        isIndexingActive = isIndexingActive,
-        isIndexingPaused = indexingPaused,
+        indexingState = indexingState,
         isCameraActive = isCameraActive,
-        workerProcessed = workerProcessed,
-        workerTotal = workerTotal,
-        workerFailed = workerFailed,
       )
     },
   ) {
@@ -560,13 +472,8 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
 private fun MediaSearchHomeContent(
   viewModel: MediaSearchViewModel,
   gridState: LazyGridState,
-  isIndexingRunning: Boolean,
-  isIndexingActive: Boolean,
-  isIndexingPaused: Boolean,
+  indexingState: IndexingDisplayState,
   isCameraActive: Boolean,
-  workerProcessed: Int,
-  workerTotal: Int,
-  workerFailed: Int,
 ) {
   val context = LocalContext.current
   val focusManager = LocalFocusManager.current
@@ -798,27 +705,21 @@ private fun MediaSearchHomeContent(
         allDocuments.count { it.id !in indexedIds && it.id in unavailableIds }
     }
   val pendingCount = (libraryTotal - indexedCount - unavailableCount).coerceAtLeast(0)
-  // While a run is active the heading and card mirror the worker exactly, failures included, so
-  // the notification and the app cannot drift. At rest every item has either a vector or a
-  // recorded failure, so the same numbers are reconstructed from the library and the index.
-  val useWorkerProgress = isIndexingActive && workerTotal > 0
-  val displayTotal = if (useWorkerProgress) workerTotal else libraryTotal
-  val displayDone =
-    if (useWorkerProgress) {
-      workerProcessed.coerceIn(0, workerTotal)
-    } else {
-      (indexedCount + unavailableCount).coerceIn(0, libraryTotal)
-    }
-  val displayUnavailable = if (useWorkerProgress) workerFailed else unavailableCount
-  val indexedPercent =
-    if (displayTotal > 0) (displayDone * 100 / displayTotal).coerceIn(0, 100) else 0
+  val displayTotal = indexingState.total
+  val displayDone = indexingState.processed
+  val displayUnavailable = indexingState.failed
+  val indexedPercent = indexingState.percent
   val indexingSummary =
     if (libraryTotal == 0) "On-device photo and document search"
     else "$indexedPercent% indexed ($displayDone of $displayTotal)"
   // The home header carries its status on the right: the indexing summary over the accelerator.
   // Once everything is indexed that status has done its job, so it lingers for a few seconds and
   // then fades out; adding media brings it straight back.
-  val completeIndex = displayTotal > 0 && displayDone >= displayTotal && !isIndexingRunning
+  val completeIndex =
+    displayTotal > 0 &&
+      displayDone >= displayTotal &&
+      !indexingState.isRunning &&
+      !indexingState.isMaintenance
   val headerStatusSummary = if (libraryTotal > 0) indexingSummary else "Nothing indexed yet"
   var showHeaderStatus by remember { mutableStateOf(true) }
   LaunchedEffect(completeIndex) {
@@ -839,7 +740,11 @@ private fun MediaSearchHomeContent(
   // The drawer card is the home for indexing progress. It also stays for unreadable files, which
   // are otherwise invisible now that automatic runs skip them.
   val showIndexingCard =
-    libraryTotal > 0 && (isIndexingRunning || pendingCount > 0 || unavailableCount > 0)
+    libraryTotal > 0 &&
+      (indexingState.isRunning ||
+        indexingState.isMaintenance ||
+        pendingCount > 0 ||
+        displayUnavailable > 0)
 
   val currentResults = (searchState as? SearchUiState.Results)?.matches
   val searchError = searchState as? SearchUiState.Error
@@ -939,11 +844,7 @@ private fun MediaSearchHomeContent(
           if (showIndexingCard) {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
               IndexingProgressCard(
-                indexedCount = displayDone,
-                totalCount = displayTotal,
-                unavailableCount = displayUnavailable,
-                isRunning = isIndexingActive,
-                isPaused = isIndexingPaused,
+                indexingState = indexingState,
                 pendingCount = pendingCount,
                 onPause = viewModel::pauseIndexing,
                 onResume = viewModel::resumeIndexing,
@@ -1511,9 +1412,13 @@ private fun MediaSearchHomeContent(
             when (status) {
               is IndexImportStatus.Success ->
                 buildString {
-                  append("${status.itemCount} searchable items are ready and this index is now ")
-                  append("active. Indexing continues in the background for anything it doesn't ")
-                  append("cover.")
+                  if (status.parkedCount > 0) {
+                    append("Imported ${status.activeCount} active · ${status.parkedCount} parked. ")
+                    append("Turn on those folders in Media sources to activate them.")
+                  } else {
+                    append("Imported ${status.activeCount} items. ")
+                    append("Indexing continues in the background for anything it doesn't cover.")
+                  }
                   if (status.removedMissingCount > 0) {
                     append(
                       " ${status.removedMissingCount} items whose files aren't on this device " +
@@ -1696,7 +1601,6 @@ private fun MediaSearchHomeContent(
       viewModel = viewModel,
       onDismiss = { showIndexes = false },
       onExport = { exportIndexLauncher.launch(exportIndexFileName) },
-      isIndexingRunning = isIndexingRunning,
     )
   }
 
@@ -1829,17 +1733,20 @@ private fun IndexStoreFallbackBanner() {
 
 @Composable
 private fun IndexingProgressCard(
-  indexedCount: Int,
-  totalCount: Int,
-  unavailableCount: Int,
-  isRunning: Boolean,
-  isPaused: Boolean,
+  indexingState: IndexingDisplayState,
   pendingCount: Int,
   onPause: () -> Unit,
   onResume: () -> Unit,
   onRetryUnavailable: () -> Unit,
   onShowUnavailable: () -> Unit,
 ) {
+  val indexedCount = indexingState.processed
+  val totalCount = indexingState.total
+  val unavailableCount = indexingState.failed
+  val isRunning = indexingState.isRunning
+  val isPaused = indexingState.isPaused
+  val isMaintenance = indexingState.isMaintenance
+  val isPreparing = indexingState.isPreparing
   val hasPending = pendingCount > 0
   Surface(
     shape = RoundedCornerShape(20.dp),
@@ -1854,6 +1761,8 @@ private fun IndexingProgressCard(
           Text(
             text =
               when {
+                isMaintenance -> "Updating index…"
+                isPreparing -> "Preparing…"
                 isRunning -> "Indexing…"
                 hasPending && isPaused -> "Indexing paused"
                 unavailableCount > 0 -> "Some items couldn't be read"
@@ -1866,9 +1775,9 @@ private fun IndexingProgressCard(
           Text(
             text =
               buildString {
-                // Without a user pause this is a stopped run with work left, not a pause the app
-                // chose. The play action below starts indexing; say what is actually waiting.
-                if (!isRunning && hasPending && !isPaused && unavailableCount == 0) {
+                if (isPreparing && totalCount == 0) {
+                  append("Scanning library…")
+                } else if (!isRunning && !isMaintenance && hasPending && !isPaused && unavailableCount == 0) {
                   append("$pendingCount ${if (pendingCount == 1) "item" else "items"} waiting")
                 } else {
                   append("$indexedCount of $totalCount indexed")
@@ -1884,15 +1793,15 @@ private fun IndexingProgressCard(
               else Modifier,
           )
         }
-        if (isRunning) {
+        if (isRunning && !isMaintenance) {
           IconButton(onClick = onPause) {
             Icon(Icons.Default.Pause, contentDescription = "Pause indexing")
           }
-        } else if (hasPending) {
+        } else if (!isMaintenance && hasPending) {
           IconButton(onClick = onResume) {
             Icon(Icons.Default.PlayArrow, contentDescription = "Resume indexing")
           }
-        } else if (unavailableCount > 0) {
+        } else if (!isMaintenance && unavailableCount > 0) {
           // Nothing indexable is left; the only meaningful action is one explicit retry of the
           // files automatic runs skip.
           IconButton(onClick = onRetryUnavailable) {
@@ -1901,12 +1810,14 @@ private fun IndexingProgressCard(
         }
       }
       Spacer(modifier = Modifier.height(4.dp))
-      LinearProgressIndicator(
-        progress = {
-          if (totalCount > 0) (indexedCount.toFloat() / totalCount).coerceIn(0f, 1f) else 0f
-        },
-        modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
-      )
+      if (isPreparing || isMaintenance) {
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(end = 8.dp))
+      } else {
+        LinearProgressIndicator(
+          progress = { indexingState.progressFraction },
+          modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
+        )
+      }
     }
   }
 }
