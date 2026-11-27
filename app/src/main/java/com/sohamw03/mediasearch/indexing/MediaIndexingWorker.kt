@@ -75,6 +75,8 @@ constructor(
   private var runCompleted = false
   private var runCompleteFingerprints: Map<String, String>? = null
   private var runToken = 0L
+  private var lastFolderLabel: String? = null
+  private var lastPreviewItems: List<IndexingPreviewItem> = emptyList()
 
   init {
     ensureNotificationChannels()
@@ -471,6 +473,47 @@ constructor(
       safeSetForeground(createForegroundInfo(snapshot))
     }
 
+    fun formatFolderLabel(folderKey: String?): String? {
+      if (folderKey.isNullOrBlank()) return null
+      return folderKey.substringAfter(':').trimEnd('/').ifEmpty { "Internal storage" }
+    }
+
+    fun markItemActive(id: String, kind: IndexingPreviewKind, folderKey: String?) {
+      lastFolderLabel = formatFolderLabel(folderKey) ?: lastFolderLabel
+      lastPreviewItems =
+        appendIndexingPreview(lastPreviewItems, id, kind, isActive = true, maxItems = 8)
+      MediaIndexingCoordinator.publishSnapshot(
+        IndexingProgressSnapshot(
+          phase = IndexingPhase.RUNNING,
+          runGeneration = myGeneration,
+          processed = processedCount,
+          total = totalCount,
+          failed = runFailedIds.size,
+          currentFolderLabel = lastFolderLabel,
+          previewItems = lastPreviewItems,
+        )
+      )
+    }
+
+    suspend fun emitItemDone(id: String, kind: IndexingPreviewKind?) {
+      if (kind != null) {
+        lastPreviewItems =
+          appendIndexingPreview(lastPreviewItems, id, kind, isActive = false, maxItems = 8)
+      }
+      processedCount++
+      emitProgress(
+        IndexingProgressSnapshot(
+          phase = IndexingPhase.RUNNING,
+          runGeneration = myGeneration,
+          processed = processedCount,
+          total = totalCount,
+          failed = runFailedIds.size,
+          currentFolderLabel = lastFolderLabel,
+          previewItems = lastPreviewItems,
+        )
+      )
+    }
+
     emitProgress(
       IndexingProgressSnapshot(
         phase = IndexingPhase.RUNNING,
@@ -497,6 +540,7 @@ constructor(
       }
       if (shouldYieldOrStop(myGeneration)) break
 
+      var itemKind: IndexingPreviewKind? = null
       try {
         runAttemptedIds.add(id)
         var indexedRecordIds = listOf(id)
@@ -504,31 +548,15 @@ constructor(
           val document = documentById[id]
           if (document == null) {
             recordFailure(id, "No longer in the library (removed or unreadable)")
-            processedCount++
-            emitProgress(
-              IndexingProgressSnapshot(
-                IndexingPhase.RUNNING,
-                myGeneration,
-                processedCount,
-                totalCount,
-                runFailedIds.size,
-              )
-            )
+            emitItemDone(id, null)
             continue
           }
           if (document.sourceUri.isNotBlank() && document.sourceUri !in enabledFolderKeys) {
-            processedCount++
-            emitProgress(
-              IndexingProgressSnapshot(
-                IndexingPhase.RUNNING,
-                myGeneration,
-                processedCount,
-                totalCount,
-                runFailedIds.size,
-              )
-            )
+            emitItemDone(id, null)
             continue
           }
+          itemKind = IndexingPreviewKind.DOCUMENT
+          markItemActive(id, itemKind, document.sourceUri)
           indexedRecordIds =
             indexDocument(
               myGeneration = myGeneration,
@@ -541,47 +569,27 @@ constructor(
           val asset = assetById[id]
           if (asset == null) {
             recordFailure(id, "No longer in the library (removed or excluded)")
-            processedCount++
-            emitProgress(
-              IndexingProgressSnapshot(
-                IndexingPhase.RUNNING,
-                myGeneration,
-                processedCount,
-                totalCount,
-                runFailedIds.size,
-              )
-            )
+            emitItemDone(id, null)
             continue
           }
           if (
             id in photoLibraryService.getRemovedAssetIdentifiers() ||
               (asset.folderKey != null && asset.folderKey !in enabledFolderKeys)
           ) {
-            processedCount++
-            emitProgress(
-              IndexingProgressSnapshot(
-                IndexingPhase.RUNNING,
-                myGeneration,
-                processedCount,
-                totalCount,
-                runFailedIds.size,
-              )
-            )
+            emitItemDone(id, null)
             continue
           }
+          itemKind =
+            when {
+              asset.isAudio -> IndexingPreviewKind.AUDIO
+              asset.isVideo -> IndexingPreviewKind.VIDEO
+              else -> IndexingPreviewKind.PHOTO
+            }
+          markItemActive(id, itemKind, asset.folderKey)
           if (asset.isAudio) {
             if (!embedder.supportsAudio()) {
               recordFailure(id, "The embedding model build on this device cannot embed audio")
-              processedCount++
-              emitProgress(
-                IndexingProgressSnapshot(
-                  IndexingPhase.RUNNING,
-                  myGeneration,
-                  processedCount,
-                  totalCount,
-                  runFailedIds.size,
-                )
-              )
+              emitItemDone(id, itemKind)
               continue
             }
             if (shouldYieldOrStop(myGeneration)) break
@@ -589,16 +597,7 @@ constructor(
             if (shouldYieldOrStop(myGeneration)) break
             if (audio.windows.isEmpty()) {
               recordFailure(id, audio.failureReason ?: "No audible audio could be decoded")
-              processedCount++
-              emitProgress(
-                IndexingProgressSnapshot(
-                  IndexingPhase.RUNNING,
-                  myGeneration,
-                  processedCount,
-                  totalCount,
-                  runFailedIds.size,
-                )
-              )
+              emitItemDone(id, itemKind)
               continue
             }
             indexedRecordIds =
@@ -627,16 +626,7 @@ constructor(
             if (shouldYieldOrStop(myGeneration)) break
             if (imageDataList.isEmpty()) {
               recordFailure(id, "No readable frames could be extracted")
-              processedCount++
-              emitProgress(
-                IndexingProgressSnapshot(
-                  IndexingPhase.RUNNING,
-                  myGeneration,
-                  processedCount,
-                  totalCount,
-                  runFailedIds.size,
-                )
-              )
+              emitItemDone(id, itemKind)
               continue
             }
             MediaIndexingCoordinator.withVectorStore(applicationContext) { service ->
@@ -666,32 +656,14 @@ constructor(
         if (overflow > 0) {
           recentIds.subList(0, overflow).clear()
         }
-        processedCount++
-        emitProgress(
-          IndexingProgressSnapshot(
-            IndexingPhase.RUNNING,
-            myGeneration,
-            processedCount,
-            totalCount,
-            runFailedIds.size,
-          )
-        )
+        emitItemDone(id, itemKind)
       } catch (e: CancellationException) {
         throw e
       } catch (t: Throwable) {
         val reason = "${t.javaClass.simpleName}: ${t.message}"
         Log.w(TAG, "*** Failed to index $id: $reason", t)
         recordFailure(id, reason)
-        processedCount++
-        emitProgress(
-          IndexingProgressSnapshot(
-            IndexingPhase.RUNNING,
-            myGeneration,
-            processedCount,
-            totalCount,
-            runFailedIds.size,
-          )
-        )
+        emitItemDone(id, itemKind)
       }
 
       delay(
@@ -815,6 +787,7 @@ constructor(
           IndexingPhase.PAUSED
         else -> IndexingPhase.IDLE
       }
+    val preservePreview = phase == IndexingPhase.PAUSED
     MediaIndexingCoordinator.publishSnapshot(
       IndexingProgressSnapshot(
         phase = phase,
@@ -823,6 +796,13 @@ constructor(
         total = total,
         failed = runFailedIds.size,
         isInitializing = false,
+        currentFolderLabel = if (preservePreview) lastFolderLabel else null,
+        previewItems =
+          if (preservePreview) {
+            lastPreviewItems.map { if (it.isActive) it.copy(isActive = false) else it }
+          } else {
+            emptyList()
+          },
       )
     )
   }

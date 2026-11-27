@@ -12,6 +12,19 @@ enum class IndexingPhase {
   MAINTENANCE,
 }
 
+enum class IndexingPreviewKind {
+  PHOTO,
+  VIDEO,
+  AUDIO,
+  DOCUMENT,
+}
+
+data class IndexingPreviewItem(
+  val id: String,
+  val kind: IndexingPreviewKind,
+  val isActive: Boolean = false,
+)
+
 data class IndexingProgressSnapshot(
   val phase: IndexingPhase,
   val runGeneration: Long,
@@ -19,7 +32,27 @@ data class IndexingProgressSnapshot(
   val total: Int,
   val failed: Int,
   val isInitializing: Boolean = false,
+  val currentFolderLabel: String? = null,
+  val previewItems: List<IndexingPreviewItem> = emptyList(),
 )
+
+fun appendIndexingPreview(
+  current: List<IndexingPreviewItem>,
+  nextId: String,
+  kind: IndexingPreviewKind,
+  isActive: Boolean,
+  maxItems: Int = 8,
+): List<IndexingPreviewItem> {
+  if (maxItems <= 0) return emptyList()
+  val updated =
+    current
+      .asSequence()
+      .filter { it.id != nextId }
+      .map { if (it.isActive) it.copy(isActive = false) else it }
+      .toMutableList()
+  updated.add(IndexingPreviewItem(id = nextId, kind = kind, isActive = isActive))
+  return if (updated.size > maxItems) updated.takeLast(maxItems) else updated
+}
 
 class IndexingIntentController(initialDesiredRunning: Boolean = false) {
   @Volatile var desiredRunning: Boolean = initialDesiredRunning
@@ -80,6 +113,8 @@ data class IndexingDisplayState(
   val failed: Int,
   val isPreparing: Boolean = false,
   val isInitializing: Boolean = false,
+  val currentFolderLabel: String? = null,
+  val previewItems: List<IndexingPreviewItem> = emptyList(),
 ) {
   val isRunning: Boolean
     get() = phase == IndexingPhase.RUNNING || phase == IndexingPhase.PREPARING
@@ -124,6 +159,8 @@ fun computeIndexingDisplayState(
       processed = safeSettled,
       total = safeTotal,
       failed = safeUnavailable,
+      currentFolderLabel = snapshot?.currentFolderLabel,
+      previewItems = snapshot?.previewItems.orEmpty(),
     )
   }
 
@@ -138,6 +175,8 @@ fun computeIndexingDisplayState(
         total = total,
         failed = failed,
         isInitializing = snapshot.isInitializing,
+        currentFolderLabel = snapshot.currentFolderLabel,
+        previewItems = snapshot.previewItems,
       )
     }
     IndexingPhase.PREPARING ->
@@ -148,6 +187,8 @@ fun computeIndexingDisplayState(
         failed = safeUnavailable,
         isPreparing = true,
         isInitializing = snapshot.isInitializing,
+        currentFolderLabel = snapshot.currentFolderLabel,
+        previewItems = snapshot.previewItems,
       )
     IndexingPhase.PAUSED ->
       IndexingDisplayState(
@@ -155,6 +196,8 @@ fun computeIndexingDisplayState(
         processed = safeSettled,
         total = safeTotal,
         failed = safeUnavailable,
+        currentFolderLabel = snapshot.currentFolderLabel,
+        previewItems = snapshot.previewItems,
       )
     IndexingPhase.IDLE,
     IndexingPhase.MAINTENANCE,

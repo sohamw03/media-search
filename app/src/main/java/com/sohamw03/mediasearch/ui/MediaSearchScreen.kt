@@ -9,10 +9,12 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -38,6 +40,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -53,6 +56,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -83,6 +87,8 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Menu
@@ -98,6 +104,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.rounded.MusicNote
@@ -106,6 +113,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -191,8 +199,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.indexing.IndexingDisplayState
+import com.sohamw03.mediasearch.indexing.IndexingPhase
+import com.sohamw03.mediasearch.indexing.IndexingPreviewItem
+import com.sohamw03.mediasearch.indexing.IndexingPreviewKind
 import com.sohamw03.mediasearch.indexing.MediaIndexingCoordinator
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
+import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
 import com.sohamw03.mediasearch.search.SearchAttachment
 import com.sohamw03.mediasearch.search.SearchAttachmentKind
@@ -203,8 +215,10 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** How long the completed home-header status stays before fading away (it reappears when needed). */
 private const val HEADER_STATUS_LINGER_MS = 5_000L
@@ -737,8 +751,15 @@ private fun MediaSearchHomeContent(
       animationSpec = tween(durationMillis = 240),
       label = "headerStatusAlpha",
     )
-  // The drawer card is the home for indexing progress. It also stays for unreadable files, which
-  // are otherwise invisible now that automatic runs skip them.
+  val assetById = remember(allAssets) { allAssets.associateBy { it.id } }
+  val canExpandIndexingCard =
+    indexingState.previewItems.isNotEmpty() || indexingState.currentFolderLabel != null
+  var indexingCardExpanded by remember { mutableStateOf(false) }
+  LaunchedEffect(indexingState.phase, canExpandIndexingCard) {
+    if (indexingState.phase == IndexingPhase.IDLE && !canExpandIndexingCard) {
+      indexingCardExpanded = false
+    }
+  }
   val showIndexingCard =
     libraryTotal > 0 &&
       (indexingState.isRunning ||
@@ -846,6 +867,12 @@ private fun MediaSearchHomeContent(
               IndexingProgressCard(
                 indexingState = indexingState,
                 pendingCount = pendingCount,
+                expanded = indexingCardExpanded,
+                onToggleExpanded = {
+                  if (canExpandIndexingCard) indexingCardExpanded = !indexingCardExpanded
+                },
+                assetById = assetById,
+                photoLibraryService = viewModel.photoLibraryService,
                 onPause = viewModel::pauseIndexing,
                 onResume = viewModel::resumeIndexing,
                 onRetryUnavailable = viewModel::retryUnavailableAssets,
@@ -932,7 +959,20 @@ private fun MediaSearchHomeContent(
                 modifier =
                   Modifier.alignByBaseline()
                     .padding(start = 12.dp, end = HEADER_STATUS_END_GAP)
-                    .graphicsLayer { alpha = headerStatusAlpha },
+                    .graphicsLayer { alpha = headerStatusAlpha }
+                    .then(
+                      if (showHeaderStatus && showIndexingCard) {
+                        Modifier.clickable(
+                          interactionSource = remember { MutableInteractionSource() },
+                          indication = null,
+                        ) {
+                          if (canExpandIndexingCard) indexingCardExpanded = true
+                          drawerScope.launch { drawerState.open() }
+                        }
+                      } else {
+                        Modifier
+                      }
+                    ),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.End,
@@ -1731,10 +1771,21 @@ private fun IndexStoreFallbackBanner() {
   }
 }
 
+private enum class IndexingCardAction {
+  PAUSE,
+  RESUME,
+  RETRY,
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun IndexingProgressCard(
   indexingState: IndexingDisplayState,
   pendingCount: Int,
+  expanded: Boolean,
+  onToggleExpanded: () -> Unit,
+  assetById: Map<String, PhotoAsset>,
+  photoLibraryService: PhotoLibraryService,
   onPause: () -> Unit,
   onResume: () -> Unit,
   onRetryUnavailable: () -> Unit,
@@ -1748,30 +1799,51 @@ private fun IndexingProgressCard(
   val isMaintenance = indexingState.isMaintenance
   val isPreparing = indexingState.isPreparing
   val hasPending = pendingCount > 0
+  val folderLabel = indexingState.currentFolderLabel
+  val previewItems = indexingState.previewItems
+  val isExpandable = previewItems.isNotEmpty() || folderLabel != null
+  val showExpanded = expanded && isExpandable
+  val cardShape = RoundedCornerShape(20.dp)
   Surface(
-    shape = RoundedCornerShape(20.dp),
+    shape = cardShape,
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    // This card lives in the navigation drawer now, so it should read as a card rather than float
-    // above other content.
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Column(modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp)) {
+    Box(
+      modifier =
+        Modifier.fillMaxWidth()
+          .clip(cardShape)
+          .then(if (isExpandable) Modifier.clickable(onClick = onToggleExpanded) else Modifier)
+    ) {
+      Column(modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text =
-              when {
-                isMaintenance -> "Updating index…"
-                isPreparing -> "Preparing…"
-                isRunning -> "Indexing…"
-                hasPending && isPaused -> "Indexing paused"
-                unavailableCount > 0 -> "Some items couldn't be read"
-                hasPending -> "Indexing stopped"
-                else -> "Indexing complete"
-              },
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-          )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+              text =
+                when {
+                  isMaintenance -> "Updating index…"
+                  isPreparing -> "Preparing…"
+                  isRunning -> "Indexing…"
+                  hasPending && isPaused -> "Indexing paused"
+                  unavailableCount > 0 -> "Some items couldn't be read"
+                  hasPending -> "Indexing stopped"
+                  else -> "Indexing complete"
+                },
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+            if (isExpandable) {
+              Spacer(modifier = Modifier.width(4.dp))
+              Icon(
+                imageVector =
+                  if (showExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (showExpanded) "Collapse details" else "Expand details",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+              )
+            }
+          }
           Text(
             text =
               buildString {
@@ -1793,19 +1865,61 @@ private fun IndexingProgressCard(
               else Modifier,
           )
         }
-        if (isRunning && !isMaintenance) {
-          IconButton(onClick = onPause) {
-            Icon(Icons.Default.Pause, contentDescription = "Pause indexing")
+        val action =
+          when {
+            isRunning && !isMaintenance -> IndexingCardAction.PAUSE
+            !isMaintenance && hasPending -> IndexingCardAction.RESUME
+            !isMaintenance && unavailableCount > 0 -> IndexingCardAction.RETRY
+            else -> null
           }
-        } else if (!isMaintenance && hasPending) {
-          IconButton(onClick = onResume) {
-            Icon(Icons.Default.PlayArrow, contentDescription = "Resume indexing")
-          }
-        } else if (!isMaintenance && unavailableCount > 0) {
-          // Nothing indexable is left; the only meaningful action is one explicit retry of the
-          // files automatic runs skip.
-          IconButton(onClick = onRetryUnavailable) {
-            Icon(Icons.Default.Refresh, contentDescription = "Retry unreadable items")
+        if (action != null) {
+          val actionInteraction = remember { MutableInteractionSource() }
+          val iconEffectsSpec = MaterialTheme.motionScheme.slowEffectsSpec<Float>()
+          val iconSpatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+          Box(
+            modifier =
+              Modifier.size(52.dp)
+                .clip(CircleShape)
+                .clickable(
+                  interactionSource = actionInteraction,
+                  indication = ripple(bounded = true, radius = 26.dp),
+                  role = Role.Button,
+                  onClick = {
+                    when (action) {
+                      IndexingCardAction.PAUSE -> onPause()
+                      IndexingCardAction.RESUME -> onResume()
+                      IndexingCardAction.RETRY -> onRetryUnavailable()
+                    }
+                  },
+                ),
+            contentAlignment = Alignment.Center,
+          ) {
+            AnimatedContent(
+              targetState = action,
+              transitionSpec = {
+                (fadeIn(iconEffectsSpec) +
+                  scaleIn(initialScale = 0.82f, animationSpec = iconSpatialSpec)) togetherWith
+                  (fadeOut(iconEffectsSpec) +
+                    scaleOut(targetScale = 0.82f, animationSpec = iconSpatialSpec))
+              },
+              label = "indexingActionIcon",
+            ) { target ->
+              Icon(
+                imageVector =
+                  when (target) {
+                    IndexingCardAction.PAUSE -> Icons.Default.Pause
+                    IndexingCardAction.RESUME -> Icons.Default.PlayArrow
+                    IndexingCardAction.RETRY -> Icons.Default.Refresh
+                  },
+                contentDescription =
+                  when (target) {
+                    IndexingCardAction.PAUSE -> "Pause indexing"
+                    IndexingCardAction.RESUME -> "Resume indexing"
+                    IndexingCardAction.RETRY -> "Retry unreadable items"
+                  },
+                modifier = Modifier.size(24.dp),
+              )
+            }
           }
         }
       }
@@ -1818,6 +1932,179 @@ private fun IndexingProgressCard(
           modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
         )
       }
+      AnimatedVisibility(
+        visible = showExpanded,
+        enter =
+          expandVertically(animationSpec = MaterialTheme.motionScheme.fastSpatialSpec()) +
+            fadeIn(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()),
+        exit =
+          shrinkVertically(animationSpec = MaterialTheme.motionScheme.fastSpatialSpec()) +
+            fadeOut(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()),
+      ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(end = 8.dp)) {
+          Spacer(modifier = Modifier.height(10.dp))
+          if (folderLabel != null) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.Folder,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+              )
+              Text(
+                text = folderLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.StartEllipsis,
+              )
+            }
+          }
+          if (previewItems.isNotEmpty()) {
+            if (folderLabel != null) Spacer(modifier = Modifier.height(8.dp))
+            IndexingPreviewStrip(
+              items = previewItems,
+              assetById = assetById,
+              photoLibraryService = photoLibraryService,
+            )
+          }
+        }
+      }
+    }
+    }
+  }
+}
+
+private const val INDEXING_PREVIEW_SLOTS = 8
+private const val INDEXING_PREVIEW_THUMB_PX = 128
+
+@Composable
+private fun IndexingPreviewStrip(
+  items: List<IndexingPreviewItem>,
+  assetById: Map<String, PhotoAsset>,
+  photoLibraryService: PhotoLibraryService,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    val visible = items.takeLast(INDEXING_PREVIEW_SLOTS)
+    for (item in visible) {
+      key(item.id) {
+        IndexingPreviewTile(
+          item = item,
+          asset = assetById[item.id],
+          photoLibraryService = photoLibraryService,
+          modifier = Modifier.weight(1f),
+        )
+      }
+    }
+    repeat((INDEXING_PREVIEW_SLOTS - visible.size).coerceAtLeast(0)) {
+      Spacer(modifier = Modifier.weight(1f))
+    }
+  }
+}
+
+private data class LoadedPreview(val bitmap: Bitmap?, val settled: Boolean)
+
+@Composable
+private fun IndexingPreviewTile(
+  item: IndexingPreviewItem,
+  asset: PhotoAsset?,
+  photoLibraryService: PhotoLibraryService,
+  modifier: Modifier = Modifier,
+) {
+  val shape = RoundedCornerShape(8.dp)
+  val visualAsset =
+    if (item.kind == IndexingPreviewKind.PHOTO || item.kind == IndexingPreviewKind.VIDEO) asset
+    else null
+  val cached =
+    remember(item.id, visualAsset?.id) {
+      visualAsset?.let {
+        photoLibraryService.getCachedBitmap(it, targetDimension = INDEXING_PREVIEW_THUMB_PX)
+          ?: photoLibraryService.getCachedBitmap(it)
+      }
+    }
+  val preview by
+    produceState(
+      initialValue = LoadedPreview(bitmap = cached, settled = visualAsset == null || cached != null),
+      key1 = item.id,
+      key2 = visualAsset?.id,
+    ) {
+      if (visualAsset != null && cached == null) {
+        val loaded =
+          withContext(Dispatchers.IO) {
+            photoLibraryService.loadBitmap(
+              visualAsset,
+              targetDimension = INDEXING_PREVIEW_THUMB_PX,
+            )
+          }
+        value = LoadedPreview(bitmap = loaded, settled = true)
+      }
+    }
+  val tileAlpha by
+    animateFloatAsState(
+      targetValue = if (preview.settled) 1f else 0f,
+      animationSpec = tween(durationMillis = 120),
+      label = "indexingPreviewAlpha",
+    )
+  if (!preview.settled) {
+    Box(modifier = modifier.aspectRatio(1f))
+    return
+  }
+  val activeModifier =
+    if (item.isActive) {
+      Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, shape)
+    } else {
+      Modifier
+    }
+  Box(
+    modifier =
+      modifier
+        .aspectRatio(1f)
+        .graphicsLayer { alpha = tileAlpha }
+        .clip(shape)
+        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+        .then(activeModifier),
+    contentAlignment = Alignment.Center,
+  ) {
+    val loadedBitmap = preview.bitmap
+    if (loadedBitmap != null) {
+      Image(
+        bitmap = loadedBitmap.asImageBitmap(),
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+      if (item.kind == IndexingPreviewKind.VIDEO) {
+        Box(
+          modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f)),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Default.PlayArrow,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(12.dp),
+          )
+        }
+      }
+    } else {
+      Icon(
+        imageVector =
+          when (item.kind) {
+            IndexingPreviewKind.PHOTO -> Icons.Default.Photo
+            IndexingPreviewKind.VIDEO -> Icons.Default.PlayCircle
+            IndexingPreviewKind.AUDIO -> Icons.Rounded.MusicNote
+            IndexingPreviewKind.DOCUMENT -> Icons.Default.Description
+          },
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(14.dp),
+      )
     }
   }
 }

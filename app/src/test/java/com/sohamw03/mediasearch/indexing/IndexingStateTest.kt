@@ -228,4 +228,91 @@ class IndexingStateTest {
     assertTrue(controller.shouldStop(genPause2))
     assertEquals(genPause2, controller.currentGeneration())
   }
+
+  @Test
+  fun `appendIndexingPreview caps at 8 items, tracks active state, and deduplicates existing ids`() {
+    var list = emptyList<IndexingPreviewItem>()
+    for (i in 1..10) {
+      val kind = IndexingPreviewKind.entries[(i - 1) % IndexingPreviewKind.entries.size]
+      list = appendIndexingPreview(list, "id_$i", kind, isActive = true)
+    }
+
+    assertEquals(8, list.size)
+    assertEquals((3..10).map { "id_$it" }, list.map { it.id })
+    assertTrue(list.dropLast(1).none { it.isActive })
+    assertTrue(list.last().isActive)
+
+    val settled = appendIndexingPreview(list, "id_10", IndexingPreviewKind.VIDEO, isActive = false)
+    assertEquals(8, settled.size)
+    assertEquals(1, settled.count { it.id == "id_10" })
+    assertFalse(settled.last().isActive)
+  }
+
+  @Test
+  fun `computeIndexingDisplayState preserves preview metadata in RUNNING and PAUSED and clears in IDLE and MAINTENANCE`() {
+    val previews =
+      listOf(
+        IndexingPreviewItem("1", IndexingPreviewKind.PHOTO, isActive = false),
+        IndexingPreviewItem("2", IndexingPreviewKind.VIDEO, isActive = true),
+      )
+    val runningSnapshot =
+      IndexingProgressSnapshot(
+        phase = IndexingPhase.RUNNING,
+        runGeneration = 1L,
+        processed = 10,
+        total = 50,
+        failed = 0,
+        currentFolderLabel = "DCIM/Camera",
+        previewItems = previews,
+      )
+
+    val running =
+      computeIndexingDisplayState(
+        snapshot = runningSnapshot,
+        indexedCount = 10,
+        unavailableCount = 0,
+        libraryTotal = 50,
+        isPaused = false,
+      )
+    assertEquals("DCIM/Camera", running.currentFolderLabel)
+    assertEquals(previews, running.previewItems)
+
+    val paused =
+      computeIndexingDisplayState(
+        snapshot = runningSnapshot.copy(previewItems = previews.map { it.copy(isActive = false) }),
+        indexedCount = 10,
+        unavailableCount = 0,
+        libraryTotal = 50,
+        isPaused = true,
+      )
+    assertEquals(IndexingPhase.PAUSED, paused.phase)
+    assertEquals("DCIM/Camera", paused.currentFolderLabel)
+    assertEquals(2, paused.previewItems.size)
+    assertTrue(paused.previewItems.none { it.isActive })
+
+    val idle =
+      computeIndexingDisplayState(
+        snapshot = runningSnapshot.copy(phase = IndexingPhase.IDLE),
+        indexedCount = 50,
+        unavailableCount = 0,
+        libraryTotal = 50,
+        isPaused = false,
+      )
+    assertEquals(IndexingPhase.IDLE, idle.phase)
+    assertEquals(null, idle.currentFolderLabel)
+    assertTrue(idle.previewItems.isEmpty())
+
+    val maintenance =
+      computeIndexingDisplayState(
+        snapshot = runningSnapshot,
+        indexedCount = 10,
+        unavailableCount = 0,
+        libraryTotal = 50,
+        isPaused = false,
+        isMaintenance = true,
+      )
+    assertEquals(IndexingPhase.MAINTENANCE, maintenance.phase)
+    assertEquals(null, maintenance.currentFolderLabel)
+    assertTrue(maintenance.previewItems.isEmpty())
+  }
 }

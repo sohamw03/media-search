@@ -656,6 +656,21 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val generation = MediaIndexingCoordinator.intentController.requestPause()
     setIndexingPaused(true)
     MediaIndexingWorker.cancel(getApplication<Application>())
+    publishPausedSnapshot(generation)
+  }
+
+  /**
+   * Stops the run because the "index in background" toggle is off. Unlike [pauseIndexing] this is
+   * not a user pause: coming back to the app resumes the run.
+   */
+  fun pauseIndexingForBackground() {
+    val generation = MediaIndexingCoordinator.intentController.requestPause()
+    MediaIndexingWorker.cancel(getApplication<Application>())
+    publishPausedSnapshot(generation)
+  }
+
+  private fun publishPausedSnapshot(generation: Long) {
+    val previous = MediaIndexingCoordinator.progressSnapshot.value
     val counts = computeCurrentLibraryCounts()
     MediaIndexingCoordinator.publishSnapshot(
       IndexingProgressSnapshot(
@@ -664,17 +679,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         processed = (counts.indexedCount + counts.unavailableCount).coerceIn(0, counts.libraryTotal),
         total = counts.libraryTotal,
         failed = counts.unavailableCount.coerceIn(0, counts.libraryTotal),
+        currentFolderLabel = previous?.currentFolderLabel,
+        previewItems = previous?.previewItems?.map { it.copy(isActive = false) }.orEmpty(),
       )
     )
-  }
-
-  /**
-   * Stops the run because the "index in background" toggle is off. Unlike [pauseIndexing] this is
-   * not a user pause: coming back to the app resumes the run.
-   */
-  fun pauseIndexingForBackground() {
-    MediaIndexingCoordinator.intentController.requestPause()
-    MediaIndexingWorker.cancel(getApplication<Application>())
   }
 
   fun resumeIndexing() {
