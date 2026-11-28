@@ -14,6 +14,7 @@ data class DocumentIndexMeta(
   val snippet: String = "",
   val lastModified: Long = 0L,
   val sizeBytes: Long = 0L,
+  val skipped: Boolean = false,
 )
 
 internal data class LegacyDocumentSource(
@@ -128,6 +129,7 @@ object DocumentIndexMetaStore {
                 snippet = item.optString("snippet"),
                 lastModified = item.optLong("lastModified", 0L),
                 sizeBytes = item.optLong("sizeBytes", 0L),
+                skipped = item.optBoolean("skipped", false),
               )
             )
           }
@@ -201,6 +203,7 @@ object DocumentIndexMetaStore {
               put("snippet", value.snippet)
               put("lastModified", value.lastModified)
               put("sizeBytes", value.sizeBytes)
+              if (value.skipped) put("skipped", true)
             }
           )
         }

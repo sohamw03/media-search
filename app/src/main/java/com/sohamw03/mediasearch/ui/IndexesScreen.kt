@@ -214,6 +214,8 @@ fun IndexesScreen(
           ButtonDefaults.textButtonColors(
             containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
             contentColor = MaterialTheme.colorScheme.error,
+            disabledContainerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.24f),
+            disabledContentColor = MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
           ),
       ) {
         Icon(

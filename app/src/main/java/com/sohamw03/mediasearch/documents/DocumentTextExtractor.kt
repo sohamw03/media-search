@@ -3,6 +3,8 @@ package com.sohamw03.mediasearch.documents
 import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
@@ -31,6 +33,8 @@ private const val TAG = "DocumentTextExtractor"
 
 /** First ten PDF pages are indexed, matching the document-size decision. */
 private const val MAX_PDF_PAGES = 10
+private const val MAX_DOCX_IMAGES = 10
+private val DOCX_MEDIA_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "bmp", "gif")
 
 /** Largest PDF copied into the cache when the provider's descriptor is not seekable. */
 private const val MAX_PDF_TEMP_BYTES = 200L * 1024L * 1024L
@@ -60,6 +64,8 @@ private const val MAX_PAGE_DIMENSION = 1280f
 private const val MAX_XML_BYTES = 16L * 1024L * 1024L
 
 private const val MAX_SHARED_STRING_CHARS = 200_000
+
+class SkippedDocumentException(message: String) : Exception(message)
 
 data class DocumentExtraction(
   val parts: List<EmbedPart>,
@@ -193,6 +199,9 @@ class DocumentTextExtractor(
     if (direct != null) {
       try {
         return OpenedPdf(PdfRenderer(direct), direct, null)
+      } catch (e: SecurityException) {
+        runCatching { direct.close() }
+        throw SkippedDocumentException("Password-protected PDF")
       } catch (t: Throwable) {
         Log.d(TAG, "Direct PDF descriptor failed for ${document.displayName}: ${t.message}")
         runCatching { direct.close() }
@@ -200,6 +209,7 @@ class DocumentTextExtractor(
     }
 
     val temp = java.io.File.createTempFile("document-", ".pdf", cacheDir)
+    var descriptor: android.os.ParcelFileDescriptor? = null
     try {
       val input = openInput(document) ?: throw IOException("Could not open the PDF")
       input.use { stream ->
@@ -217,13 +227,18 @@ class DocumentTextExtractor(
           }
         }
       }
-      val descriptor =
+      descriptor =
         android.os.ParcelFileDescriptor.open(
           temp,
           android.os.ParcelFileDescriptor.MODE_READ_ONLY,
         )
       return OpenedPdf(PdfRenderer(descriptor), descriptor, temp)
+    } catch (e: SecurityException) {
+      runCatching { descriptor?.close() }
+      temp.delete()
+      throw SkippedDocumentException("Password-protected PDF")
     } catch (t: Throwable) {
+      runCatching { descriptor?.close() }
       temp.delete()
       throw IOException(
         "Could not open the PDF: ${t.message ?: "unsupported file"}",
@@ -313,7 +328,84 @@ class DocumentTextExtractor(
       } finally {
         zip.close()
       }
-    return textExtraction(document, result, pageCount = null)
+    if (normalizeText(result.text).isNotBlank()) {
+      return textExtraction(document, result, pageCount = null)
+    }
+    return extractDocxImages(document)
+  }
+
+  private fun extractDocxImages(document: DocumentAsset): DocumentExtraction {
+    val zip = openZip(document) ?: throw IOException("Could not open the DOCX file")
+    val imageParts = mutableListOf<EmbedPart.Image>()
+    var totalMediaImages = 0
+    try {
+      var entry = zip.nextEntry
+      while (entry != null) {
+        val name = entry.name
+        if (!entry.isDirectory && name.startsWith("word/media/")) {
+          val ext = name.substringAfterLast('.', "").lowercase()
+          if (ext in DOCX_MEDIA_EXTENSIONS) {
+            totalMediaImages++
+            if (imageParts.size < MAX_DOCX_IMAGES) {
+              runCatching {
+                val raw = LimitedInputStream(zip, MAX_XML_BYTES).readBytes()
+                decodeDocxImage(raw)?.let { imageParts += EmbedPart.Image(it) }
+              }
+            }
+          }
+        }
+        entry = zip.nextEntry
+      }
+    } finally {
+      zip.close()
+    }
+    if (imageParts.isEmpty()) {
+      throw IOException("No readable text was found")
+    }
+    return DocumentExtraction(
+      parts = listOf(titlePart(document)) + imageParts,
+      textChars = 0,
+      pageCount = null,
+      scanned = true,
+      truncated = totalMediaImages > MAX_DOCX_IMAGES,
+      snippet = "",
+    )
+  }
+
+  private fun decodeDocxImage(bytes: ByteArray): ByteArray? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val srcW = bounds.outWidth
+    val srcH = bounds.outHeight
+    if (srcW <= 0 || srcH <= 0) return null
+
+    var sampleSize = 1
+    val maxDim = MAX_PAGE_DIMENSION.toInt()
+    while (srcW / sampleSize > maxDim * 2 || srcH / sampleSize > maxDim * 2) {
+      sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+    try {
+      val longest = maxOf(decoded.width, decoded.height).toFloat().coerceAtLeast(1f)
+      val scale = minOf(1f, MAX_PAGE_DIMENSION / longest)
+      val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+      val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+      val outBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+      try {
+        outBitmap.eraseColor(Color.WHITE)
+        val canvas = Canvas(outBitmap)
+        val matrix = Matrix().apply { setScale(targetW.toFloat() / decoded.width, targetH.toFloat() / decoded.height) }
+        canvas.drawBitmap(decoded, matrix, null)
+        val output = ByteArrayOutputStream()
+        if (!outBitmap.compress(Bitmap.CompressFormat.JPEG, 86, output)) return null
+        return output.toByteArray()
+      } finally {
+        outBitmap.recycle()
+      }
+    } finally {
+      decoded.recycle()
+    }
   }
 
   private fun parseDocxXml(input: InputStream): TextReadResult {

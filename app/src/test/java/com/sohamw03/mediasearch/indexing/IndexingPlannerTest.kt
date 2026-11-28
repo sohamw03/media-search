@@ -147,4 +147,28 @@ class IndexingPlannerTest {
     assertEquals(setOf("m_disabled_media", "d_disabled_doc"), partition.toParkIds)
     assertEquals(setOf("m_deleted"), partition.missingIds)
   }
+
+  @Test
+  fun `skipped document with matching baseline is settled and re-attempted when modified`() {
+    val plan =
+      IndexingPlanner.plan(
+        mediaCandidates = emptyList(),
+        documentCandidates =
+          listOf(
+            DocumentCandidate("doc:locked_same", lastModified = 100L, sizeBytes = 500L),
+            DocumentCandidate("doc:locked_changed", lastModified = 200L, sizeBytes = 600L),
+          ),
+        indexedAssetIds = emptySet(),
+        localMediaFingerprints = emptyMap(),
+        localDocumentBaselines =
+          mapOf(
+            "doc:locked_same" to DocumentBaseline(100L, 500L, skipped = true),
+            "doc:locked_changed" to DocumentBaseline(100L, 500L, skipped = true),
+          ),
+      )
+
+    assertEquals(listOf("doc:locked_changed"), plan.documentsToEmbed)
+    assertTrue(plan.documentsToReplace.isEmpty())
+    assertEquals(1, plan.initialProcessedCount)
+  }
 }

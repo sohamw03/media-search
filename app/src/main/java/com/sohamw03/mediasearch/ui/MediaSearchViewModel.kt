@@ -328,18 +328,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       DocumentKind.TEXT,
       DocumentKind.MARKDOWN,
       DocumentKind.JSON -> openTextPreview(document)
-      else -> openDocumentExternally(document)
+      else -> openDocumentExternally(document, useChooser = false)
     }
   }
 
   /**
-   * Opens a document in whichever viewer the user picks.
-   *
-   * Walked documents live at real file paths, so the path is handed over as a FileProvider URI; a
-   * raw `file://` URI makes the receiving app throw. Like the media viewer's Open with, a chooser
-   * sheet is always shown so the user stays in control of the handler.
+   * Opens a document in the system viewer (showing the "Just once / Always" resolver when
+   * [useChooser] is false, or an explicit "Open with" chooser when [useChooser] is true).
    */
-  fun openDocumentExternally(document: DocumentAsset) {
+  fun openDocumentExternally(document: DocumentAsset, useChooser: Boolean = false) {
     val mimeType =
       document.mimeType.takeUnless { it.isBlank() || it == "application/octet-stream" }
         ?: DocumentFormats.mimeTypeFor(document.kind)
@@ -348,11 +345,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         Intent(Intent.ACTION_VIEW)
           .setDataAndType(toFileProviderUri(getApplication<Application>(), document.uri), mimeType)
           .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-      // The application context is not an Activity, so NEW_TASK must be on the intent that is
-      // actually started. createChooser copies URI grants from the target but not NEW_TASK.
-      val chooser =
-        Intent.createChooser(view, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      getApplication<Application>().startActivity(chooser)
+      val target =
+        if (useChooser) {
+          Intent.createChooser(view, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } else {
+          view
+        }
+      getApplication<Application>().startActivity(target)
     } catch (e: Exception) {
       Log.w(TAG, "No viewer for ${document.displayName}", e)
       Toast.makeText(
@@ -381,6 +380,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     _textPreview.value = TextPreviewState(document = document)
     textPreviewJob =
       viewModelScope.launch {
+        val startedAt = SystemClock.elapsedRealtime()
         val content =
           try {
             withContext(Dispatchers.IO) { readPreviewText(document) }
@@ -390,9 +390,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             Log.w(TAG, "Could not preview ${document.displayName}", e)
             null
           }
-        // Cancellation is cooperative: a read that just finished can resume after a newer
-        // document was opened or after the preview was dismissed. Only publish while this is
-        // still the document being shown, so a stale load cannot reopen the overlay.
+        val remaining = 340L - (SystemClock.elapsedRealtime() - startedAt)
+        if (remaining > 0) delay(remaining)
         if (_textPreview.value?.document?.id != document.id) return@launch
         _textPreview.value =
           TextPreviewState(
@@ -611,12 +610,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val docs = _allDocuments.value
     val indexed = indexedIds.value
     val unavailable = _unavailableIds.value
+    val skipped = _skippedDocumentIds.value
     val indexedCount = assets.count { it.id in indexed } + docs.count { it.id in indexed }
+    val skippedCount =
+      docs.count { it.id !in indexed && it.id !in unavailable && it.id in skipped }
     val unavailableCount =
       assets.count { it.id !in indexed && it.id in unavailable } +
         docs.count { it.id !in indexed && it.id in unavailable }
     return LibraryCounts(
-      indexedCount = indexedCount,
+      indexedCount = indexedCount + skippedCount,
       unavailableCount = unavailableCount,
       libraryTotal = assets.size + docs.size,
     )
@@ -798,9 +800,10 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (assets.isEmpty() && documents.isEmpty()) return
     val indexed = indexedIds.value
     val unavailable = _unavailableIds.value
+    val skipped = _skippedDocumentIds.value
     val pending =
       assets.count { it.id !in indexed && it.id !in unavailable } +
-        documents.count { it.id !in indexed && it.id !in unavailable }
+        documents.count { it.id !in indexed && it.id !in unavailable && it.id !in skipped }
     if (pending == 0) return
     startIndexing()
   }
@@ -823,6 +826,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       _hasParkedRecords.value = false
       _unavailableIds.value = emptySet()
       _unavailableReasons.value = emptyMap()
+      _skippedDocumentIds.value = emptySet()
       clearSearch()
       if (ModelStore.modelPathOrNull() != null) {
         MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
@@ -888,11 +892,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Why each ID in [unavailableIds] failed during the latest run, for display on demand. */
   val unavailableReasons: StateFlow<Map<String, String>> = _unavailableReasons.asStateFlow()
 
-  /** Re-reads the "could not index" list written by the background worker. */
+  private val _skippedDocumentIds = MutableStateFlow<Set<String>>(emptySet())
+  val skippedDocumentIds: StateFlow<Set<String>> = _skippedDocumentIds.asStateFlow()
+
+  /** Re-reads the "could not index" and skipped-document lists written by the background worker. */
   fun refreshUnavailableIds() {
-    val loaded = UnavailableAssetStore.load(getApplication())
+    val app = getApplication<Application>()
+    val loaded = UnavailableAssetStore.load(app)
     _unavailableIds.value = loaded.ids
     _unavailableReasons.value = loaded.reasons
+    _skippedDocumentIds.value =
+      DocumentIndexMetaStore.read(app).filterValues { it.skipped }.keys
   }
 
   /**
@@ -926,9 +936,17 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   val isIndexMaintenanceRunning: StateFlow<Boolean> = _isIndexMaintenanceRunning.asStateFlow()
 
   private val libraryCountsFlow =
-    combine(_allAssets, _allDocuments, indexedIds, _unavailableIds) { assets, docs, indexed, unavailable ->
+    combine(_allAssets, _allDocuments, indexedIds, _unavailableIds, _skippedDocumentIds) {
+      assets,
+      docs,
+      indexed,
+      unavailable,
+      skipped ->
+      val indexedCount = assets.count { it.id in indexed } + docs.count { it.id in indexed }
+      val skippedCount =
+        docs.count { it.id !in indexed && it.id !in unavailable && it.id in skipped }
       LibraryCounts(
-        indexedCount = assets.count { it.id in indexed } + docs.count { it.id in indexed },
+        indexedCount = indexedCount + skippedCount,
         unavailableCount =
           assets.count { it.id !in indexed && it.id in unavailable } +
             docs.count { it.id !in indexed && it.id in unavailable },

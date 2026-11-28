@@ -20,6 +20,7 @@ data class EmbeddedVectorMeta(
 data class DocumentBaseline(
   val lastModified: Long,
   val sizeBytes: Long,
+  val skipped: Boolean = false,
 )
 
 data class IndexRunPlan(
@@ -89,6 +90,15 @@ object IndexingPlanner {
     for (doc in documentCandidates) {
       if (doc.id in activeUnavailableIds) continue
       if (doc.id !in indexedAssetIds) {
+        val localDoc = localDocumentBaselines[doc.id]
+        if (
+          localDoc != null &&
+            localDoc.skipped &&
+            localDoc.lastModified == doc.lastModified &&
+            localDoc.sizeBytes == doc.sizeBytes
+        ) {
+          continue
+        }
         documentsToEmbed.add(doc.id)
         continue
       }

@@ -30,4 +30,12 @@ class MediaStoreSelectionTest {
     assertTrue(!MEDIA_SELECTION.contains("relative_path"))
     assertTrue(!MEDIA_SELECTION.contains("Android/"))
   }
+
+  @Test
+  fun `svgs are excluded by mime type and filename`() {
+    assertTrue(MEDIA_SELECTION.contains("mime_type != 'image/svg+xml'"))
+    assertTrue(MEDIA_SELECTION.contains("_display_name NOT LIKE '%.svg'"))
+    assertTrue(MEDIA_SELECTION.contains("mime_type IS NULL"))
+    assertTrue(MEDIA_SELECTION.contains("_display_name IS NULL"))
+  }
 }

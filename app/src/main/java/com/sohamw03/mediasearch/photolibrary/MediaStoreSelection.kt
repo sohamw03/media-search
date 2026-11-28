@@ -22,6 +22,10 @@ private const val MIME_TYPE_FILTER =
     " OR ${MediaStore.MediaColumns.MIME_TYPE} LIKE 'video/%'" +
     " OR ${MediaStore.MediaColumns.MIME_TYPE} LIKE 'audio/%')"
 
+private const val NON_SVG_FILTER =
+  "((${MediaStore.MediaColumns.MIME_TYPE} IS NULL OR ${MediaStore.MediaColumns.MIME_TYPE} != 'image/svg+xml')" +
+    " AND (${MediaStore.MediaColumns.DISPLAY_NAME} IS NULL OR ${MediaStore.MediaColumns.DISPLAY_NAME} NOT LIKE '%.svg'))"
+
 /**
  * Selection for every media row the folder browser may read.
  *
@@ -30,7 +34,7 @@ private const val MIME_TYPE_FILTER =
  * The MIME branch admits rows under a `.nomedia` marker, where the scanner forces `media_type` to
  * NONE while `mime_type` stays correct.
  */
-internal const val MEDIA_SELECTION = "($MEDIA_TYPE_FILTER OR $MIME_TYPE_FILTER)"
+internal const val MEDIA_SELECTION = "(($MEDIA_TYPE_FILTER OR $MIME_TYPE_FILTER) AND $NON_SVG_FILTER)"
 
 /** Bind arguments matching [MEDIA_SELECTION]. */
 internal val MEDIA_SELECTION_ARGS: Array<String> = MEDIA_TYPE_ARGS

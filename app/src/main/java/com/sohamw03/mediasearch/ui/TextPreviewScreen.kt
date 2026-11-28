@@ -1,9 +1,12 @@
 package com.sohamw03.mediasearch.ui
 
 import android.text.format.Formatter
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -101,13 +104,18 @@ fun TextPreviewScreen(
         detectTapGestures { chromeVisible = !chromeVisible }
       }
   ) {
-    when {
-      state.isLoading -> {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          CircularProgressIndicator(color = Color.White)
+    AnimatedContent(
+      targetState = state.isLoading to state.failed,
+      transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+      label = "textPreviewBody",
+    ) { (isLoading, failed) ->
+      when {
+        isLoading -> {
+          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = Color.White)
+          }
         }
-      }
-      state.failed -> {
+        failed -> {
         Box(
           modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
           contentAlignment = Alignment.Center,
@@ -153,6 +161,7 @@ fun TextPreviewScreen(
             )
           }
         }
+      }
       }
     }
 

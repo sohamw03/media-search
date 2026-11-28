@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -175,7 +176,11 @@ fun PredictiveBackOverlay(
 
   LaunchedEffect(visible) {
     if (visible) {
-      rendered = true
+      if (!rendered) {
+        progress.snapTo(1f)
+        rendered = true
+        withFrameNanos { }
+      }
       dismissing = false
       dismissAlpha.snapTo(1f)
       progress.animateTo(0f, tween(durationMillis = EnterMillis, easing = FastOutSlowInEasing))

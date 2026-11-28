@@ -535,6 +535,7 @@ private fun MediaSearchHomeContent(
   val isSelectionMode by viewModel.isSelectionModeActive.collectAsState()
   val unavailableIds by viewModel.unavailableIds.collectAsState()
   val unavailableReasons by viewModel.unavailableReasons.collectAsState()
+  val skippedDocumentIds by viewModel.skippedDocumentIds.collectAsState()
   val hiddenIds by viewModel.hiddenIds.collectAsState()
   val searchRevision by viewModel.searchRevision.collectAsState()
   val indexStoreFallback by viewModel.indexStoreFallback.collectAsState()
@@ -554,14 +555,12 @@ private fun MediaSearchHomeContent(
   var viewerContentId by remember { mutableStateOf<String?>(null) }
   // Text previews keep their last content latched so the overlay can fade out after the
   // ViewModel drops the state.
-  var previewVisible by remember { mutableStateOf(false) }
   var latchedPreview by remember { mutableStateOf<TextPreviewState?>(null) }
   val textPreview by viewModel.textPreview.collectAsState()
-  LaunchedEffect(textPreview) {
-    val state = textPreview ?: return@LaunchedEffect
-    latchedPreview = state
-    previewVisible = true
+  if (textPreview != null) {
+    latchedPreview = textPreview
   }
+  val previewVisible = textPreview != null
 
   var showIndexes by remember { mutableStateOf(false) }
   var showMediaSources by remember { mutableStateOf(false) }
@@ -586,7 +585,6 @@ private fun MediaSearchHomeContent(
   fun goHome() {
     closeAllPages()
     viewerAssetId = null
-    previewVisible = false
     viewModel.dismissTextPreview()
     if (isSelectionMode) viewModel.exitSelectionMode()
     viewModel.clearSearch()
@@ -718,7 +716,14 @@ private fun MediaSearchHomeContent(
       allAssets.count { it.id !in indexedIds && it.id in unavailableIds } +
         allDocuments.count { it.id !in indexedIds && it.id in unavailableIds }
     }
-  val pendingCount = (libraryTotal - indexedCount - unavailableCount).coerceAtLeast(0)
+  val skippedCount =
+    remember(allDocuments, indexedIds, unavailableIds, skippedDocumentIds) {
+      allDocuments.count {
+        it.id !in indexedIds && it.id !in unavailableIds && it.id in skippedDocumentIds
+      }
+    }
+  val pendingCount =
+    (libraryTotal - indexedCount - unavailableCount - skippedCount).coerceAtLeast(0)
   val displayTotal = indexingState.total
   val displayDone = indexingState.processed
   val displayUnavailable = indexingState.failed
@@ -1408,32 +1413,22 @@ private fun MediaSearchHomeContent(
   PredictiveBackOverlay(
     visible = previewVisible,
     motion = OverlayMotion.FadeThrough,
-    // The preview fills the screen and consumes its own taps/drags, so it does not need the
-    // overlay barrier on top; dropping it keeps slow selection drags and scrolling reliable.
     blockBackgroundTouches = false,
-    onDismiss = {
-      previewVisible = false
-      viewModel.dismissTextPreview()
-    },
+    onDismiss = viewModel::dismissTextPreview,
   ) {
     val preview = latchedPreview
     if (preview != null) {
       TextPreviewScreen(
         state = preview,
         isIndexed = preview.document.id in indexedIds,
-        onDismiss = {
-          previewVisible = false
-          viewModel.dismissTextPreview()
-        },
+        onDismiss = viewModel::dismissTextPreview,
         onFindSimilar = {
           if (viewModel.searchSimilarDocument(preview.document)) {
-            previewVisible = false
             viewModel.dismissTextPreview()
           }
         },
         onOpenWith = {
-          previewVisible = false
-          viewModel.openDocumentExternally(preview.document)
+          viewModel.openDocumentExternally(preview.document, useChooser = true)
           viewModel.dismissTextPreview()
         },
       )
@@ -2019,8 +2014,15 @@ private fun IndexingPreviewTile(
 ) {
   val shape = RoundedCornerShape(8.dp)
   val visualAsset =
-    if (item.kind == IndexingPreviewKind.PHOTO || item.kind == IndexingPreviewKind.VIDEO) asset
-    else null
+    if (
+      item.kind == IndexingPreviewKind.PHOTO ||
+        item.kind == IndexingPreviewKind.VIDEO ||
+        item.kind == IndexingPreviewKind.AUDIO
+    ) {
+      asset
+    } else {
+      null
+    }
   val cached =
     remember(item.id, visualAsset?.id) {
       visualAsset?.let {

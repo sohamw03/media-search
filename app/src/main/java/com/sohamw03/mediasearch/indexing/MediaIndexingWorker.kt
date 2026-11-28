@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Process
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -29,6 +30,7 @@ import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.DocumentLoadResult
 import com.sohamw03.mediasearch.documents.DocumentTextExtractor
+import com.sohamw03.mediasearch.documents.SkippedDocumentException
 import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.embedding.EmbedPart
 import com.sohamw03.mediasearch.embedding.OnDeviceEmbedder
@@ -75,6 +77,7 @@ constructor(
   private var runCompleted = false
   private var runCompleteFingerprints: Map<String, String>? = null
   private var runToken = 0L
+  private var activeVersionId: String? = null
   private var lastFolderLabel: String? = null
   private var lastPreviewItems: List<IndexingPreviewItem> = emptyList()
 
@@ -83,15 +86,20 @@ constructor(
   }
 
   private fun ensureNotificationChannels() {
+    notificationManager.deleteNotificationChannel(LEGACY_NOTIFICATION_CHANNEL_ID)
     val channelName = applicationContext.getString(R.string.notification_channel_name)
     val channelDesc = applicationContext.getString(R.string.notification_channel_desc)
     val foregroundChannel =
       NotificationChannel(
           FOREGROUND_NOTIFICATION_CHANNEL_ID,
           channelName,
-          NotificationManager.IMPORTANCE_LOW,
+          NotificationManager.IMPORTANCE_DEFAULT,
         )
-        .apply { description = channelDesc }
+        .apply {
+          description = channelDesc
+          setSound(null, null)
+          enableVibration(false)
+        }
     notificationManager.createNotificationChannel(foregroundChannel)
   }
 
@@ -153,6 +161,7 @@ constructor(
 
       MediaIndexingCoordinator.registerWorkerRun {
         val versionId = IndexCatalog.activeVersionId(applicationContext)
+        activeVersionId = versionId
         var lastProcessed = 0
         var lastTotal = 0
         var workerResult: Result = Result.success()
@@ -354,7 +363,9 @@ constructor(
         indexedAssetIds = dbInputs.indexedAssetIds,
         localMediaFingerprints = mediaFingerprints,
         localDocumentBaselines =
-          documentMeta.mapValues { DocumentBaseline(it.value.lastModified, it.value.sizeBytes) },
+          documentMeta.mapValues {
+            DocumentBaseline(it.value.lastModified, it.value.sizeBytes, it.value.skipped)
+          },
         embeddedMeta = dbInputs.embeddedMeta,
         unavailableAssetIds = unavailableIds,
       )
@@ -659,6 +670,21 @@ constructor(
         emitItemDone(id, itemKind)
       } catch (e: CancellationException) {
         throw e
+      } catch (e: SkippedDocumentException) {
+        Log.d(TAG, "Skipping $id: ${e.message}")
+        documentById[id]?.let { doc ->
+          val skippedMeta =
+            DocumentIndexMeta(
+              lastModified = doc.lastModified,
+              sizeBytes = doc.sizeBytes,
+              skipped = true,
+            )
+          runDocumentMetaUpdates[doc.id] = skippedMeta
+          if (currentRunToken(applicationContext) == runToken) {
+            DocumentIndexMetaStore.write(applicationContext, doc.id, skippedMeta, versionId)
+          }
+        }
+        emitItemDone(id, itemKind)
       } catch (t: Throwable) {
         val reason = "${t.javaClass.simpleName}: ${t.message}"
         Log.w(TAG, "*** Failed to index $id: $reason", t)
@@ -808,9 +834,14 @@ constructor(
   }
 
   private fun recordFailure(id: String, reason: String) {
+    val trimmed = reason.take(MAX_FAILURE_REASON_CHARS)
     runFailedIds.add(id)
-    runFailedReasons[id] = reason.take(MAX_FAILURE_REASON_CHARS)
+    runFailedReasons[id] = trimmed
     runBaselineRemovals.add(id)
+    if (currentRunToken(applicationContext) == runToken) {
+      val versionId = activeVersionId ?: IndexCatalog.activeVersionId(applicationContext)
+      UnavailableAssetStore.add(applicationContext, mapOf(id to trimmed), versionId)
+    }
   }
 
   private fun snapshotToWorkData(
@@ -839,13 +870,13 @@ constructor(
   private fun createForegroundInfo(snapshot: IndexingProgressSnapshot): ForegroundInfo {
     val title = applicationContext.getString(R.string.app_name)
     val isIndeterminate = snapshot.isInitializing || snapshot.total == 0
+    val pct = if (!isIndeterminate) (snapshot.processed * 100) / snapshot.total else 0
     val contentText =
       if (snapshot.isInitializing) {
         applicationContext.getString(R.string.indexing_initializing_model)
       } else if (isIndeterminate) {
         applicationContext.getString(R.string.indexing_preparing)
       } else {
-        val pct = (snapshot.processed * 100) / snapshot.total
         applicationContext.getString(
           R.string.indexing_progress,
           snapshot.processed,
@@ -854,19 +885,33 @@ constructor(
         )
       }
 
-    val notification =
+    val builder =
       NotificationCompat.Builder(applicationContext, FOREGROUND_NOTIFICATION_CHANNEL_ID)
         .setContentTitle(title)
         .setContentText(contentText)
         .setSmallIcon(R.drawable.ic_notification)
         .setOngoing(true)
-        .setProgress(snapshot.total, snapshot.processed, isIndeterminate)
-        .setPriority(NotificationCompat.PRIORITY_LOW)
-        .build()
+        .setOnlyAlertOnce(true)
+        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+
+    if (Build.VERSION.SDK_INT >= 36) {
+      val shortText = if (snapshot.isInitializing || isIndeterminate) "Indexing" else "$pct%"
+      val progressStyle = NotificationCompat.ProgressStyle()
+      if (!isIndeterminate) {
+        progressStyle.setProgress(pct)
+      }
+      builder
+        .setStyle(progressStyle)
+        .setRequestPromotedOngoing(true)
+        .setShortCriticalText(shortText)
+    } else {
+      builder.setProgress(snapshot.total, snapshot.processed, isIndeterminate)
+    }
 
     return ForegroundInfo(
       notificationId,
-      notification,
+      builder.build(),
       ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
     )
   }
@@ -917,7 +962,8 @@ constructor(
     const val PROGRESS_KEY_RECENT_IDS = "progress_recent_ids"
     const val PROGRESS_KEY_IS_INITIALIZING = "progress_is_initializing"
 
-    private const val FOREGROUND_NOTIFICATION_CHANNEL_ID = "media_indexing_foreground"
+    private const val FOREGROUND_NOTIFICATION_CHANNEL_ID = "media_indexing_progress"
+    private const val LEGACY_NOTIFICATION_CHANNEL_ID = "media_indexing_foreground"
     const val UNIQUE_WORK_NAME = "media_indexing_work"
 
     fun enqueue(
