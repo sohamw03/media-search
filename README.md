@@ -8,6 +8,12 @@ This app was initially extracted and adapted from the **Smart Album** feature of
 [Google AI Edge Gallery](https://github.com/google-ai-edge/gallery) (Apache License 2.0). Reused
 files retain their original license headers.
 
+## Screenshots
+
+| Library | Semantic Search | File Preview | Media Sources |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/home.webp" alt="Home library grid" width="210" /> | <img src="docs/screenshots/search.webp" alt="Multimodal semantic search results" width="210" /> | <img src="docs/screenshots/file-preview.webp" alt="In-app media file preview" width="210" /> | <img src="docs/screenshots/sources.webp" alt="Unified expandable folder browser" width="210" /> |
+
 ## Features
 
 - **Multimodal search** — search with natural-language text ("beach at sunset", "receipt", "my
