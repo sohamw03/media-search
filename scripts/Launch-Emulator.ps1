@@ -24,10 +24,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "C:\Users\soham\AppData\Local\Android\Sdk" }
+$sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
 $emulator = Join-Path $sdk "emulator\emulator.exe"
 $adb = Join-Path $sdk "platform-tools\adb.exe"
-$avdHome = "D:\Android\avd"
+$avdHome = if ($env:ANDROID_AVD_HOME) { $env:ANDROID_AVD_HOME } else { "D:\Android\avd" }
 $serial = "emulator-$Port"
 $avdDir = Join-Path $avdHome "$Avd.avd"
 
