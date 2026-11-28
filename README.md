@@ -4,6 +4,8 @@ A standalone Android app that turns your local library into a semantic search in
 on-device. Search by text, voice, similar photos or documents, or point your camera at something to
 find matching photos, videos, audio, and documents.
 
+<p><a href="https://github.com/sohamw03/media-search/releases/latest/download/media-search-release.apk"><img src="docs/download-apk.svg" alt="Download the latest APK" width="180" height="48"></a></p>
+
 This app was initially extracted and adapted from the **Smart Album** feature of
 [Google AI Edge Gallery](https://github.com/google-ai-edge/gallery) (Apache License 2.0). Reused
 files retain their original license headers.
