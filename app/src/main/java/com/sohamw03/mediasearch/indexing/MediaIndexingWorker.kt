@@ -2,7 +2,9 @@ package com.sohamw03.mediasearch.indexing
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Process
@@ -19,6 +21,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
+import com.sohamw03.mediasearch.MainActivity
 import com.sohamw03.mediasearch.R
 import com.sohamw03.mediasearch.common.isAllFilesGranted
 import com.sohamw03.mediasearch.data.Accelerator
@@ -905,10 +908,20 @@ constructor(
         )
       }
 
+    val contentIntent =
+      PendingIntent.getActivity(
+        applicationContext,
+        0,
+        Intent(applicationContext, MainActivity::class.java)
+          .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
     val builder =
       NotificationCompat.Builder(applicationContext, FOREGROUND_NOTIFICATION_CHANNEL_ID)
         .setContentTitle(title)
         .setContentText(contentText)
+        .setContentIntent(contentIntent)
         .setSmallIcon(R.drawable.ic_notification)
         .setOngoing(true)
         .setOnlyAlertOnce(true)

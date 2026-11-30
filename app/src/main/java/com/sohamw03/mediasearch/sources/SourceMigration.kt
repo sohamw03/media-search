@@ -9,6 +9,10 @@ import com.sohamw03.mediasearch.common.isAllFilesGranted
 import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentSourceStore
 import com.sohamw03.mediasearch.documents.LegacyDocumentSource
+import com.sohamw03.mediasearch.photolibrary.MEDIA_SELECTION
+import com.sohamw03.mediasearch.photolibrary.MEDIA_SELECTION_ARGS
+import com.sohamw03.mediasearch.retrieval.ModelProvider
+import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -54,6 +58,17 @@ internal object SourceMigration {
         val store = DocumentSourceStore(appContext)
         val legacyPrefs =
           appContext.getSharedPreferences(SourcePreferences.PREFS_NAME, Context.MODE_PRIVATE)
+        val hasLegacyState =
+          legacyPrefs.contains(KEY_EXCLUDED_BUCKETS) ||
+            legacyPrefs.contains(KEY_REMOVED_BUCKETS) ||
+            legacyPrefs.contains(KEY_MANUAL_SOURCES) ||
+            store.loadLegacySources().isNotEmpty() ||
+            File(ModelProvider.databasePath(appContext)).exists()
+        if (!hasLegacyState) {
+          SourcePreferences.writeSchemaVersion(appContext, SourcePreferences.SCHEMA_VERSION)
+          Log.d(TAG, "Fresh install detected; keeping all folders Off")
+          return@withContext true
+        }
         val excludedBuckets = legacyPrefs.getStringSet(KEY_EXCLUDED_BUCKETS, emptySet()).orEmpty()
         val removedBuckets = legacyPrefs.getStringSet(KEY_REMOVED_BUCKETS, emptySet()).orEmpty()
 
@@ -134,7 +149,13 @@ internal object SourceMigration {
       )
     try {
       context.contentResolver
-        .query(MediaStore.Files.getContentUri("external"), projection, null, null, null)
+        .query(
+          MediaStore.Files.getContentUri("external"),
+          projection,
+          MEDIA_SELECTION,
+          MEDIA_SELECTION_ARGS,
+          null,
+        )
         ?.use { cursor ->
           val bucketCol = cursor.getColumnIndex(COLUMN_BUCKET)
           val pathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)

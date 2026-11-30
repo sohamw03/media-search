@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -192,10 +193,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.sohamw03.mediasearch.common.findActivity
+import com.sohamw03.mediasearch.common.openAppDetailsSettings
+import com.sohamw03.mediasearch.data.AppPreferences
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sohamw03.mediasearch.data.ModelStore
 import com.sohamw03.mediasearch.documents.DocumentAsset
@@ -500,10 +505,29 @@ private fun MediaSearchHomeContent(
           PackageManager.PERMISSION_GRANTED
       )
     }
+  var micPermanentlyDenied by remember { mutableStateOf(false) }
+  var showMicSettingsDialog by remember { mutableStateOf(false) }
   val recordAudioPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       hasRecordAudioPermission = granted
+      if (granted) {
+        micPermanentlyDenied = false
+      } else {
+        val activity = context.findActivity()
+        val permanent =
+          activity != null &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(
+              activity,
+              Manifest.permission.RECORD_AUDIO,
+            )
+        micPermanentlyDenied = permanent
+        if (permanent) showMicSettingsDialog = true
+      }
     }
+
+  var showNotificationRationale by remember { mutableStateOf(false) }
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
   // -------------------------------------------------------------------------------------------
   // All files access
@@ -681,6 +705,11 @@ private fun MediaSearchHomeContent(
       LifecycleEventObserver { _, event ->
         if (event == Lifecycle.Event.ON_START) {
           viewModel.refreshAllFilesAccess()
+          val audioGranted =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+              PackageManager.PERMISSION_GRANTED
+          hasRecordAudioPermission = audioGranted
+          if (audioGranted) micPermanentlyDenied = false
           if (latestCanReadMedia) {
             viewModel.refreshAssetsIfStale()
           }
@@ -688,6 +717,18 @@ private fun MediaSearchHomeContent(
       }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  LaunchedEffect(indexingState.isRunning) {
+    if (
+      indexingState.isRunning &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED &&
+        !AppPreferences.notificationPermissionAsked(context)
+    ) {
+      showNotificationRationale = true
+    }
   }
 
   // Pause embedding inference while the grid is scrolling, and put the keyboard away while the
@@ -1348,7 +1389,11 @@ private fun MediaSearchHomeContent(
             },
             onStartVoiceSearch = {
               if (!hasRecordAudioPermission) {
-                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                if (micPermanentlyDenied) {
+                  showMicSettingsDialog = true
+                } else {
+                  recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
                 false
               } else {
                 viewModel.startVoiceSearch()
@@ -1503,6 +1548,68 @@ private fun MediaSearchHomeContent(
         },
         confirmButton = {
           TextButton(onClick = viewModel::clearIndexExportStatus) { Text("OK") }
+        },
+      )
+    }
+
+    if (showNotificationRationale && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      AlertDialog(
+        onDismissRequest = {
+          AppPreferences.setNotificationPermissionAsked(context, true)
+          showNotificationRationale = false
+        },
+        title = { Text("Show indexing notifications?") },
+        text = {
+          Text(
+            "Notifications show background indexing progress and let you tap back into the app. " +
+              "In-app progress still works if you skip."
+          )
+        },
+        confirmButton = {
+          TextButton(
+            onClick = {
+              AppPreferences.setNotificationPermissionAsked(context, true)
+              showNotificationRationale = false
+              notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+          ) {
+            Text("Allow")
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = {
+              AppPreferences.setNotificationPermissionAsked(context, true)
+              showNotificationRationale = false
+            }
+          ) {
+            Text("Not now")
+          }
+        },
+      )
+    }
+
+    if (showMicSettingsDialog) {
+      AlertDialog(
+        onDismissRequest = { showMicSettingsDialog = false },
+        title = { Text("Microphone permission needed") },
+        text = {
+          Text(
+            "Microphone access was denied. Enable it in Settings to use voice search."
+          )
+        },
+        confirmButton = {
+          TextButton(
+            onClick = {
+              showMicSettingsDialog = false
+              openAppDetailsSettings(context)
+            }
+          ) {
+            Text("Open settings")
+          }
+        },
+        dismissButton = {
+          TextButton(onClick = { showMicSettingsDialog = false }) { Text("Cancel") }
         },
       )
     }

@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,7 +60,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.sohamw03.mediasearch.common.findActivity
+import com.sohamw03.mediasearch.common.openAppDetailsSettings
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -82,10 +89,37 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
         PackageManager.PERMISSION_GRANTED
     )
   }
+  var cameraPermanentlyDenied by remember { mutableStateOf(false) }
   val permissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       hasCameraPermission = granted
+      if (granted) {
+        cameraPermanentlyDenied = false
+      } else {
+        val activity = context.findActivity()
+        cameraPermanentlyDenied =
+          activity != null &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(
+              activity,
+              Manifest.permission.CAMERA,
+            )
+      }
     }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME) {
+          val granted =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+              PackageManager.PERMISSION_GRANTED
+          hasCameraPermission = granted
+          if (granted) cameraPermanentlyDenied = false
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   val isPaused by viewModel.isCameraSearchPaused.collectAsState()
   val isSearching by viewModel.isCameraSearching.collectAsState()
@@ -169,7 +203,12 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             modifier = Modifier.padding(horizontal = 32.dp),
           ) {
             Text(
-              text = "Grant camera access to search with your camera",
+              text =
+                if (cameraPermanentlyDenied) {
+                  "Camera access was denied. Enable it in Settings to search with your camera"
+                } else {
+                  "Grant camera access to search with your camera"
+                },
               style = MaterialTheme.typography.headlineSmall,
               fontWeight = FontWeight.Bold,
               textAlign = TextAlign.Center,
@@ -181,11 +220,15 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
               color = MaterialTheme.colorScheme.primary,
               modifier =
                 Modifier.clip(CircleShape).clickable {
-                  permissionLauncher.launch(Manifest.permission.CAMERA)
+                  if (cameraPermanentlyDenied) {
+                    openAppDetailsSettings(context)
+                  } else {
+                    permissionLauncher.launch(Manifest.permission.CAMERA)
+                  }
                 },
             ) {
               Text(
-                text = "Grant access",
+                text = if (cameraPermanentlyDenied) "Open settings" else "Grant access",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onPrimary,
