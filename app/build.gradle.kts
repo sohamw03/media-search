@@ -19,8 +19,8 @@ android {
     applicationId = "com.sohamw03.mediasearch"
     minSdk = 31
     targetSdk = 37
-    versionCode = 1
-    versionName = "0.1.0"
+    versionCode = 2
+    versionName = "0.1.1"
     // LiteRT-LM only ships 64-bit native libraries (arm64-v8a, x86_64); 32-bit ABIs crash on first embed.
     ndk {
       abiFilters +=
