@@ -330,6 +330,9 @@ open class SemanticRetrievalService(
   private val _isIndexCorrupt = MutableStateFlow(false)
   val isIndexCorrupt: StateFlow<Boolean> = _isIndexCorrupt.asStateFlow()
 
+  private val _isMemoryIndexCapped = MutableStateFlow(false)
+  val isMemoryIndexCapped: StateFlow<Boolean> = _isMemoryIndexCapped.asStateFlow()
+
   /**
    * Initializes the on-device embedder.
    *
@@ -447,12 +450,9 @@ open class SemanticRetrievalService(
   fun addIndexedIds(ids: Collection<String>) {
     if (ids.isEmpty()) return
     val idSet = ids.toSet()
-    // A re-embedded (edited) item is already in the index set, so its in-memory copy is stale.
-    // Evict just those IDs; newly indexed IDs have no copy yet and must not trigger a full set
-    // copy on every per-item progress update.
     val reindexed = idSet intersect _indexedIds.value
     if (reindexed.isNotEmpty()) {
-      memoryRecordIds = memoryRecordIds - reindexed
+      pendingMemoryEvictions.addAll(reindexed)
     }
     _indexedIds.update { it + idSet }
     indexedIdsVersion.incrementAndGet()
@@ -739,11 +739,13 @@ open class SemanticRetrievalService(
     // The in-memory copy is authoritative for search, so clearing the store alone would keep
     // matching the deleted rows until the process restarts.
     memoryIndexMutex.withLock {
-      memoryRecords = emptyList()
-      memoryRecordIds = emptySet()
+      memoryRecordMap.clear()
+      pendingMemoryEvictions.clear()
+      memoryRecordsSnapshot = emptyList()
       memoryIndexReady = false
       memoryIndexVersion = -1L
       _isIndexCorrupt.value = false
+      _isMemoryIndexCapped.value = false
       context?.let { MemoryIndexCache.clear(it) }
     }
   }
@@ -892,14 +894,20 @@ open class SemanticRetrievalService(
     clearPersistentCache: Boolean = false,
   ) {
     if (ids.isEmpty()) return
+    if (!clearPersistentCache && !memoryIndexReady) return
     memoryIndexMutex.withLock {
       if (clearPersistentCache) {
         context?.let { MemoryIndexCache.clear(it) }
       }
-      if (memoryRecords.isEmpty() && memoryRecordIds.isEmpty()) return@withLock
-      memoryRecords = memoryRecords.filterNot { it.id in ids }
-      memoryRecordIds = memoryRecordIds - ids
-      memoryIndexVersion = -1L
+      if (memoryRecordMap.isEmpty()) return@withLock
+      var changed = false
+      for (id in ids) {
+        if (memoryRecordMap.remove(id) != null) changed = true
+      }
+      if (changed) {
+        memoryRecordsSnapshot = memoryRecordMap.values.toList()
+        memoryIndexVersion = -1L
+      }
     }
   }
 
@@ -966,8 +974,9 @@ open class SemanticRetrievalService(
   }
 
   private val memoryIndexMutex = Mutex()
-  @Volatile private var memoryRecords: List<MemoryRecord> = emptyList()
-  @Volatile private var memoryRecordIds: Set<String> = emptySet()
+  private val memoryRecordMap = LinkedHashMap<String, MemoryRecord>()
+  private val pendingMemoryEvictions = ConcurrentHashMap.newKeySet<String>()
+  @Volatile private var memoryRecordsSnapshot: List<MemoryRecord> = emptyList()
   @Volatile private var memoryIndexReady = false
   @Volatile private var memoryIndexVersion = -1L
 
@@ -979,53 +988,58 @@ open class SemanticRetrievalService(
     if (isClosed) return
     ensureIndexLoaded()
     val currentVersion = indexedIdsVersion.get()
-    if (memoryIndexReady && memoryIndexVersion == currentVersion) return
+    if (memoryIndexReady && memoryIndexVersion == currentVersion && pendingMemoryEvictions.isEmpty()) return
     memoryIndexMutex.withLock {
       if (isClosed) return
       val targetVersion = indexedIdsVersion.get()
       val ids = _indexedIds.value
-      if (memoryIndexReady && memoryIndexVersion == targetVersion) return
+      if (memoryIndexReady && memoryIndexVersion == targetVersion && pendingMemoryEvictions.isEmpty()) return
       withContext(ioDispatcher) {
         if (isClosed) return@withContext
         val startedAt = System.nanoTime()
+        if (pendingMemoryEvictions.isNotEmpty()) {
+          val iter = pendingMemoryEvictions.iterator()
+          while (iter.hasNext()) {
+            memoryRecordMap.remove(iter.next())
+            iter.remove()
+          }
+        }
+        val isCapped = ids.size > MAX_MEMORY_INDEX_RECORDS
+        _isMemoryIndexCapped.value = isCapped
         val cappedIds =
-          if (ids.size <= MAX_MEMORY_INDEX_RECORDS) ids
+          if (!isCapped) ids
           else ids.asSequence().take(MAX_MEMORY_INDEX_RECORDS).toSet()
 
-        var seedRecords = memoryRecords
-        var seedIds = memoryRecordIds
         var cacheHits = 0
         var mismatchedCount = 0
         val useCache = !memoryIndexReady && context != null && !isUsingInMemoryStore
         if (useCache) {
           val cached = MemoryIndexCache.read(context!!, databaseName)
           if (cached != null) {
-            val loaded = ArrayList<MemoryRecord>(cached.size.coerceAtMost(cappedIds.size))
-            val loadedIds = HashSet<String>(cached.size.coerceAtMost(cappedIds.size))
             for (item in cached) {
-              if (item.id in cappedIds && loadedIds.add(item.id)) {
+              if (item.id in cappedIds && !memoryRecordMap.containsKey(item.id)) {
                 if (item.embedding.size != expectedDimension) {
                   mismatchedCount++
                   continue
                 }
-                loaded += MemoryRecord(
-                  id = item.id,
-                  baseAssetId = recordBaseAssetId(item.id),
-                  embedding = normalizeL2(item.embedding),
-                  kind = item.kind,
-                )
+                memoryRecordMap[item.id] =
+                  MemoryRecord(
+                    id = item.id,
+                    baseAssetId = recordBaseAssetId(item.id),
+                    embedding = normalizeL2(item.embedding),
+                    kind = item.kind,
+                  )
               }
             }
-            seedRecords = loaded
-            seedIds = loadedIds
-            cacheHits = loaded.size
+            cacheHits = memoryRecordMap.size
           }
         }
 
-        val missing = if (memoryIndexReady || cacheHits > 0) cappedIds - seedIds else cappedIds
-        val removed = if (memoryIndexReady || cacheHits > 0) seedIds - cappedIds else emptySet()
+        val missing =
+          if (memoryIndexReady || cacheHits > 0) cappedIds - memoryRecordMap.keys else cappedIds
+        val removed =
+          if (memoryIndexReady || cacheHits > 0) memoryRecordMap.keys - cappedIds else emptySet()
         val additions = ArrayList<MemoryRecord>(missing.size)
-        val fetched = HashSet<String>(missing.size)
         var unreadableCount = 0
         var dbCorruptDetected = false
         for (batch in missing.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
@@ -1037,18 +1051,18 @@ open class SemanticRetrievalService(
             )
           if (isClosed) return@withContext
           for (record in records) {
-            fetched += record.id
             if (record.embeddings.isEmpty()) continue
             if (record.embeddings.size != expectedDimension) {
               mismatchedCount++
               continue
             }
-            additions += MemoryRecord(
-              id = record.id,
-              baseAssetId = recordBaseAssetId(record.id),
-              embedding = normalizeL2(record.embeddings),
-              kind = recordKind(record),
-            )
+            additions +=
+              MemoryRecord(
+                id = record.id,
+                baseAssetId = recordBaseAssetId(record.id),
+                embedding = normalizeL2(record.embeddings),
+                kind = recordKind(record),
+              )
           }
         }
         if (mismatchedCount > 0) {
@@ -1068,12 +1082,13 @@ open class SemanticRetrievalService(
           _isIndexCorrupt.value = true
         }
 
-        val superseded = missing
-        val kept =
-          if (removed.isEmpty() && superseded.isEmpty()) seedRecords
-          else seedRecords.filterNot { it.id in removed || it.id in superseded }
-        memoryRecords = if (additions.isEmpty()) kept else kept + additions
-        memoryRecordIds = if (memoryIndexReady || cacheHits > 0) (seedIds - removed) + fetched else fetched
+        for (id in removed) {
+          memoryRecordMap.remove(id)
+        }
+        for (record in additions) {
+          memoryRecordMap[record.id] = record
+        }
+        memoryRecordsSnapshot = memoryRecordMap.values.toList()
         memoryIndexVersion = targetVersion
 
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
@@ -1082,7 +1097,7 @@ open class SemanticRetrievalService(
           runCatching {
             Log.d(
               TAG,
-              "Loaded ${memoryRecords.size} embeddings into in-memory search index in $elapsedMs ms " +
+              "Loaded ${memoryRecordsSnapshot.size} embeddings into in-memory search index in $elapsedMs ms " +
                 "(cache=$cacheHits, store=${additions.size})",
             )
           }
@@ -1095,8 +1110,9 @@ open class SemanticRetrievalService(
           }
         }
 
-        if (context != null && !isUsingInMemoryStore && (additions.isNotEmpty() || removed.isNotEmpty() || (useCache && cacheHits == 0 && memoryRecords.isNotEmpty()))) {
-          val snapshot = memoryRecords.map { MemoryIndexCache.CachedVectorRecord(it.id, it.kind, it.embedding) }
+        if (context != null && !isUsingInMemoryStore && (additions.isNotEmpty() || removed.isNotEmpty() || (useCache && cacheHits == 0 && memoryRecordsSnapshot.isNotEmpty()))) {
+          val snapshot =
+            memoryRecordsSnapshot.map { MemoryIndexCache.CachedVectorRecord(it.id, it.kind, it.embedding) }
           MemoryIndexCache.write(context, databaseName, snapshot)
         }
       }
@@ -1149,12 +1165,13 @@ open class SemanticRetrievalService(
     kinds: Set<RetrievalKind>? = null,
   ): List<SemanticRetrievalResult> {
     ensureMemoryIndex()
+    val snapshot = memoryRecordsSnapshot
     val records =
       if (kinds == null) {
-        memoryRecords
+        snapshot
       } else {
         // Unknown records stay visible: an imported index may predate the type metadata.
-        memoryRecords.filter { it.kind in kinds || it.kind == RetrievalKind.UNKNOWN }
+        snapshot.filter { it.kind in kinds || it.kind == RetrievalKind.UNKNOWN }
       }
     if (records.isEmpty() || limit <= 0 || queryVec.isEmpty()) return emptyList()
     require(queryVec.size == expectedDimension) {
@@ -1390,8 +1407,10 @@ open class SemanticRetrievalService(
     indexLoaded = false
     _isIndexLoaded.value = false
     _isIndexCorrupt.value = false
-    memoryRecords = emptyList()
-    memoryRecordIds = emptySet()
+    _isMemoryIndexCapped.value = false
+    memoryRecordMap.clear()
+    pendingMemoryEvictions.clear()
+    memoryRecordsSnapshot = emptyList()
     memoryIndexReady = false
     synchronized(textEmbeddingCacheLock) { textEmbeddingCache.clear() }
     try {

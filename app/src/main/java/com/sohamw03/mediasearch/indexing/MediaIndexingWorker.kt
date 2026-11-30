@@ -6,16 +6,19 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
-import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import java.util.concurrent.TimeUnit
 import com.sohamw03.mediasearch.R
 import com.sohamw03.mediasearch.common.isAllFilesGranted
 import com.sohamw03.mediasearch.data.Accelerator
@@ -196,23 +199,44 @@ constructor(
             )
           lastProcessed = outcome.processedCount
           lastTotal = outcome.totalCount
+          if (outcome.needsContinuation && !shouldYieldOrStop(myGeneration)) {
+            enqueue(
+              context = applicationContext,
+              modelPath = modelPath,
+              accelerator = accelerator,
+              forceRestart = false,
+              maxInputSequenceLength = maxInputSequenceLength,
+              visionTokenBudget = visionTokenBudget,
+              trigger = TRIGGER_AUTO,
+            )
+          }
           workerResult
         } catch (e: CancellationException) {
           throw e
         } catch (t: Throwable) {
           Log.e(TAG, "Indexing worker encountered an error: ${t.message}", t)
-          workerResult = if (shouldYieldOrStop(myGeneration)) Result.success() else Result.failure()
+          workerResult =
+            when {
+              shouldYieldOrStop(myGeneration) -> Result.success()
+              runAttemptCount < MAX_RETRY_ATTEMPTS -> Result.retry()
+              else -> Result.failure()
+            }
           workerResult
         } finally {
           withContext(NonCancellable) {
             flushRunBookkeeping(versionId)
+            MediaIndexingCoordinator.clearLiveRunFailures()
             publishTerminalSnapshot(myGeneration, lastProcessed, lastTotal)
           }
         }
       }
     }
 
-  private data class LibraryOutcome(val processedCount: Int, val totalCount: Int)
+  private data class LibraryOutcome(
+    val processedCount: Int,
+    val totalCount: Int,
+    val needsContinuation: Boolean = false,
+  )
 
   private data class DbPlanInputs(
     val indexedAssetIds: Set<String>,
@@ -533,10 +557,17 @@ constructor(
       )
     )
 
+    val runStartedAtMs = SystemClock.elapsedRealtime()
+    var needsContinuation = false
     val enabledFolderKeys = photoLibraryService.getEnabledFolderKeys()
     for ((id, replaceExisting) in pendingItems) {
       if (shouldYieldOrStop(myGeneration)) {
         Log.d(TAG, "Worker stopped or yielded; saving progress and exiting indexing loop")
+        break
+      }
+      if (SystemClock.elapsedRealtime() - runStartedAtMs >= MAX_RUN_DURATION_MS) {
+        Log.i(TAG, "Reached 4-hour chunk limit; scheduling continuation")
+        needsContinuation = true
         break
       }
       while (
@@ -700,11 +731,11 @@ constructor(
       )
     }
 
-    if (!shouldYieldOrStop(myGeneration) && libraryFullyRead) {
+    if (!needsContinuation && !shouldYieldOrStop(myGeneration) && libraryFullyRead) {
       runCompleted = true
       runCompleteFingerprints = completeFingerprints()
     }
-    return LibraryOutcome(processedCount, totalCount)
+    return LibraryOutcome(processedCount, totalCount, needsContinuation)
   }
 
   private suspend fun indexDocument(
@@ -945,6 +976,8 @@ constructor(
     fun unavailableAssetReasons(context: Context): Map<String, String> =
       UnavailableAssetStore.loadReasons(context)
 
+    private const val MAX_RETRY_ATTEMPTS = 3
+    private const val MAX_RUN_DURATION_MS = 4L * 60L * 60L * 1000L
     private const val FOREGROUND_NOTIFICATION_CHANNEL_ID = "media_indexing_progress"
     private const val LEGACY_NOTIFICATION_CHANNEL_ID = "media_indexing_foreground"
     const val UNIQUE_WORK_NAME = "media_indexing_work"
@@ -966,19 +999,21 @@ constructor(
         add(KEY_TRIGGER to trigger)
         add(KEY_RUN_TOKEN to if (forceRestart) bumpRunToken(context) else currentRunToken(context))
       }
+      val constraints =
+        Constraints.Builder()
+          .setRequiresStorageNotLow(true)
+          .setRequiresBatteryNotLow(trigger == TRIGGER_AUTO)
+          .build()
       val workRequest =
         OneTimeWorkRequestBuilder<MediaIndexingWorker>()
           .setInputData(workDataOf(*dataPairs.toTypedArray()))
+          .setConstraints(constraints)
+          .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
           .addTag(UNIQUE_WORK_NAME)
           .build()
 
       val policy =
-        when {
-          forceRestart -> ExistingWorkPolicy.REPLACE
-          trigger == TRIGGER_DOCUMENTS || trigger == TRIGGER_FOLDERS ->
-            ExistingWorkPolicy.APPEND_OR_REPLACE
-          else -> ExistingWorkPolicy.KEEP
-        }
+        if (forceRestart) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
       WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_WORK_NAME, policy, workRequest)
     }
 

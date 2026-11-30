@@ -49,6 +49,9 @@ object MediaIndexingCoordinator {
   private val _isIndexCorrupt = MutableStateFlow(false)
   val isIndexCorrupt: StateFlow<Boolean> = _isIndexCorrupt.asStateFlow()
 
+  private val _isMemoryIndexCapped = MutableStateFlow(false)
+  val isMemoryIndexCapped: StateFlow<Boolean> = _isMemoryIndexCapped.asStateFlow()
+
   private val liveRunFailures = ConcurrentHashMap<String, String>()
 
   fun recordLiveFailure(id: String, reason: String) {
@@ -84,11 +87,13 @@ object MediaIndexingCoordinator {
     _indexedIds.value = service.indexedIds.value
     _isIndexLoaded.value = service.isIndexLoaded.value
     _isIndexCorrupt.value = service.isIndexCorrupt.value
+    _isMemoryIndexCapped.value = service.isMemoryIndexCapped.value
     mirrorJob =
       mirrorScope.launch {
         launch { service.indexedIds.collect { _indexedIds.value = it } }
         launch { service.isIndexLoaded.collect { _isIndexLoaded.value = it } }
         launch { service.isIndexCorrupt.collect { _isIndexCorrupt.value = it } }
+        launch { service.isMemoryIndexCapped.collect { _isMemoryIndexCapped.value = it } }
       }
   }
 
@@ -97,6 +102,7 @@ object MediaIndexingCoordinator {
     mirrorJob = null
     _isIndexLoaded.value = false
     _isIndexCorrupt.value = false
+    _isMemoryIndexCapped.value = false
   }
 
   val isMaintenanceActive: StateFlow<Boolean> = vectorStoreGate.isExclusiveActive

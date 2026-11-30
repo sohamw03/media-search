@@ -84,7 +84,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -490,7 +490,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   /** Asset/document IDs covered by the index, with audio-window and keyframe rows folded away. */
   val indexedIds: StateFlow<Set<String>> =
     MediaIndexingCoordinator.indexedIds
-      .map { records -> records.mapTo(HashSet(records.size)) { recordBaseAssetId(it) } }
+      .mapLatest { records -> records.mapTo(HashSet(records.size)) { recordBaseAssetId(it) } }
       .distinctUntilChanged()
       .flowOn(Dispatchers.Default)
       .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
@@ -503,6 +503,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   val isIndexReady: StateFlow<Boolean> = MediaIndexingCoordinator.isIndexLoaded
 
   val isIndexCorrupt: StateFlow<Boolean> = MediaIndexingCoordinator.isIndexCorrupt
+
+  val isMemoryIndexCapped: StateFlow<Boolean> = MediaIndexingCoordinator.isMemoryIndexCapped
 
   private val _indexStoreFallback = MutableStateFlow(false)
 
@@ -540,6 +542,22 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     warmUpJob?.cancel()
     warmUpJob = null
     viewModelScope.launch { MediaIndexingCoordinator.closeVectorStore() }
+  }
+
+  private fun rewarmSearchIndexAsync() {
+    if (ModelStore.modelPathOrNull() == null) return
+    viewModelScope.launch(Dispatchers.IO) {
+      try {
+        MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+          service.loadFromDatabase()
+          service.preloadSearchIndex()
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not re-warm search index after maintenance", e)
+      }
+    }
   }
 
   private var pruneJob: Job? = null
@@ -805,6 +823,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    */
   fun startIndexingIfNeeded() {
     if (_indexingPaused.value || !isIndexReady.value || !_isDocumentLibraryLoaded.value) return
+    if (isIndexCorrupt.value) return
     if (!_backgroundIndexingEnabled.value && !MediaIndexingCoordinator.isScreenVisible) return
     val assets = _allAssets.value
     val documents = _allDocuments.value
@@ -812,11 +831,39 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     val indexed = indexedIds.value
     val unavailable = _unavailableIds.value
     val skipped = _skippedDocumentIds.value
-    val pending =
-      assets.count { it.id !in indexed && it.id !in unavailable } +
-        documents.count { it.id !in indexed && it.id !in unavailable && it.id !in skipped }
-    if (pending == 0) return
-    startIndexing()
+    viewModelScope.launch {
+      val app = getApplication<Application>()
+      val hasPending =
+        withContext(Dispatchers.IO) {
+          val mediaBaselines = MediaFingerprintStore.read(app)
+          val docBaselines = DocumentIndexMetaStore.read(app)
+          val mediaPending =
+            assets.any { asset ->
+              if (asset.id in unavailable) return@any false
+              if (asset.id !in indexed) return@any true
+              val fp = mediaBaselines[asset.id]
+              fp != null && fp != asset.fingerprint
+            }
+          if (mediaPending) return@withContext true
+          documents.any { doc ->
+            if (doc.id in unavailable) return@any false
+            val meta = docBaselines[doc.id]
+            if (doc.id !in indexed) {
+              val isSkipped =
+                doc.id in skipped ||
+                  (meta != null &&
+                    meta.skipped &&
+                    meta.lastModified == doc.lastModified &&
+                    meta.sizeBytes == doc.sizeBytes)
+              !isSkipped
+            } else {
+              meta != null &&
+                (meta.skipped || meta.lastModified != doc.lastModified || meta.sizeBytes != doc.sizeBytes)
+            }
+          }
+        }
+      if (hasPending) startIndexing()
+    }
   }
 
   /** Deletes every vector record and restarts indexing from scratch. */
@@ -1066,6 +1113,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         }
         if (ModelStore.modelPathOrNull() != null) {
           MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
+          rewarmSearchIndexAsync()
         }
         startIndexingIfNeeded()
       } catch (e: CancellationException) {
@@ -1177,6 +1225,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
         if (ModelStore.modelPathOrNull() != null) {
           MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
+          rewarmSearchIndexAsync()
         }
         clearSearch()
         refreshAssets()
@@ -1223,6 +1272,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         if (switched) {
           if (ModelStore.modelPathOrNull() != null) {
             MediaIndexingCoordinator.withVectorStore(app) { it.loadFromDatabase() }
+            rewarmSearchIndexAsync()
           }
           clearSearch()
           refreshAssets()
@@ -1404,6 +1454,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         refreshUnavailableIds()
         if (ModelStore.modelPathOrNull() != null) {
           MediaIndexingCoordinator.withVectorStore(getApplication()) { it.loadFromDatabase() }
+          rewarmSearchIndexAsync()
         }
         if (newlyEnabled.isNotEmpty() || (wasWorkerActive && newlyDisabled.isNotEmpty())) {
           startIndexing(trigger = MediaIndexingWorker.TRIGGER_FOLDERS)

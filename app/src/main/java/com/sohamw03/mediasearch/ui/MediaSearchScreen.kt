@@ -540,6 +540,7 @@ private fun MediaSearchHomeContent(
   val searchRevision by viewModel.searchRevision.collectAsState()
   val indexStoreFallback by viewModel.indexStoreFallback.collectAsState()
   val isIndexCorrupt by viewModel.isIndexCorrupt.collectAsState()
+  val isMemoryIndexCapped by viewModel.isMemoryIndexCapped.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
   val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
 
@@ -995,6 +996,9 @@ private fun MediaSearchHomeContent(
           }
           if (isIndexCorrupt) {
             CorruptIndexBanner(onOpenIndexes = { showIndexes = true })
+          }
+          if (isMemoryIndexCapped) {
+            MemoryIndexCappedBanner()
           }
 
           if (canReadMedia) {
@@ -1764,6 +1768,18 @@ private fun PermissionRequestContent(onOpenSettings: () -> Unit) {
     contentAlignment = Alignment.Center,
   ) {
     AllFilesAccessCard(onOpenSettings = onOpenSettings)
+  }
+}
+
+@Composable
+private fun MemoryIndexCappedBanner() {
+  Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+    Text(
+      text = "Search covers the first 50,000 indexed vectors to stay within device memory.",
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    )
   }
 }
 
