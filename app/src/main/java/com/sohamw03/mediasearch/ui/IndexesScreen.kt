@@ -78,7 +78,6 @@ fun IndexesScreen(
   val indexingState by viewModel.indexingUiState.collectAsState()
   val isBusy = indexingState.isMaintenance
   val isIndexingActive = indexingState.isRunning
-  val indexedIds by viewModel.indexedIds.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
   var showRebuildConfirm by remember { mutableStateOf(false) }
   var pendingActivate by remember { mutableStateOf<IndexVersion?>(null) }
@@ -89,7 +88,7 @@ fun IndexesScreen(
       if (uri != null) viewModel.importIndexFromUri(uri)
     }
 
-  LaunchedEffect(indexedIds.size, isIndexReady, indexingState.processed) {
+  LaunchedEffect(isIndexReady, isIndexingActive, isBusy) {
     viewModel.refreshIndexVersions()
   }
 

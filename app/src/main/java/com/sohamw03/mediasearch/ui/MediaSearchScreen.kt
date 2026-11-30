@@ -168,6 +168,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -189,7 +190,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.util.lerp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -1303,11 +1304,8 @@ private fun MediaSearchHomeContent(
       // has finished closing, so the bar used to drop to the bottom and then hop back up 24 dp.
       // Mapping the inset through a nominal keyboard height keeps 32 dp at rest and 8 dp once the
       // keyboard is fully up, with a single monotonic motion in between.
-      val density = LocalDensity.current
-      val imeFraction =
-        (WindowInsets.ime.getBottom(density) / with(density) { NOMINAL_KEYBOARD_HEIGHT.toPx() })
-          .coerceIn(0f, 1f)
-      val searchBarBottomGap = lerp(32.dp, 8.dp, imeFraction)
+      val imeInsets = WindowInsets.ime
+      val restingGapPx = with(LocalDensity.current) { 32.dp.roundToPx() }
       AnimatedVisibility(
         visible = !isSelectionMode,
         enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -1317,9 +1315,17 @@ private fun MediaSearchHomeContent(
         Column(
           modifier =
             Modifier.fillMaxWidth()
-              // Outer-most so the reported height includes the top/bottom padding below.
-              .onSizeChanged { searchOverlayHeightPx = it.height }
-              .padding(top = 8.dp, bottom = searchBarBottomGap),
+              .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val imeFraction =
+                  (imeInsets.getBottom(this) / NOMINAL_KEYBOARD_HEIGHT.toPx()).coerceIn(0f, 1f)
+                val bottomGapPx = lerp(32.dp.roundToPx(), 8.dp.roundToPx(), imeFraction)
+                layout(placeable.width, placeable.height + bottomGapPx) {
+                  placeable.placeRelative(0, 0)
+                }
+              }
+              .onSizeChanged { searchOverlayHeightPx = it.height + restingGapPx }
+              .padding(top = 8.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           FloatingSearchBar(

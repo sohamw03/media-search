@@ -454,7 +454,11 @@ fun MediaSourcesScreen(
           )
         }
       } else {
-        items(rows, key = { it.node.key }) { row ->
+        items(
+          rows,
+          key = { it.node.key },
+          contentType = { if (it.node.canToggle) "folder_toggle" else "folder_group" },
+        ) { row ->
           val branchKeys = remember(row.node) { switchableFolderKeysInBranch(row.node) }
           SourceTreeRow(
             row = row,

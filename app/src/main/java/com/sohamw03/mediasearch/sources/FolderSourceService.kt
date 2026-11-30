@@ -73,6 +73,7 @@ class FolderSourceService(
   private val appContext = context.applicationContext
 
   private val volumes: List<StorageVolumeRoot> by lazy { discoverVolumes() }
+  @Volatile private var cachedScanResult: FolderScanResult? = null
 
   /** Whether All files access is currently granted. */
   fun hasStorageAccess(): Boolean = isAllFilesGranted()
@@ -88,7 +89,12 @@ class FolderSourceService(
   }
 
   /** Walks every volume and merges MediaStore media counts into the tiles. */
-  suspend fun loadTiles(): FolderScanResult = withContext(ioDispatcher) {
+  suspend fun loadTiles(forceRefresh: Boolean = false): FolderScanResult = withContext(ioDispatcher) {
+    if (!hasStorageAccess()) {
+      cachedScanResult = null
+    } else if (!forceRefresh) {
+      cachedScanResult?.let { return@withContext it }
+    }
     SourceMigration.runIfNeeded(appContext, ioDispatcher)
     val scan = scanBlocking()
     // MediaStore counts are independent of the walk: a directory the walk could not read still
@@ -126,7 +132,9 @@ class FolderSourceService(
           )
       }
     }
-    finishTiles(tiles, scan.unreadableKeys)
+    finishTiles(tiles, scan.unreadableKeys).also {
+      if (hasStorageAccess()) cachedScanResult = it
+    }
   }
 
   /** Walks the folder list without MediaStore counts, used to expand legacy roots. */
@@ -197,7 +205,8 @@ class FolderSourceService(
     tiles: MutableList<FolderTile>,
     errors: MutableList<String>,
   ) {
-    val rootCounts = countDirectFiles(volume.root, volume.id, errors)
+    val rootEntries = listDirectoryEntries(volume.root, volume.id, errors)
+    val rootCounts = if (rootEntries != null) countDirectFiles(rootEntries) else FileCounts(0, 0, 0, 0)
     if (rootCounts.total > 0) {
       tiles +=
         FolderTile(
@@ -214,19 +223,12 @@ class FolderSourceService(
 
     val visited = HashSet<String>()
     val queue = ArrayDeque<Pair<File, Int>>()
-    fun enqueueChildren(dir: File, depth: Int) {
-      val children =
-        runCatching { dir.listFiles() }.getOrNull()
-          ?: run {
-            if (dir.exists()) errors += folderKey(volume.id, relativePathOf(volume.id, dir).orEmpty())
-            return
-          }
-      for (child in children) {
-        if (child.isDirectory) queue += child to depth
+    if (rootEntries != null) {
+      for (child in rootEntries) {
+        if (child.isDirectory) queue += child to 1
       }
     }
 
-    enqueueChildren(volume.root, 1)
     while (queue.isNotEmpty()) {
       val (dir, depth) = queue.removeFirst()
       val relative = relativePathOf(volume.id, dir) ?: continue
@@ -235,7 +237,8 @@ class FolderSourceService(
       val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: continue
       if (!visited.add(canonical)) continue
 
-      val counts = countDirectFiles(dir, volume.id, errors)
+      val entries = listDirectoryEntries(dir, volume.id, errors) ?: continue
+      val counts = countDirectFiles(entries)
       if (counts.total > 0) {
         tiles +=
           FolderTile(
@@ -249,7 +252,11 @@ class FolderSourceService(
             documentCount = counts.documents,
           )
       }
-      if (depth < MAX_TILE_DEPTH) enqueueChildren(dir, depth + 1)
+      if (depth < MAX_TILE_DEPTH) {
+        for (child in entries) {
+          if (child.isDirectory) queue += child to (depth + 1)
+        }
+      }
     }
   }
 
@@ -258,17 +265,19 @@ class FolderSourceService(
       get() = images + videos + audio + documents
   }
 
-  private fun countDirectFiles(dir: File, volumeId: String, errors: MutableList<String>): FileCounts {
-    val files =
-      runCatching { dir.listFiles() }.getOrNull()
-        ?: run {
-          // A vanished folder is an empty folder; a folder that exists but cannot be listed is a
-          // read failure that must never look like "the user deleted these files".
-          if (dir.exists()) {
-            errors += folderKey(volumeId, relativePathOf(volumeId, dir).orEmpty())
-          }
-          return FileCounts(0, 0, 0, 0)
-        }
+  private fun listDirectoryEntries(
+    dir: File,
+    volumeId: String,
+    errors: MutableList<String>,
+  ): Array<File>? {
+    val files = runCatching { dir.listFiles() }.getOrNull()
+    if (files == null && dir.exists()) {
+      errors += folderKey(volumeId, relativePathOf(volumeId, dir).orEmpty())
+    }
+    return files
+  }
+
+  private fun countDirectFiles(files: Array<File>): FileCounts {
     var images = 0
     var videos = 0
     var audio = 0

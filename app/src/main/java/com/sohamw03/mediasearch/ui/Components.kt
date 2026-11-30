@@ -68,6 +68,8 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
@@ -180,10 +182,13 @@ fun MediaGridTile(
           }
         )
         .background(MaterialTheme.colorScheme.surfaceVariant)
+        .semantics { selected = isSelected }
         .eagerPress(interactionSource)
         .combinedClickable(
           interactionSource = interactionSource,
           indication = LocalIndication.current,
+          onClickLabel = if (isSelected) "Deselect" else "Open",
+          onLongClickLabel = "Select",
           onClick = onClick,
           onLongClick = onLongClick,
         )
@@ -236,7 +241,7 @@ fun MediaGridTile(
       ) {
         Icon(
           imageVector = Icons.Rounded.Check,
-          contentDescription = "Selected",
+          contentDescription = null,
           tint = MaterialTheme.colorScheme.onPrimary,
           modifier = Modifier.size(14.dp),
         )
@@ -337,10 +342,13 @@ fun DocumentGridTile(
           }
         )
         .background(MaterialTheme.colorScheme.surfaceVariant)
+        .semantics { selected = isSelected }
         .eagerPress(interactionSource)
         .combinedClickable(
           interactionSource = interactionSource,
           indication = LocalIndication.current,
+          onClickLabel = if (isSelected) "Deselect" else "Open",
+          onLongClickLabel = "Select",
           onClick = onClick,
           onLongClick = onLongClick,
         )
@@ -384,7 +392,7 @@ fun DocumentGridTile(
       ) {
         Icon(
           imageVector = Icons.Rounded.Check,
-          contentDescription = "Selected",
+          contentDescription = null,
           tint = MaterialTheme.colorScheme.onPrimary,
           modifier = Modifier.size(14.dp),
         )

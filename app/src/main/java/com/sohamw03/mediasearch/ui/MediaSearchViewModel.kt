@@ -1356,7 +1356,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch {
       _isLoadingFolders.value = true
       try {
-        reloadFolderSources(resetStaged = true)
+        reloadFolderSources(resetStaged = true, forceRefresh = false)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -1379,7 +1379,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch {
       _isRefreshingFolders.value = true
       try {
-        reloadFolderSources(resetStaged = false)
+        reloadFolderSources(resetStaged = false, forceRefresh = true)
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -1390,9 +1390,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  private suspend fun reloadFolderSources(resetStaged: Boolean) {
+  private suspend fun reloadFolderSources(resetStaged: Boolean, forceRefresh: Boolean = true) {
     val persistedBefore = _persistedFolderKeys.value
-    val result = folderSources.loadTiles()
+    val result = folderSources.loadTiles(forceRefresh = forceRefresh)
     val persisted = folderSources.enabledKeys()
     _folderTiles.value = result.tiles
     _persistedFolderKeys.value = persisted
