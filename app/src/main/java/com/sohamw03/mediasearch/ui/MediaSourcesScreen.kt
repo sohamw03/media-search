@@ -78,6 +78,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -179,10 +181,15 @@ fun MediaSourcesScreen(
   // Apply moves it forward. Refreshing the tiles must not erase unapplied toggles.
   var baseline by remember { mutableStateOf<Set<String>?>(null) }
   var menuExpanded by remember { mutableStateOf(false) }
-  var showPruneConfirm by remember { mutableStateOf(false) }
-  var expanded by remember { mutableStateOf(emptySet<String>()) }
-  var query by remember { mutableStateOf("") }
-  var showEnabled by remember { mutableStateOf(false) }
+  var showPruneConfirm by rememberSaveable { mutableStateOf(false) }
+  var expanded by
+    rememberSaveable(
+      stateSaver = listSaver(save = { it.toList() }, restore = { it.toSet() })
+    ) {
+      mutableStateOf(emptySet<String>())
+    }
+  var query by rememberSaveable { mutableStateOf("") }
+  var showEnabled by rememberSaveable { mutableStateOf(false) }
   val selection = remember { SourceSelectionState() }
   val tree = remember(tiles, enabledKeys) { buildFolderTree(tiles, enabledKeys) }
   val rows = remember(tree, expanded, query) { visibleRows(tree, expanded, query) }

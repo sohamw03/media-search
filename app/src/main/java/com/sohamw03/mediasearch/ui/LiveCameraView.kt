@@ -33,23 +33,24 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sohamw03.mediasearch.R
+import java.nio.ByteBuffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
@@ -136,6 +137,63 @@ class LiveCameraCaptureController {
   }
 }
 
+private data class PreviewFrameState(
+  val imageBitmap: ImageBitmap,
+  val rotationDegrees: Int,
+  val mirrorHorizontally: Boolean,
+  val frameSeq: Long,
+)
+
+private class PreviewFramePool {
+  private val buffers = arrayOfNulls<Bitmap>(2)
+  private var nextIndex = 0
+  private var packedBytes: ByteArray? = null
+
+  @Synchronized
+  fun copyFrom(imageProxy: ImageProxy): Bitmap {
+    val width = imageProxy.width
+    val height = imageProxy.height
+    var bitmap = buffers[nextIndex]
+    if (bitmap == null || bitmap.width != width || bitmap.height != height || bitmap.isRecycled) {
+      bitmap?.recycle()
+      bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      buffers[nextIndex] = bitmap
+    }
+    nextIndex = (nextIndex + 1) % buffers.size
+
+    val plane = imageProxy.planes[0]
+    val srcBuffer = plane.buffer
+    srcBuffer.rewind()
+    val rowStride = plane.rowStride
+    val tightStride = width * 4
+    if (rowStride == tightStride) {
+      bitmap.copyPixelsFromBuffer(srcBuffer)
+    } else {
+      val needed = tightStride * height
+      var packed = packedBytes
+      if (packed == null || packed.size < needed) {
+        packed = ByteArray(needed)
+        packedBytes = packed
+      }
+      for (row in 0 until height) {
+        srcBuffer.position(row * rowStride)
+        srcBuffer.get(packed, row * tightStride, tightStride)
+      }
+      bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(packed, 0, needed))
+    }
+    return bitmap
+  }
+
+  @Synchronized
+  fun release() {
+    for (i in buffers.indices) {
+      buffers[i]?.recycle()
+      buffers[i] = null
+    }
+    packedBytes = null
+  }
+}
+
 @Composable
 fun LiveCameraView(
   onBitmap: (Bitmap, ImageProxy) -> Unit,
@@ -149,69 +207,72 @@ fun LiveCameraView(
   onError: (() -> Unit)? = null,
   fallBackToAvailableCamera: Boolean = false,
   skipFramesWhilePaused: Boolean = false,
+  shouldAnalyzeFrame: () -> Boolean = { true },
   captureController: LiveCameraCaptureController? = null,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val lifecycleOwner = LocalLifecycleOwner.current
-  var imageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+  var previewFrame by remember { mutableStateOf<PreviewFrameState?>(null) }
+  var frameSeq by remember { mutableLongStateOf(0L) }
   var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
+  val previewPool = remember { PreviewFramePool() }
 
   val currentOnBitmap by rememberUpdatedState(onBitmap)
   val currentIsPaused by rememberUpdatedState(isPaused)
   val currentSkipFramesWhilePaused by rememberUpdatedState(skipFramesWhilePaused)
+  val currentShouldAnalyzeFrame by rememberUpdatedState(shouldAnalyzeFrame)
   val currentOnError by rememberUpdatedState(onError)
 
-  val onBitmapFn: (Bitmap, ImageProxy) -> Unit = { bitmap, imageProxy ->
-    if (!currentIsPaused) {
-      imageBitmap = bitmap.asImageBitmap()
+  val launchCamera = {
+    scope.launch {
+      cameraProvider =
+        startCamera(
+          context = context,
+          lifecycleOwner = lifecycleOwner,
+          onFrame = { previewBitmap, rotationDegrees, mirrorHorizontally, imageProxy ->
+            if (!currentIsPaused && renderPreview) {
+              val seq = ++frameSeq
+              previewFrame =
+                PreviewFrameState(
+                  imageBitmap = previewBitmap.asImageBitmap(),
+                  rotationDegrees = rotationDegrees,
+                  mirrorHorizontally = mirrorHorizontally,
+                  frameSeq = seq,
+                )
+            }
+            if (currentShouldAnalyzeFrame()) {
+              val upright =
+                createUprightBitmap(previewBitmap, rotationDegrees, mirrorHorizontally)
+              currentOnBitmap(upright, imageProxy)
+            } else {
+              imageProxy.close()
+            }
+          },
+          previewPool = previewPool,
+          preferredSize = preferredSize,
+          outputImageFormat = outputImageFormat,
+          cameraSelector = cameraSelector,
+          fallBackToAvailableCamera = fallBackToAvailableCamera,
+          shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
+          onError = currentOnError,
+          captureController = captureController,
+        )
     }
-    currentOnBitmap(bitmap, imageProxy)
   }
 
   val liveCameraPermissionLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-      permissionGranted ->
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permissionGranted ->
       if (permissionGranted) {
-        scope.launch {
-          cameraProvider =
-            startCamera(
-              context = context,
-              lifecycleOwner = lifecycleOwner,
-              onBitmap = onBitmapFn,
-              preferredSize = preferredSize,
-              outputImageFormat = outputImageFormat,
-              cameraSelector = cameraSelector,
-              fallBackToAvailableCamera = fallBackToAvailableCamera,
-              shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
-              onError = currentOnError,
-              captureController = captureController,
-            )
-        }
+        launchCamera()
       }
     }
 
   LaunchedEffect(cameraSelector) {
-    // Check permission.
     when (PackageManager.PERMISSION_GRANTED) {
-      // Already got permission. Call the lambda.
       ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) -> {
-        cameraProvider =
-          startCamera(
-            context = context,
-            lifecycleOwner = lifecycleOwner,
-            onBitmap = onBitmapFn,
-            preferredSize = preferredSize,
-            outputImageFormat = outputImageFormat,
-            cameraSelector = cameraSelector,
-            fallBackToAvailableCamera = fallBackToAvailableCamera,
-            shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
-            onError = currentOnError,
-            captureController = captureController,
-          )
+        launchCamera()
       }
-
-      // Otherwise, ask for permission
       else -> {
         liveCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
       }
@@ -222,57 +283,51 @@ fun LiveCameraView(
     onDispose {
       cameraProvider?.unbindAll()
       captureController?.bind(null, mirror = false)
+      previewPool.release()
     }
   }
 
-  // Camera live view.
   if (renderPreview) {
     Row(modifier = modifier.background(Color.Black), horizontalArrangement = Arrangement.Center) {
-      val ib = imageBitmap
-      if (ib != null) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-          val bitmapWidth = ib.width.toFloat()
-          val bitmapHeight = ib.height.toFloat()
-          val canvasWidth = size.width
-          val canvasHeight = size.height
-
-          // Calculate the scale to fill the canvas while maintaining aspect ratio
-          val scale: Float =
-            if (bitmapWidth / bitmapHeight > canvasWidth / canvasHeight) {
-              canvasHeight / bitmapHeight
-            } else {
-              canvasWidth / bitmapWidth
+      val frame = previewFrame
+      if (frame != null) {
+        Canvas(modifier = Modifier.fillMaxSize().clipToBounds()) {
+          // Read frameSeq so Compose redraws when the pooled bitmap is updated in place.
+          @Suppress("UNUSED_VARIABLE") val seq = frame.frameSeq
+          val ib = frame.imageBitmap
+          val srcW = ib.width.toFloat()
+          val srcH = ib.height.toFloat()
+          val rotated = frame.rotationDegrees % 180 != 0
+          val orientedW = if (rotated) srcH else srcW
+          val orientedH = if (rotated) srcW else srcH
+          val scale = maxOf(size.width / orientedW, size.height / orientedH)
+          withTransform({
+            translate(left = size.width / 2f, top = size.height / 2f)
+            if (frame.mirrorHorizontally) {
+              scale(scaleX = -1f, scaleY = 1f, pivot = androidx.compose.ui.geometry.Offset.Zero)
             }
-
-          // Calculate the source rectangle (what to draw from the bitmap)
-          val srcLeft = (bitmapWidth - canvasWidth / scale) / 2
-          val srcTop = (bitmapHeight - canvasHeight / scale) / 2
-          val srcRight = srcLeft + canvasWidth / scale
-          val srcBottom = srcTop + canvasHeight / scale
-          val srcRect = Rect(srcLeft, srcTop, srcRight, srcBottom)
-
-          // The destination rectangle is the entire canvas
-          val dstRect = Rect(0f, 0f, canvasWidth, canvasHeight)
-
-          // Draw the bitmap with the calculated source and destination rectangles
-          drawImage(
-            image = ib,
-            srcOffset = IntOffset(srcRect.topLeft.x.toInt(), srcRect.topLeft.y.toInt()),
-            srcSize = IntSize(srcRect.width.toInt(), srcRect.height.toInt()),
-            dstOffset = IntOffset(dstRect.topLeft.x.toInt(), dstRect.topLeft.y.toInt()),
-            dstSize = IntSize(dstRect.width.toInt(), dstRect.height.toInt()),
-          )
+            if (frame.rotationDegrees != 0) {
+              rotate(
+                degrees = frame.rotationDegrees.toFloat(),
+                pivot = androidx.compose.ui.geometry.Offset.Zero,
+              )
+            }
+            scale(scaleX = scale, scaleY = scale, pivot = androidx.compose.ui.geometry.Offset.Zero)
+            translate(left = -srcW / 2f, top = -srcH / 2f)
+          }) {
+            drawImage(image = ib)
+          }
         }
       }
     }
   }
 }
 
-/** Asynchronously initializes and starts the camera for image capture and analysis. */
 private suspend fun startCamera(
   context: Context,
   lifecycleOwner: LifecycleOwner,
-  onBitmap: (Bitmap, ImageProxy) -> Unit,
+  onFrame: (Bitmap, Int, Boolean, ImageProxy) -> Unit,
+  previewPool: PreviewFramePool,
   preferredSize: Int,
   @ImageAnalysis.OutputImageFormat outputImageFormat: Int,
   cameraSelector: CameraSelector,
@@ -291,7 +346,6 @@ private suspend fun startCamera(
     }
   val mirrorHorizontally = effectiveCameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA
 
-  // Re-binding invalidates the previous capture use case; the shutter must not fire into it.
   captureController?.bind(null, mirror = false)
 
   val resolutionSelector =
@@ -311,16 +365,17 @@ private suspend fun startCamera(
       .build()
       .also {
         it.setAnalyzer(Dispatchers.Default.asExecutor()) { imageProxy ->
-          // When paused (e.g. during model inference), avoid any bitmap decoding or CPU overhead.
           if (shouldSkipFrame()) {
             imageProxy.close()
             return@setAnalyzer
           }
-
-          var bitmap = imageProxy.toDisplayBitmap(mirrorHorizontally)
-          //  The caller is responsible of calling `.close` on imageProxy to mark that the
-          //  processing of the current frame is done.
-          onBitmap(bitmap, imageProxy)
+          try {
+            val previewBitmap = previewPool.copyFrom(imageProxy)
+            onFrame(previewBitmap, imageProxy.imageInfo.rotationDegrees, mirrorHorizontally, imageProxy)
+          } catch (t: Throwable) {
+            imageProxy.close()
+            throw t
+          }
         }
       }
 
@@ -364,24 +419,28 @@ private suspend fun startCamera(
  * captured stills both show the same upright, un-flipped image.
  */
 private fun ImageProxy.toDisplayBitmap(mirrorHorizontally: Boolean): Bitmap {
-  var bitmap = toBitmap()
+  val raw = toBitmap()
+  val upright = createUprightBitmap(raw, imageInfo.rotationDegrees, mirrorHorizontally)
+  if (upright !== raw) raw.recycle()
+  return upright
+}
+
+private fun createUprightBitmap(
+  source: Bitmap,
+  rotationDegrees: Int,
+  mirrorHorizontally: Boolean,
+): Bitmap {
   val matrix = Matrix()
-  val rotation = imageInfo.rotationDegrees
-  if (rotation != 0) {
-    matrix.postRotate(rotation.toFloat())
+  if (rotationDegrees != 0) {
+    matrix.postRotate(rotationDegrees.toFloat())
   }
   if (mirrorHorizontally) {
     matrix.postScale(-1f, 1f)
   }
-  if (!matrix.isIdentity) {
-    val transformed =
-      Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-    if (transformed !== bitmap) {
-      bitmap.recycle()
-      bitmap = transformed
-    }
+  if (matrix.isIdentity) {
+    return source.copy(Bitmap.Config.ARGB_8888, false)
   }
-  return bitmap
+  return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
 }
 
 /**

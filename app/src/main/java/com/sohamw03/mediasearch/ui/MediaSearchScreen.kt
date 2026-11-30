@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -146,6 +147,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -575,11 +577,11 @@ private fun MediaSearchHomeContent(
   val gridBottomPadding =
     with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
 
-  var viewerAssetId by remember { mutableStateOf<String?>(null) }
+  var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
 
   // Latched separately from viewerAssetId so the viewer keeps rendering its photo while it
   // animates out, and predictive-back peeks stay stable.
-  var viewerContentId by remember { mutableStateOf<String?>(null) }
+  var viewerContentId by rememberSaveable { mutableStateOf<String?>(null) }
   // Text previews keep their last content latched so the overlay can fade out after the
   // ViewModel drops the state.
   var latchedPreview by remember { mutableStateOf<TextPreviewState?>(null) }
@@ -589,11 +591,11 @@ private fun MediaSearchHomeContent(
   }
   val previewVisible = textPreview != null
 
-  var showIndexes by remember { mutableStateOf(false) }
-  var showMediaSources by remember { mutableStateOf(false) }
-  var showAiModel by remember { mutableStateOf(false) }
-  var showAbout by remember { mutableStateOf(false) }
-  var showUnavailableDetails by remember { mutableStateOf(false) }
+  var showIndexes by rememberSaveable { mutableStateOf(false) }
+  var showMediaSources by rememberSaveable { mutableStateOf(false) }
+  var showAiModel by rememberSaveable { mutableStateOf(false) }
+  var showAbout by rememberSaveable { mutableStateOf(false) }
+  var showUnavailableDetails by rememberSaveable { mutableStateOf(false) }
   var searchBarFocused by remember { mutableStateOf(false) }
 
   // The navigation drawer hosts the maintenance actions and the indexing toggle.
@@ -987,7 +989,8 @@ private fun MediaSearchHomeContent(
       Scaffold(
       // Keep the floating search bar above the keyboard: the bottom content inset is whichever
       // is taller, the navigation bar or the IME.
-      contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.ime),
+      contentWindowInsets =
+        WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.ime),
       topBar = {
         TopAppBar(
           navigationIcon = {

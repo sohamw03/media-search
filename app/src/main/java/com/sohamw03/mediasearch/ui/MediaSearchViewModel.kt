@@ -2420,17 +2420,31 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     _isCameraSearchPaused.value = !_isCameraSearchPaused.value
   }
 
+  fun canAcceptCameraFrame(): Boolean {
+    if (_isCameraSearchPaused.value || !_isLiveCameraSearchActive.value) return false
+    if (MediaIndexingCoordinator.isForegroundQueryActive || _isCameraSearching.value) return false
+    return SystemClock.elapsedRealtime() - lastCameraFrameAtMs >= CAMERA_FRAME_MIN_INTERVAL_MS
+  }
+
   fun processCameraFrame(bitmap: Bitmap) {
     if (_isCameraSearchPaused.value || !_isLiveCameraSearchActive.value) {
+      bitmap.recycle()
       return
     }
     // A typed query owns the shared engine; never make it wait behind a camera frame.
-    if (MediaIndexingCoordinator.isForegroundQueryActive) return
+    if (MediaIndexingCoordinator.isForegroundQueryActive) {
+      bitmap.recycle()
+      return
+    }
     // Backpressure: at most one inference per interval, with no queue of stale frames.
     val now = SystemClock.elapsedRealtime()
-    if (now - lastCameraFrameAtMs < CAMERA_FRAME_MIN_INTERVAL_MS) return
+    if (now - lastCameraFrameAtMs < CAMERA_FRAME_MIN_INTERVAL_MS) {
+      bitmap.recycle()
+      return
+    }
     // Only one in-flight frame at a time; frames that arrive meanwhile are dropped.
     if (!_isCameraSearching.compareAndSet(expect = false, update = true)) {
+      bitmap.recycle()
       return
     }
     lastCameraFrameAtMs = now
@@ -2438,7 +2452,12 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       viewModelScope.launch {
         try {
           if (ModelStore.modelPathOrNull() == null) return@launch
-          val imageData = withContext(Dispatchers.Default) { ImageUtils.encodeTga(bitmap) }
+          val imageData =
+            try {
+              withContext(Dispatchers.Default) { ImageUtils.encodeTga(bitmap) }
+            } finally {
+              bitmap.recycle()
+            }
           val results =
             MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
               service.retrieveEntities(imageData, limit = 100)
