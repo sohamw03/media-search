@@ -128,7 +128,12 @@ class MemoryIndexCacheTest {
         override fun close() = Unit
       }
 
-    val service = SemanticRetrievalService(databaseName = "test.db", customVectorStore = store)
+    val service =
+      SemanticRetrievalService(
+        databaseName = "test.db",
+        customVectorStore = store,
+        expectedDimension = 3,
+      )
     service.loadFromDatabase()
 
     val hits1 = service.retrieveByEmbedding(floatArrayOf(10f, 0f, 0f), limit = 2)

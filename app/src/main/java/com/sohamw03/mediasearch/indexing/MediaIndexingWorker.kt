@@ -134,8 +134,8 @@ constructor(
           failed = 0,
           isInitializing = true,
         )
+      MediaIndexingCoordinator.clearLiveRunFailures()
       MediaIndexingCoordinator.publishSnapshot(initialSnapshot)
-      setProgress(snapshotToWorkData(initialSnapshot, emptyList()))
 
       val foregroundStarted = safeSetForeground(createForegroundInfo(initialSnapshot))
       if (!foregroundStarted && !MediaIndexingCoordinator.isScreenVisible) {
@@ -448,7 +448,6 @@ constructor(
           isInitializing = false,
         )
       MediaIndexingCoordinator.publishSnapshot(doneSnapshot)
-      setProgress(snapshotToWorkData(doneSnapshot, emptyList()))
       return LibraryOutcome(processedCount, totalCount)
     }
 
@@ -463,7 +462,6 @@ constructor(
         isInitializing = true,
       )
     MediaIndexingCoordinator.publishSnapshot(prepSnapshot)
-    setProgress(snapshotToWorkData(prepSnapshot, recentIds))
     safeSetForeground(createForegroundInfo(prepSnapshot))
 
     embedder.initialize()
@@ -480,7 +478,6 @@ constructor(
 
     suspend fun emitProgress(snapshot: IndexingProgressSnapshot) {
       MediaIndexingCoordinator.publishSnapshot(snapshot)
-      setProgress(snapshotToWorkData(snapshot, recentIds))
       safeSetForeground(createForegroundInfo(snapshot))
     }
 
@@ -776,13 +773,13 @@ constructor(
 
   private fun flushRunBookkeeping(versionId: String) {
     if (!runReachedLibrary) return
-    if (runBaselineRemovals.isNotEmpty()) {
-      MediaFingerprintStore.removeAll(applicationContext, runBaselineRemovals, versionId)
-      DocumentIndexMetaStore.remove(applicationContext, runBaselineRemovals, versionId)
-    }
     if (currentRunToken(applicationContext) != runToken) {
       Log.d(TAG, "Skipping bookkeeping flush from a superseded indexing run")
       return
+    }
+    if (runBaselineRemovals.isNotEmpty()) {
+      MediaFingerprintStore.removeAll(applicationContext, runBaselineRemovals, versionId)
+      DocumentIndexMetaStore.remove(applicationContext, runBaselineRemovals, versionId)
     }
     if (runDocumentMetaUpdates.isNotEmpty()) {
       DocumentIndexMetaStore.writeAll(applicationContext, runDocumentMetaUpdates, versionId)
@@ -839,22 +836,9 @@ constructor(
     runFailedReasons[id] = trimmed
     runBaselineRemovals.add(id)
     if (currentRunToken(applicationContext) == runToken) {
-      val versionId = activeVersionId ?: IndexCatalog.activeVersionId(applicationContext)
-      UnavailableAssetStore.add(applicationContext, mapOf(id to trimmed), versionId)
+      MediaIndexingCoordinator.recordLiveFailure(id, trimmed)
     }
   }
-
-  private fun snapshotToWorkData(
-    snapshot: IndexingProgressSnapshot,
-    recentIds: List<String>,
-  ): Data =
-    workDataOf(
-      PROGRESS_KEY_PROCESSED to snapshot.processed,
-      PROGRESS_KEY_TOTAL to snapshot.total,
-      PROGRESS_KEY_FAILED to snapshot.failed,
-      PROGRESS_KEY_IS_INITIALIZING to snapshot.isInitializing,
-      PROGRESS_KEY_RECENT_IDS to recentIds.toTypedArray(),
-    )
 
   private suspend fun safeSetForeground(foregroundInfo: ForegroundInfo): Boolean =
     try {
@@ -955,12 +939,6 @@ constructor(
 
     fun unavailableAssetReasons(context: Context): Map<String, String> =
       UnavailableAssetStore.loadReasons(context)
-
-    const val PROGRESS_KEY_PROCESSED = "progress_processed"
-    const val PROGRESS_KEY_TOTAL = "progress_total"
-    const val PROGRESS_KEY_FAILED = "progress_failed"
-    const val PROGRESS_KEY_RECENT_IDS = "progress_recent_ids"
-    const val PROGRESS_KEY_IS_INITIALIZING = "progress_is_initializing"
 
     private const val FOREGROUND_NOTIFICATION_CHANNEL_ID = "media_indexing_progress"
     private const val LEGACY_NOTIFICATION_CHANNEL_ID = "media_indexing_foreground"

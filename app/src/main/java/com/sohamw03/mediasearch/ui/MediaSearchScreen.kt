@@ -539,6 +539,7 @@ private fun MediaSearchHomeContent(
   val hiddenIds by viewModel.hiddenIds.collectAsState()
   val searchRevision by viewModel.searchRevision.collectAsState()
   val indexStoreFallback by viewModel.indexStoreFallback.collectAsState()
+  val isIndexCorrupt by viewModel.isIndexCorrupt.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
   val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
 
@@ -991,6 +992,9 @@ private fun MediaSearchHomeContent(
         Column(modifier = Modifier.fillMaxSize()) {
           if (indexStoreFallback) {
             IndexStoreFallbackBanner()
+          }
+          if (isIndexCorrupt) {
+            CorruptIndexBanner(onOpenIndexes = { showIndexes = true })
           }
 
           if (canReadMedia) {
@@ -1749,6 +1753,26 @@ private fun PermissionRequestContent(onOpenSettings: () -> Unit) {
     contentAlignment = Alignment.Center,
   ) {
     AllFilesAccessCard(onOpenSettings = onOpenSettings)
+  }
+}
+
+@Composable
+private fun CorruptIndexBanner(onOpenIndexes: () -> Unit) {
+  Surface(color = MaterialTheme.colorScheme.errorContainer) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "The search index appears damaged and cannot be read. Rebuild it to restore search.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onErrorContainer,
+        modifier = Modifier.weight(1f),
+      )
+      TextButton(onClick = onOpenIndexes) {
+        Text("Rebuild", color = MaterialTheme.colorScheme.onErrorContainer)
+      }
+    }
   }
 }
 

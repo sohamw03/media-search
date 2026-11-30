@@ -5,6 +5,7 @@ import android.database.sqlite.SQLiteDatabase
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +46,22 @@ object MediaIndexingCoordinator {
   private val _isIndexLoaded = MutableStateFlow(false)
   val isIndexLoaded: StateFlow<Boolean> = _isIndexLoaded.asStateFlow()
 
+  private val _isIndexCorrupt = MutableStateFlow(false)
+  val isIndexCorrupt: StateFlow<Boolean> = _isIndexCorrupt.asStateFlow()
+
+  private val liveRunFailures = ConcurrentHashMap<String, String>()
+
+  fun recordLiveFailure(id: String, reason: String) {
+    liveRunFailures[id] = reason
+  }
+
+  fun clearLiveRunFailures() {
+    liveRunFailures.clear()
+  }
+
+  fun liveRunFailuresSnapshot(): Map<String, String> =
+    if (liveRunFailures.isEmpty()) emptyMap() else HashMap(liveRunFailures)
+
   private val vectorStoreGate =
     ExclusiveResourceGate<SemanticRetrievalService>(
       openResource = {
@@ -66,10 +83,12 @@ object MediaIndexingCoordinator {
     mirrorJob?.cancel()
     _indexedIds.value = service.indexedIds.value
     _isIndexLoaded.value = service.isIndexLoaded.value
+    _isIndexCorrupt.value = service.isIndexCorrupt.value
     mirrorJob =
       mirrorScope.launch {
         launch { service.indexedIds.collect { _indexedIds.value = it } }
         launch { service.isIndexLoaded.collect { _isIndexLoaded.value = it } }
+        launch { service.isIndexCorrupt.collect { _isIndexCorrupt.value = it } }
       }
   }
 
@@ -77,6 +96,7 @@ object MediaIndexingCoordinator {
     mirrorJob?.cancel()
     mirrorJob = null
     _isIndexLoaded.value = false
+    _isIndexCorrupt.value = false
   }
 
   val isMaintenanceActive: StateFlow<Boolean> = vectorStoreGate.isExclusiveActive

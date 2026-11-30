@@ -502,6 +502,8 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    */
   val isIndexReady: StateFlow<Boolean> = MediaIndexingCoordinator.isIndexLoaded
 
+  val isIndexCorrupt: StateFlow<Boolean> = MediaIndexingCoordinator.isIndexCorrupt
+
   private val _indexStoreFallback = MutableStateFlow(false)
 
   /** True when the vector store failed to open and search runs on a process-local fallback. */
@@ -909,8 +911,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun refreshUnavailableIds() {
     val app = getApplication<Application>()
     val loaded = UnavailableAssetStore.load(app)
-    _unavailableIds.value = loaded.ids
-    _unavailableReasons.value = loaded.reasons
+    val live = MediaIndexingCoordinator.liveRunFailuresSnapshot()
+    _unavailableIds.value = loaded.ids + live.keys
+    _unavailableReasons.value = loaded.reasons + live
     _skippedDocumentIds.value =
       DocumentIndexMetaStore.read(app).filterValues { it.skipped }.keys
   }

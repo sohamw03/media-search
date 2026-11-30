@@ -2,6 +2,7 @@ package com.sohamw03.mediasearch.retrieval
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -160,6 +161,7 @@ open class SemanticRetrievalService(
   private val customEmbedder: OnDeviceEmbedder? = null,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val customVectorStore: VectorStore? = null,
+  val expectedDimension: Int = ModelProvider.EMBEDDING_DIMENSION,
 ) : AutoCloseable {
   companion object {
     const val DEFAULT_DATABASE_NAME = "media_search.db"
@@ -325,6 +327,9 @@ open class SemanticRetrievalService(
   private val _isIndexLoaded = MutableStateFlow(false)
   val isIndexLoaded: StateFlow<Boolean> = _isIndexLoaded.asStateFlow()
 
+  private val _isIndexCorrupt = MutableStateFlow(false)
+  val isIndexCorrupt: StateFlow<Boolean> = _isIndexCorrupt.asStateFlow()
+
   /**
    * Initializes the on-device embedder.
    *
@@ -397,10 +402,46 @@ open class SemanticRetrievalService(
       indexedIdsVersion.incrementAndGet()
       indexLoaded = true
       _isIndexLoaded.value = true
+      _isIndexCorrupt.value = false
       runCatching { Log.d(TAG, "Loaded ${ids.size} vector record(s) from database: $databaseName") }
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
-      runCatching { Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}") }
+      if (isBenignUninitializedError(e)) {
+        runCatching { Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}") }
+      } else {
+        runCatching { Log.e(TAG, "Failed to read vector index IDs in $databaseName", e) }
+        _isIndexCorrupt.value = true
+      }
     }
+  }
+
+  private fun isBenignUninitializedError(error: Throwable): Boolean {
+    val msg = error.message?.lowercase().orEmpty()
+    if ("no such table" in msg) return true
+    if (context != null && !isUsingInMemoryStore) {
+      val dbFile = activeDatabaseFile()
+      if (!dbFile.exists() || dbFile.length() == 0L) return true
+    }
+    return false
+  }
+
+  private fun isCorruptionError(error: Throwable): Boolean {
+    var current: Throwable? = error
+    while (current != null) {
+      if (current is SQLiteDatabaseCorruptException) return true
+      val msg = current.message?.lowercase().orEmpty()
+      if (
+        "corrupt" in msg ||
+          "malformed" in msg ||
+          "not a database" in msg ||
+          "disk image is malformed" in msg
+      ) {
+        return true
+      }
+      current = current.cause
+    }
+    return false
   }
 
   fun addIndexedIds(ids: Collection<String>) {
@@ -536,6 +577,9 @@ open class SemanticRetrievalService(
         val parts = listOf(EmbedPart.Audio(window.samples))
         val taskParts: List<Part> = parts.map { it.toTaskPart(id.toUri()) }
         val embedding = generateEmbeddingForParts(parts)
+        require(embedding.size == expectedDimension) {
+          "Embedding dimension ${embedding.size} does not match expected $expectedDimension"
+        }
         records += RetrievalRecord(id, taskParts, embedding, encodedMetadata, null, null)
       }
       val staleIds =
@@ -569,6 +613,9 @@ open class SemanticRetrievalService(
   ) {
     val encodedMetadata = encodeMetadataForStore(metadata)
     val embedding = computeEmbedding()
+    require(embedding.size == expectedDimension) {
+      "Embedding dimension ${embedding.size} does not match expected $expectedDimension"
+    }
     currentCoroutineContext().ensureActive()
     if (isClosed) return
     val record =
@@ -696,6 +743,7 @@ open class SemanticRetrievalService(
       memoryRecordIds = emptySet()
       memoryIndexReady = false
       memoryIndexVersion = -1L
+      _isIndexCorrupt.value = false
       context?.let { MemoryIndexCache.clear(it) }
     }
   }
@@ -947,6 +995,7 @@ open class SemanticRetrievalService(
         var seedRecords = memoryRecords
         var seedIds = memoryRecordIds
         var cacheHits = 0
+        var mismatchedCount = 0
         val useCache = !memoryIndexReady && context != null && !isUsingInMemoryStore
         if (useCache) {
           val cached = MemoryIndexCache.read(context!!, databaseName)
@@ -955,6 +1004,10 @@ open class SemanticRetrievalService(
             val loadedIds = HashSet<String>(cached.size.coerceAtMost(cappedIds.size))
             for (item in cached) {
               if (item.id in cappedIds && loadedIds.add(item.id)) {
+                if (item.embedding.size != expectedDimension) {
+                  mismatchedCount++
+                  continue
+                }
                 loaded += MemoryRecord(
                   id = item.id,
                   baseAssetId = recordBaseAssetId(item.id),
@@ -973,23 +1026,46 @@ open class SemanticRetrievalService(
         val removed = if (memoryIndexReady || cacheHits > 0) seedIds - cappedIds else emptySet()
         val additions = ArrayList<MemoryRecord>(missing.size)
         val fetched = HashSet<String>(missing.size)
+        var unreadableCount = 0
+        var dbCorruptDetected = false
         for (batch in missing.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
           val records =
-            synchronized(storeLock) {
-              if (isClosed) return@withContext
-              vectorStore.get(batch)
-            }
+            fetchBatchResilient(
+              batch = batch,
+              onUnreadable = { _, _ -> unreadableCount++ },
+              onDbCorruption = { dbCorruptDetected = true },
+            )
+          if (isClosed) return@withContext
           for (record in records) {
             fetched += record.id
-            if (record.embeddings.isNotEmpty()) {
-              additions += MemoryRecord(
-                id = record.id,
-                baseAssetId = recordBaseAssetId(record.id),
-                embedding = normalizeL2(record.embeddings),
-                kind = recordKind(record),
-              )
+            if (record.embeddings.isEmpty()) continue
+            if (record.embeddings.size != expectedDimension) {
+              mismatchedCount++
+              continue
             }
+            additions += MemoryRecord(
+              id = record.id,
+              baseAssetId = recordBaseAssetId(record.id),
+              embedding = normalizeL2(record.embeddings),
+              kind = recordKind(record),
+            )
           }
+        }
+        if (mismatchedCount > 0) {
+          runCatching {
+            Log.w(
+              TAG,
+              "Skipped $mismatchedCount vector record(s) whose dimension != $expectedDimension",
+            )
+          }
+        }
+        if (unreadableCount > 0) {
+          runCatching {
+            Log.w(TAG, "Skipped $unreadableCount unreadable vector record(s) during index load")
+          }
+        }
+        if (dbCorruptDetected || (missing.isNotEmpty() && unreadableCount == missing.size && additions.isEmpty())) {
+          _isIndexCorrupt.value = true
         }
 
         val superseded = missing
@@ -1027,6 +1103,34 @@ open class SemanticRetrievalService(
     }
   }
 
+  private fun fetchBatchResilient(
+    batch: List<String>,
+    onUnreadable: (String, Throwable) -> Unit,
+    onDbCorruption: () -> Unit,
+  ): List<RetrievalRecord> {
+    if (batch.isEmpty() || isClosed) return emptyList()
+    return try {
+      synchronized(storeLock) {
+        if (isClosed) return emptyList()
+        vectorStore.get(batch)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      if (isCorruptionError(e)) {
+        onDbCorruption()
+        return emptyList()
+      }
+      if (batch.size == 1) {
+        onUnreadable(batch.single(), e)
+        return emptyList()
+      }
+      val mid = batch.size / 2
+      fetchBatchResilient(batch.subList(0, mid), onUnreadable, onDbCorruption) +
+        fetchBatchResilient(batch.subList(mid, batch.size), onUnreadable, onDbCorruption)
+    }
+  }
+
   /** Warms the in-memory index so the first query does not pay for the load. */
   suspend fun preloadSearchIndex() {
     try {
@@ -1053,14 +1157,16 @@ open class SemanticRetrievalService(
         memoryRecords.filter { it.kind in kinds || it.kind == RetrievalKind.UNKNOWN }
       }
     if (records.isEmpty() || limit <= 0 || queryVec.isEmpty()) return emptyList()
+    require(queryVec.size == expectedDimension) {
+      "Query embedding dimension ${queryVec.size} does not match expected $expectedDimension"
+    }
     return withContext(Dispatchers.Default) {
       val unitQuery = normalizeL2(queryVec)
       val scores = FloatArray(records.size)
       for (i in records.indices) {
         val embedding = records[i].embedding
-        val dimension = minOf(embedding.size, unitQuery.size)
         var dot = 0f
-        for (j in 0 until dimension) {
+        for (j in 0 until expectedDimension) {
           dot += unitQuery[j] * embedding[j]
         }
         scores[i] = dot
@@ -1142,6 +1248,9 @@ open class SemanticRetrievalService(
       val startedAt = System.nanoTime()
       val encodedFilter = encodeMetadataForStore(metadataFilter)
       val queryVec = generateEmbeddingForText(normalizedQuery)
+      require(queryVec.size == expectedDimension) {
+        "Query embedding dimension ${queryVec.size} does not match expected $expectedDimension"
+      }
       val hits =
         synchronized(storeLock) {
           if (isClosed) return@withContext emptyList()
@@ -1280,6 +1389,7 @@ open class SemanticRetrievalService(
     isClosed = true
     indexLoaded = false
     _isIndexLoaded.value = false
+    _isIndexCorrupt.value = false
     memoryRecords = emptyList()
     memoryRecordIds = emptySet()
     memoryIndexReady = false
