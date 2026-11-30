@@ -41,6 +41,7 @@ import com.sohamw03.mediasearch.indexing.computeIndexingDisplayState
 import com.sohamw03.mediasearch.indexing.missingRecordAssetIds
 import com.sohamw03.mediasearch.photolibrary.DefaultPhotoLibraryService
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
+import com.sohamw03.mediasearch.retrieval.MemoryIndexCache
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.ParkedRecordStore
 import com.sohamw03.mediasearch.retrieval.RetrievalKind
@@ -73,6 +74,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -512,11 +514,15 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     warmUpJob =
       viewModelScope.launch {
         try {
-          MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
-            service.loadFromDatabase()
-            _indexStoreFallback.value = service.isUsingInMemoryStore
-            withContext(Dispatchers.Default) { service.initializeEmbedder() }
-            service.preloadSearchIndex()
+          withContext(Dispatchers.IO) {
+            MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+              service.loadFromDatabase()
+              _indexStoreFallback.value = service.isUsingInMemoryStore
+              coroutineScope {
+                launch(Dispatchers.Default) { service.initializeEmbedder() }
+                launch(Dispatchers.IO) { service.preloadSearchIndex() }
+              }
+            }
           }
           pruneMissingRecordsIfPossible()
         } catch (e: CancellationException) {
@@ -534,60 +540,63 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     viewModelScope.launch { MediaIndexingCoordinator.closeVectorStore() }
   }
 
+  private var pruneJob: Job? = null
+
   private fun pruneMissingRecordsIfPossible() {
+    if (pruneJob?.isActive == true || warmUpJob?.isActive == true) return
     if (!isIndexReady.value || !_isDocumentLibraryLoaded.value) return
     if (MediaIndexingCoordinator.isWorkerActive) return
     if (indexedIds.value.isEmpty()) return
     if (_allAssets.value.isEmpty()) return
     if (ModelStore.modelPathOrNull() == null) return
-    viewModelScope.launch {
-      val app = getApplication<Application>()
-      val everyMediaId =
-        try {
-          photoLibraryService.fetchEveryMediaId()
-        } catch (e: CancellationException) {
-          throw e
-        } catch (e: Exception) {
-          Log.w(TAG, "Could not read MediaStore while pruning index records", e)
-          null
+    pruneJob =
+      viewModelScope.launch {
+        val app = getApplication<Application>()
+        val everyMediaId =
+          try {
+            photoLibraryService.fetchEveryMediaId()
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            Log.w(TAG, "Could not read MediaStore while pruning index records", e)
+            null
+          }
+        if (everyMediaId.isNullOrEmpty()) return@launch
+        val currentIndexed = indexedIds.value
+        val missing =
+          MediaIndexingCoordinator.withVectorStore(app) { service ->
+            val documentFiles =
+              service
+                .fetchDocumentMetadata()
+                .mapNotNull { (id, metadata) ->
+                  documentFileFromMetadata(metadata)?.let { id to it }
+                }
+                .toMap()
+            val toPrune =
+              missingRecordAssetIds(
+                recordIds = currentIndexed,
+                mediaIds = everyMediaId.toHashSet(),
+                documentFiles = documentFiles,
+                pruneMedia = isAllFilesGranted(),
+              )
+            if (toPrune.isEmpty()) return@withVectorStore emptySet()
+            val removed = service.deleteRecordsForAssets(toPrune)
+            if (removed <= 0) return@withVectorStore emptySet()
+            Log.d(TAG, "Pruned $removed index record(s) for ${toPrune.size} deleted file(s)")
+            toPrune
+          }
+        if (missing.isEmpty()) return@launch
+        DocumentIndexMetaStore.remove(app, missing)
+        UnavailableAssetStore.remove(app, missing)
+        refreshUnavailableIds()
+        refreshIndexVersions()
+        val current = _searchState.value
+        if (current is SearchUiState.Results &&
+          current.matches.any { it.id in missing || recordBaseAssetId(it.id) in missing }
+        ) {
+          updateSearchResults(lastTextQueryResults)
         }
-      if (everyMediaId.isNullOrEmpty()) return@launch
-      val currentIndexed = indexedIds.value
-      val missing =
-        MediaIndexingCoordinator.withVectorStore(app) { service ->
-          service.loadFromDatabase()
-          val documentFiles =
-            service
-              .fetchDocumentMetadata()
-              .mapNotNull { (id, metadata) ->
-                documentFileFromMetadata(metadata)?.let { id to it }
-              }
-              .toMap()
-          val toPrune =
-            missingRecordAssetIds(
-              recordIds = currentIndexed,
-              mediaIds = everyMediaId.toHashSet(),
-              documentFiles = documentFiles,
-              pruneMedia = isAllFilesGranted(),
-            )
-          if (toPrune.isEmpty()) return@withVectorStore emptySet()
-          val removed = service.deleteRecordsForAssets(toPrune)
-          if (removed <= 0) return@withVectorStore emptySet()
-          Log.d(TAG, "Pruned $removed index record(s) for ${toPrune.size} deleted file(s)")
-          toPrune
-        }
-      if (missing.isEmpty()) return@launch
-      DocumentIndexMetaStore.remove(app, missing)
-      UnavailableAssetStore.remove(app, missing)
-      refreshUnavailableIds()
-      refreshIndexVersions()
-      val current = _searchState.value
-      if (current is SearchUiState.Results &&
-        current.matches.any { it.id in missing || recordBaseAssetId(it.id) in missing }
-      ) {
-        updateSearchResults(lastTextQueryResults)
       }
-    }
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -817,6 +826,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       MediaIndexingWorker.cancel(app)
       MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
         searchJob?.cancelAndJoin()
+        MemoryIndexCache.clear(app)
         IndexCatalog.resetActive(app)
         ParkedRecordStore.clear(app)
         MediaFingerprintStore.clear(app)
@@ -1139,6 +1149,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         val importResult =
           MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
             searchJob?.cancelAndJoin()
+            MemoryIndexCache.clear(app)
             val preserved = IndexCatalog.snapshotActive(app)
             if (!preserved) {
               throw IllegalStateException(
@@ -1196,6 +1207,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
         val switched =
           MediaIndexingCoordinator.withExclusiveRawSqlite(app) {
             searchJob?.cancelAndJoin()
+            MemoryIndexCache.clear(app)
             IndexCatalog.activate(app, id)
           }
 
@@ -1986,7 +1998,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
           }
           val results =
             MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
-              service.loadFromDatabase()
               val input = buildQueryInput(query, attachments, service)
               if (generation != searchGeneration) return@withVectorStore null
               // The embed + store scan is blocking, so a cancelled search can't be interrupted.
@@ -2264,9 +2275,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
                 similarity = result.similarityScore ?: 0f,
               )
             }
-            if (result.id.startsWith(DOCUMENT_ID_PREFIX)) return@mapNotNull null
-            val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
-            asset?.let { MediaGridItem(asset = it, similarity = result.similarityScore ?: 0f) }
+              if (result.id.startsWith(DOCUMENT_ID_PREFIX)) return@mapNotNull null
+              val asset =
+                assetMap[result.id]
+                  ?: if (assetMap.isEmpty()) photoLibraryService.fetchAsset(result.id) else null
+              asset?.let { MediaGridItem(asset = it, similarity = result.similarityScore ?: 0f) }
           }
           .distinctBy { it.id }
           .sortedByDescending { it.similarity ?: 0f }
@@ -2365,10 +2378,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       viewModelScope.launch {
         try {
           if (ModelStore.modelPathOrNull() == null) return@launch
-          val imageData = ImageUtils.encodeTga(bitmap)
+          val imageData = withContext(Dispatchers.Default) { ImageUtils.encodeTga(bitmap) }
           val results =
             MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
-              service.loadFromDatabase()
               service.retrieveEntities(imageData, limit = 100)
             }
           val assetMap = currentAssetMap()
@@ -2376,7 +2388,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             withContext(Dispatchers.Default) {
               results
                 .mapNotNull { result ->
-                  val asset = assetMap[result.id] ?: photoLibraryService.fetchAsset(result.id)
+                  val asset =
+                    assetMap[result.id]
+                      ?: if (assetMap.isEmpty()) photoLibraryService.fetchAsset(result.id) else null
                   asset?.let {
                     MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f)
                   }
@@ -2535,7 +2549,6 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   suspend fun fetchRecordEmbedding(id: String): SemanticRetrievalResult? {
     if (ModelStore.modelPathOrNull() == null) return null
     return MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
-      service.loadFromDatabase()
       service.fetchRecord(id)
     }
   }

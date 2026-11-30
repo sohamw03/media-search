@@ -22,6 +22,7 @@ import com.sohamw03.mediasearch.embedding.toAudioData
 import com.sohamw03.mediasearch.photolibrary.AudioWindow
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 import org.json.JSONArray
 import org.json.JSONObject
@@ -170,7 +171,7 @@ open class SemanticRetrievalService(
     private const val STORE_DELETE_BATCH_SIZE = 500
 
     /** Batch size for key-value reads when loading the in-memory embedding index. */
-    private const val MEMORY_INDEX_FETCH_BATCH_SIZE = 256
+    private const val MEMORY_INDEX_FETCH_BATCH_SIZE = 900
 
     /** Recent text queries are reused; a backspace-and-retype otherwise re-runs the model. */
     private const val QUERY_EMBEDDING_CACHE_SIZE = 32
@@ -309,6 +310,7 @@ open class SemanticRetrievalService(
   /** Raw record IDs; audio keeps one per window rather than one per asset. */
   private val _indexedIds = MutableStateFlow<Set<String>>(emptySet())
   val indexedIds: StateFlow<Set<String>> = _indexedIds.asStateFlow()
+  private val indexedIdsVersion = AtomicLong(0L)
 
   /** Recent query embeddings, in access order. The arrays stay read-only after creation. */
   private val textEmbeddingCache =
@@ -392,11 +394,12 @@ open class SemanticRetrievalService(
       } else {
         _indexedIds.update { it + ids }
       }
+      indexedIdsVersion.incrementAndGet()
       indexLoaded = true
       _isIndexLoaded.value = true
-      Log.d(TAG, "Loaded ${ids.size} vector record(s) from database: $databaseName")
+      runCatching { Log.d(TAG, "Loaded ${ids.size} vector record(s) from database: $databaseName") }
     } catch (e: Exception) {
-      Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}")
+      runCatching { Log.d(TAG, "Table or database not initialized yet in $databaseName: ${e.message}") }
     }
   }
 
@@ -411,6 +414,7 @@ open class SemanticRetrievalService(
       memoryRecordIds = memoryRecordIds - reindexed
     }
     _indexedIds.update { it + idSet }
+    indexedIdsVersion.incrementAndGet()
   }
 
   /** Raw record IDs as stored, including window/keyframe rows. */
@@ -550,7 +554,8 @@ open class SemanticRetrievalService(
       val staleSet = staleIds.toSet()
       val idSet = ids.toSet()
       _indexedIds.update { (it - staleSet) + idSet }
-      forgetMemoryRecords(staleSet + idSet)
+      indexedIdsVersion.incrementAndGet()
+      forgetMemoryRecords(staleSet + idSet, clearPersistentCache = replaceExisting)
       ids
     }
   }
@@ -591,12 +596,14 @@ open class SemanticRetrievalService(
     if (staleIds.isNotEmpty()) {
       val staleSet = staleIds.toSet()
       _indexedIds.update { it - staleSet }
-      forgetMemoryRecords(staleSet)
+      indexedIdsVersion.incrementAndGet()
+      forgetMemoryRecords(staleSet, clearPersistentCache = true)
     }
   }
 
   private fun markIndexed(id: String) {
     _indexedIds.update { it + id }
+    indexedIdsVersion.incrementAndGet()
   }
 
   private fun audioWindowRecordId(assetId: String, windowIndex: Int): String =
@@ -654,8 +661,9 @@ open class SemanticRetrievalService(
       }
       val ids = snapshot.records.map { it.id }.toSet()
       _indexedIds.update { it + ids }
+      indexedIdsVersion.incrementAndGet()
       // Next query re-fetches these rows into the in-memory index; no need to copy embeddings here.
-      forgetMemoryRecords(ids)
+      forgetMemoryRecords(ids, clearPersistentCache = true)
     }
   }
 
@@ -679,6 +687,7 @@ open class SemanticRetrievalService(
         inMemoryVectorStores[databaseName]?.deleteAll()
       }
       _indexedIds.value = emptySet()
+      indexedIdsVersion.incrementAndGet()
     }
     // The in-memory copy is authoritative for search, so clearing the store alone would keep
     // matching the deleted rows until the process restarts.
@@ -686,6 +695,8 @@ open class SemanticRetrievalService(
       memoryRecords = emptyList()
       memoryRecordIds = emptySet()
       memoryIndexReady = false
+      memoryIndexVersion = -1L
+      context?.let { MemoryIndexCache.clear(it) }
     }
   }
 
@@ -699,6 +710,7 @@ open class SemanticRetrievalService(
       deleteIdsBlocking(matches)
       val matchSet = matches.toSet()
       _indexedIds.update { it - matchSet }
+      indexedIdsVersion.incrementAndGet()
       forgetMemoryRecords(matchSet)
       matches.size
     }
@@ -736,6 +748,7 @@ open class SemanticRetrievalService(
       if (parked <= 0 && !isUsingInMemoryStore) return@withContext 0
       deleteIdsBlocking(topLevelIds)
       _indexedIds.update { it - topLevelIds.toSet() }
+      indexedIdsVersion.incrementAndGet()
       forgetMemoryRecords(topLevelIds.toSet())
       parked
     }
@@ -826,12 +839,19 @@ open class SemanticRetrievalService(
    * Without this a delete only updated [indexedIds]; if the same ID was re-indexed before the next
    * query, the memory diff saw no change and kept serving the pre-delete embedding.
    */
-  private suspend fun forgetMemoryRecords(ids: Set<String>) {
+  private suspend fun forgetMemoryRecords(
+    ids: Set<String>,
+    clearPersistentCache: Boolean = false,
+  ) {
     if (ids.isEmpty()) return
     memoryIndexMutex.withLock {
+      if (clearPersistentCache) {
+        context?.let { MemoryIndexCache.clear(it) }
+      }
       if (memoryRecords.isEmpty() && memoryRecordIds.isEmpty()) return@withLock
       memoryRecords = memoryRecords.filterNot { it.id in ids }
       memoryRecordIds = memoryRecordIds - ids
+      memoryIndexVersion = -1L
     }
   }
 
@@ -870,9 +890,21 @@ open class SemanticRetrievalService(
    */
   private data class MemoryRecord(
     val id: String,
+    val baseAssetId: String,
     val embedding: FloatArray,
     val kind: RetrievalKind,
   )
+
+  private fun normalizeL2(vector: FloatArray): FloatArray {
+    var normSq = 0f
+    for (v in vector) normSq += v * v
+    val norm = sqrt(normSq)
+    if (norm <= 0f || norm == 1f) return vector
+    val out = FloatArray(vector.size)
+    val inv = 1f / norm
+    for (i in vector.indices) out[i] = vector[i] * inv
+    return out
+  }
 
   private fun recordKind(record: RetrievalRecord): RetrievalKind {
     val metadata = decodeMetadataFromStore(record.metadata.orEmpty())
@@ -889,14 +921,8 @@ open class SemanticRetrievalService(
   @Volatile private var memoryRecords: List<MemoryRecord> = emptyList()
   @Volatile private var memoryRecordIds: Set<String> = emptySet()
   @Volatile private var memoryIndexReady = false
+  @Volatile private var memoryIndexVersion = -1L
 
-  /**
-   * Brings [memoryRecords] up to date with [indexedIds].
-   *
-   * The first call loads every embedding in batches through the store's key-value lookup; later
-   * calls fetch only newly indexed IDs and drop deleted ones, so a query made while the worker
-   * runs pays for the handful of rows added since the previous query.
-   */
   private suspend fun ensureMemoryIndex() {
     ensureMemoryIndexLocked()
   }
@@ -904,18 +930,47 @@ open class SemanticRetrievalService(
   private suspend fun ensureMemoryIndexLocked() {
     if (isClosed) return
     ensureIndexLoaded()
-    if (memoryIndexReady && memoryRecordIds == _indexedIds.value) return
+    val currentVersion = indexedIdsVersion.get()
+    if (memoryIndexReady && memoryIndexVersion == currentVersion) return
     memoryIndexMutex.withLock {
       if (isClosed) return
+      val targetVersion = indexedIdsVersion.get()
       val ids = _indexedIds.value
-      if (memoryIndexReady && ids == memoryRecordIds) return
+      if (memoryIndexReady && memoryIndexVersion == targetVersion) return
       withContext(ioDispatcher) {
         if (isClosed) return@withContext
+        val startedAt = System.nanoTime()
         val cappedIds =
           if (ids.size <= MAX_MEMORY_INDEX_RECORDS) ids
           else ids.asSequence().take(MAX_MEMORY_INDEX_RECORDS).toSet()
-        val missing = if (memoryIndexReady) cappedIds - memoryRecordIds else cappedIds
-        val removed = if (memoryIndexReady) memoryRecordIds - cappedIds else emptySet()
+
+        var seedRecords = memoryRecords
+        var seedIds = memoryRecordIds
+        var cacheHits = 0
+        val useCache = !memoryIndexReady && context != null && !isUsingInMemoryStore
+        if (useCache) {
+          val cached = MemoryIndexCache.read(context!!, databaseName)
+          if (cached != null) {
+            val loaded = ArrayList<MemoryRecord>(cached.size.coerceAtMost(cappedIds.size))
+            val loadedIds = HashSet<String>(cached.size.coerceAtMost(cappedIds.size))
+            for (item in cached) {
+              if (item.id in cappedIds && loadedIds.add(item.id)) {
+                loaded += MemoryRecord(
+                  id = item.id,
+                  baseAssetId = recordBaseAssetId(item.id),
+                  embedding = normalizeL2(item.embedding),
+                  kind = item.kind,
+                )
+              }
+            }
+            seedRecords = loaded
+            seedIds = loadedIds
+            cacheHits = loaded.size
+          }
+        }
+
+        val missing = if (memoryIndexReady || cacheHits > 0) cappedIds - seedIds else cappedIds
+        val removed = if (memoryIndexReady || cacheHits > 0) seedIds - cappedIds else emptySet()
         val additions = ArrayList<MemoryRecord>(missing.size)
         val fetched = HashSet<String>(missing.size)
         for (batch in missing.chunked(MEMORY_INDEX_FETCH_BATCH_SIZE)) {
@@ -927,25 +982,46 @@ open class SemanticRetrievalService(
           for (record in records) {
             fetched += record.id
             if (record.embeddings.isNotEmpty()) {
-              additions += MemoryRecord(record.id, record.embeddings, recordKind(record))
+              additions += MemoryRecord(
+                id = record.id,
+                baseAssetId = recordBaseAssetId(record.id),
+                embedding = normalizeL2(record.embeddings),
+                kind = recordKind(record),
+              )
             }
           }
         }
-        // `missing` also covers a re-embedded ID whose old copy was not eagerly forgotten; drop
-        // the stale entry before appending the fresh one so it cannot win a query by accident.
+
         val superseded = missing
         val kept =
-          if (removed.isEmpty() && superseded.isEmpty()) memoryRecords
-          else memoryRecords.filterNot { it.id in removed || it.id in superseded }
+          if (removed.isEmpty() && superseded.isEmpty()) seedRecords
+          else seedRecords.filterNot { it.id in removed || it.id in superseded }
         memoryRecords = if (additions.isEmpty()) kept else kept + additions
-        // Latch only the IDs the store actually returned, so a row a concurrent write has not
-        // committed yet is retried by the next query instead of being marked as loaded.
-        memoryRecordIds = if (memoryIndexReady) (memoryRecordIds - removed) + fetched else fetched
+        memoryRecordIds = if (memoryIndexReady || cacheHits > 0) (seedIds - removed) + fetched else fetched
+        memoryIndexVersion = targetVersion
+
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
         if (!memoryIndexReady) {
           memoryIndexReady = true
-          Log.d(TAG, "Loaded ${memoryRecords.size} embeddings into the in-memory search index")
+          runCatching {
+            Log.d(
+              TAG,
+              "Loaded ${memoryRecords.size} embeddings into in-memory search index in $elapsedMs ms " +
+                "(cache=$cacheHits, store=${additions.size})",
+            )
+          }
         } else if (additions.isNotEmpty() || removed.isNotEmpty()) {
-          Log.d(TAG, "In-memory search index updated: +${additions.size}/-${removed.size}")
+          runCatching {
+            Log.d(
+              TAG,
+              "In-memory search index updated in $elapsedMs ms: +${additions.size}/-${removed.size}",
+            )
+          }
+        }
+
+        if (context != null && !isUsingInMemoryStore && (additions.isNotEmpty() || removed.isNotEmpty() || (useCache && cacheHits == 0 && memoryRecords.isNotEmpty()))) {
+          val snapshot = memoryRecords.map { MemoryIndexCache.CachedVectorRecord(it.id, it.kind, it.embedding) }
+          MemoryIndexCache.write(context, databaseName, snapshot)
         }
       }
     }
@@ -978,28 +1054,21 @@ open class SemanticRetrievalService(
       }
     if (records.isEmpty() || limit <= 0 || queryVec.isEmpty()) return emptyList()
     return withContext(Dispatchers.Default) {
-      var queryNorm = 0f
-      for (value in queryVec) queryNorm += value * value
-      val queryNormRoot = sqrt(queryNorm)
+      val unitQuery = normalizeL2(queryVec)
       val scores = FloatArray(records.size)
       for (i in records.indices) {
         val embedding = records[i].embedding
-        val dimension = minOf(embedding.size, queryVec.size)
+        val dimension = minOf(embedding.size, unitQuery.size)
         var dot = 0f
-        var norm = 0f
         for (j in 0 until dimension) {
-          val value = embedding[j]
-          dot += queryVec[j] * value
-          norm += value * value
+          dot += unitQuery[j] * embedding[j]
         }
-        val denominator = queryNormRoot * sqrt(norm)
-        scores[i] = if (denominator > 0f) dot / denominator else 0f
+        scores[i] = dot
       }
-      // Keep the best-scoring row per asset; otherwise one long track's windows fill the page.
-      bestRecordIndexPerAsset(scores, limit) { index -> recordBaseAssetId(records[index].id) }
+      bestRecordIndexPerAsset(scores, limit) { index -> records[index].baseAssetId }
         .map { index ->
           SemanticRetrievalResult(
-            id = recordBaseAssetId(records[index].id),
+            id = records[index].baseAssetId,
             embeddings = FloatArray(0),
             metadata = emptyMap(),
             similarityScore = scores[index],
@@ -1055,10 +1124,13 @@ open class SemanticRetrievalService(
     if (metadataFilter.isEmpty()) {
       val startedAt = System.nanoTime()
       val queryVec = withContext(ioDispatcher) { generateEmbeddingForText(normalizedQuery) }
+      val embedMs = (System.nanoTime() - startedAt) / 1_000_000
+      val scanStartedAt = System.nanoTime()
       return searchMemory(queryVec, limit, kinds).also {
+        val scanMs = (System.nanoTime() - scanStartedAt) / 1_000_000
         Log.d(
           TAG,
-          "Text search: ${it.size} hits in ${(System.nanoTime() - startedAt) / 1_000_000} ms",
+          "Text search: ${it.size} hits in ${embedMs + scanMs} ms (embed=$embedMs ms, scan=$scanMs ms)",
         )
       }
     }

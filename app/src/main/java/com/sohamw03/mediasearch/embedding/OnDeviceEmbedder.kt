@@ -458,9 +458,15 @@ class UniversalOnDeviceEmbedder(
     val delegate = createDelegate(accelerator)
     try {
       Log.d(TAG, "[UniversalOnDeviceEmbedder] Initializing UniversalEmbedder on $delegate...")
+      val startedAt = System.nanoTime()
       val options = createUniversalEmbedderOptions(delegate)
       universalEmbedder = UniversalEmbedder.createFromOptions(ctx, options)
       isCpuFallback = (delegate == Delegate.CPU)
+      Log.i(
+        TAG,
+        "[UniversalOnDeviceEmbedder] Initialized UniversalEmbedder on $delegate in " +
+          "${(System.nanoTime() - startedAt) / 1_000_000} ms",
+      )
     } catch (e: Throwable) {
       if (delegate == Delegate.CPU) {
         Log.e(
@@ -483,10 +489,15 @@ class UniversalOnDeviceEmbedder(
   private fun fallbackToCpu() {
     val ctx = getIsolatedContext() ?: return
     try {
+      val startedAt = System.nanoTime()
       val options = createUniversalEmbedderOptions(Delegate.CPU)
       universalEmbedder = UniversalEmbedder.createFromOptions(ctx, options)
       isCpuFallback = true
-      Log.i(TAG, "[UniversalOnDeviceEmbedder] Successfully recovered on CPU")
+      Log.i(
+        TAG,
+        "[UniversalOnDeviceEmbedder] Successfully recovered on CPU in " +
+          "${(System.nanoTime() - startedAt) / 1_000_000} ms",
+      )
     } catch (cpuException: Throwable) {
       Log.e(
         TAG,

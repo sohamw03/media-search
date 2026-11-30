@@ -1,8 +1,10 @@
 package com.sohamw03.mediasearch.indexing
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import com.sohamw03.mediasearch.retrieval.ModelProvider
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalService
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 object MediaIndexingCoordinator {
   @Volatile var isScrollInProgress: Boolean = false
@@ -45,9 +48,12 @@ object MediaIndexingCoordinator {
     ExclusiveResourceGate<SemanticRetrievalService>(
       openResource = {
         val ctx = checkNotNull(gateContext) { "Vector store gate requires an application context" }
-        val service = ModelProvider.createRetrievalService(ctx)
-        startMirroring(service)
-        service
+        withContext(Dispatchers.IO) {
+          ensureRecordIdIndex(ctx)
+          val service = ModelProvider.createRetrievalService(ctx)
+          startMirroring(service)
+          service
+        }
       },
       closeResource = { service ->
         stopMirroring()
@@ -141,5 +147,22 @@ object MediaIndexingCoordinator {
 
   suspend fun closeVectorStore() {
     vectorStoreGate.closeIfOpen()
+  }
+
+  private fun ensureRecordIdIndex(context: Context) {
+    val dbFile = File(ModelProvider.databasePath(context))
+    if (!dbFile.exists()) return
+    runCatching {
+      SQLiteDatabase.openDatabase(
+          dbFile.absolutePath,
+          null,
+          SQLiteDatabase.OPEN_READWRITE,
+        )
+        .use { db ->
+          db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_rag_vector_store_record_id ON rag_vector_store(record_id)"
+          )
+        }
+    }
   }
 }
