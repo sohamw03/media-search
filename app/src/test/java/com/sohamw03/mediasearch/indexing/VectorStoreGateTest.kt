@@ -178,4 +178,44 @@ class VectorStoreGateTest {
         assertEquals(0, activeExclusive.get())
       }
     }
+
+  @Test
+  fun `withExclusiveClosed does not deadlock when onBeforeClose waits for worker using withShared`() =
+    runTest {
+      val gate =
+        ExclusiveResourceGate(
+          openResource = { "res" },
+          closeResource = {},
+        )
+      val workerEntered = CompletableDeferred<Unit>()
+      val workerCanProceed = CompletableDeferred<Unit>()
+      val workerDone = CompletableDeferred<Unit>()
+
+      val workerJob =
+        launch {
+          workerEntered.complete(Unit)
+          workerCanProceed.await()
+          assertEquals("res", gate.withShared { it })
+          workerDone.complete(Unit)
+        }
+
+      workerEntered.await()
+      val exclusiveJob =
+        launch {
+          gate.withExclusiveClosed(
+            onBeforeClose = {
+              workerCanProceed.complete(Unit)
+              workerDone.await()
+            },
+          ) {
+            "exclusive-done"
+          }
+        }
+
+      advanceUntilIdle()
+      workerJob.join()
+      exclusiveJob.join()
+      assertTrue(workerDone.isCompleted)
+      assertFalse(gate.isExclusiveActive.value)
+    }
 }

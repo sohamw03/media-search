@@ -21,14 +21,13 @@ android {
     targetSdk = 37
     versionCode = 1
     versionName = "0.1.0"
-    // x86/x86_64 native libraries (about 81 MB of the APK) can never run on the phones this app
-    // targets and only make every install and update slower.
+    // LiteRT-LM only ships 64-bit native libraries (arm64-v8a, x86_64); 32-bit ABIs crash on first embed.
     ndk {
       abiFilters +=
         if (includeEmulatorAbis.get()) {
-          listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+          listOf("arm64-v8a", "x86_64")
         } else {
-          listOf("arm64-v8a", "armeabi-v7a")
+          listOf("arm64-v8a")
         }
     }
   }

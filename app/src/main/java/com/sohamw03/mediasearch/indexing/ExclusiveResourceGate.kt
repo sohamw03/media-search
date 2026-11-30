@@ -66,24 +66,27 @@ class ExclusiveResourceGate<T>(
     block: suspend () -> R,
   ): R {
     return exclusiveMutex.withLock {
-      val enterSignal =
-        synchronized(stateLock) {
-          exclusivePendingOrActive = true
-          sharedCanEnterSignal ?: CompletableDeferred<Unit>().also { sharedCanEnterSignal = it }
-        }
       _isExclusiveActive.value = true
+      var enterSignal: CompletableDeferred<Unit>? = null
       try {
         onBeforeClose()
+        enterSignal =
+          synchronized(stateLock) {
+            exclusivePendingOrActive = true
+            sharedCanEnterSignal ?: CompletableDeferred<Unit>().also { sharedCanEnterSignal = it }
+          }
         awaitSharedDrained()
         closeResourceLocked()
         block()
       } finally {
-        synchronized(stateLock) {
-          exclusivePendingOrActive = false
-          sharedCanEnterSignal = null
+        if (enterSignal != null) {
+          synchronized(stateLock) {
+            exclusivePendingOrActive = false
+            sharedCanEnterSignal = null
+          }
+          enterSignal.complete(Unit)
         }
         _isExclusiveActive.value = false
-        enterSignal.complete(Unit)
       }
     }
   }

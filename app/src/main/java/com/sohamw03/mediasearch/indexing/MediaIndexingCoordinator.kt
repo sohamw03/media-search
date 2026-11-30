@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 object MediaIndexingCoordinator {
   @Volatile var isScrollInProgress: Boolean = false
@@ -107,17 +108,23 @@ object MediaIndexingCoordinator {
     }
   }
 
-  suspend fun awaitWorkerIdle() {
-    while (true) {
-      val signal =
-        synchronized(workerLock) {
-          if (activeWorkerCount.get() == 0) {
-            null
-          } else {
-            workerIdleSignal ?: CompletableDeferred<Unit>().also { workerIdleSignal = it }
-          }
-        } ?: return
-      signal.await()
+  suspend fun awaitWorkerIdle(timeoutMs: Long = 30_000L) {
+    val completed =
+      withTimeoutOrNull(timeoutMs) {
+        while (true) {
+          val signal =
+            synchronized(workerLock) {
+              if (activeWorkerCount.get() == 0) {
+                null
+              } else {
+                workerIdleSignal ?: CompletableDeferred<Unit>().also { workerIdleSignal = it }
+              }
+            } ?: return@withTimeoutOrNull true
+          signal.await()
+        }
+      }
+    if (completed != true) {
+      throw IllegalStateException("Timed out waiting for indexing to pause")
     }
   }
 

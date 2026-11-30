@@ -19,9 +19,11 @@ package com.sohamw03.mediasearch.data
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +47,9 @@ object ModelStore {
 
   /** Exact byte size of the file, used to validate completed downloads. */
   const val MODEL_TOTAL_BYTES = 484_622_336L
+
+  /** Expected SHA-256 digest of the pinned model revision. */
+  const val MODEL_SHA256 = "e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c"
 
   /** HuggingFace commit this app pins the model to. */
   const val HF_COMMIT = "86b903a293f96d042bb92e1b7af333d94114458f"
@@ -98,6 +103,61 @@ object ModelStore {
 
   private fun partialFile(): File = File(modelDir(), "$MODEL_FILE_NAME.partial")
 
+  private fun stampFile(): File = File(appContext.filesDir, "model_verified_sha256")
+
+  private fun expectedStamp(file: File): String =
+    "$MODEL_SHA256:${file.length()}:${file.lastModified()}"
+
+  private fun hasValidStamp(file: File): Boolean =
+    runCatching {
+        val stamp = stampFile()
+        stamp.exists() && stamp.readText().trim() == expectedStamp(file)
+      }
+      .getOrDefault(false)
+
+  private fun writeStamp(file: File) {
+    runCatching { stampFile().writeText(expectedStamp(file)) }
+  }
+
+  private fun clearStamp() {
+    runCatching { stampFile().delete() }
+  }
+
+  private fun verifyFileIntegrity(file: File): Boolean {
+    if (file.length() != MODEL_TOTAL_BYTES) return false
+    if (hasValidStamp(file)) return true
+    val actual = sha256Hex(file)
+    if (actual == MODEL_SHA256) {
+      writeStamp(file)
+      return true
+    }
+    return false
+  }
+
+  internal fun sha256Hex(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(1 shl 20)
+    FileInputStream(file).use { input ->
+      while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        digest.update(buffer, 0, read)
+      }
+    }
+    return bytesToHex(digest.digest())
+  }
+
+  internal fun bytesToHex(bytes: ByteArray): String {
+    val chars = CharArray(bytes.size * 2)
+    val hex = "0123456789abcdef"
+    for (i in bytes.indices) {
+      val v = bytes[i].toInt() and 0xFF
+      chars[i * 2] = hex[v ushr 4]
+      chars[i * 2 + 1] = hex[v and 0x0F]
+    }
+    return String(chars)
+  }
+
   /** Initializes the store; call once from [android.app.Application.onCreate]. */
   fun init(context: Context) {
     appContext = context.applicationContext
@@ -111,13 +171,27 @@ object ModelStore {
     val partial = partialFile()
     _status.value =
       when {
-        file.exists() && file.length() == MODEL_TOTAL_BYTES -> Status.Ready(file.absolutePath)
-        file.exists() -> Status.Error("Model file has unexpected size ${file.length()} bytes")
-        partial.length() == MODEL_TOTAL_BYTES -> {
-          // The bytes are all there but the rename did not finish (process death, full target).
-          // Promote instead of asking the server to resume from the end, which answers HTTP 416.
-          if (partial.renameTo(file)) {
+        file.exists() && file.length() == MODEL_TOTAL_BYTES -> {
+          if (verifyFileIntegrity(file)) {
             Status.Ready(file.absolutePath)
+          } else {
+            file.delete()
+            clearStamp()
+            Status.Error("Model file failed integrity check")
+          }
+        }
+        file.exists() -> {
+          clearStamp()
+          Status.Error("Model file has unexpected size ${file.length()} bytes")
+        }
+        partial.length() == MODEL_TOTAL_BYTES -> {
+          if (sha256Hex(partial) == MODEL_SHA256 && partial.renameTo(file)) {
+            writeStamp(file)
+            Status.Ready(file.absolutePath)
+          } else if (partial.exists() && sha256Hex(partial) != MODEL_SHA256) {
+            partial.delete()
+            clearStamp()
+            Status.Error("Model file failed integrity check")
           } else {
             Status.Partial(partial.length(), MODEL_TOTAL_BYTES)
           }
@@ -148,11 +222,18 @@ object ModelStore {
         val partial = partialFile()
 
         if (target.exists() && target.length() == MODEL_TOTAL_BYTES) {
-          _status.value = Status.Ready(target.absolutePath)
-          return@withLock
+          if (verifyFileIntegrity(target)) {
+            _status.value = Status.Ready(target.absolutePath)
+            return@withLock
+          }
+          target.delete()
+          clearStamp()
         }
         // A wrong-size target makes renameTo fail at the end of the download.
-        if (target.exists()) target.delete()
+        if (target.exists()) {
+          target.delete()
+          clearStamp()
+        }
 
         var existing = partial.length()
         if (existing > MODEL_TOTAL_BYTES) {
@@ -160,8 +241,13 @@ object ModelStore {
           existing = 0
         }
         if (existing == MODEL_TOTAL_BYTES) {
-          // Every byte arrived but the rename was interrupted in an earlier attempt.
+          if (sha256Hex(partial) != MODEL_SHA256) {
+            partial.delete()
+            clearStamp()
+            throw IllegalStateException("Downloaded model failed integrity check (SHA-256 mismatch)")
+          }
           if (partial.renameTo(target)) {
+            writeStamp(target)
             _status.value = Status.Ready(target.absolutePath)
             return@withLock
           }
@@ -214,6 +300,7 @@ object ModelStore {
 
           _status.value = Status.Downloading(received = received, total = MODEL_TOTAL_BYTES)
 
+          val streamDigest = if (!append) MessageDigest.getInstance("SHA-256") else null
           connection.inputStream.use { input ->
             try {
               FileOutputStream(partial, append).use { output ->
@@ -223,6 +310,7 @@ object ModelStore {
                   val read = input.read(buffer)
                   if (read < 0) break
                   output.write(buffer, 0, read)
+                  streamDigest?.update(buffer, 0, read)
                   received += read
                   if (received > MODEL_TOTAL_BYTES) {
                     throw IllegalStateException(
@@ -247,9 +335,17 @@ object ModelStore {
               "Download incomplete: ${partial.length()} of $MODEL_TOTAL_BYTES bytes",
             )
           }
+          val actualDigest =
+            if (streamDigest != null) bytesToHex(streamDigest.digest()) else sha256Hex(partial)
+          if (actualDigest != MODEL_SHA256) {
+            partial.delete()
+            clearStamp()
+            throw IllegalStateException("Downloaded model failed integrity check (SHA-256 mismatch)")
+          }
           if (!partial.renameTo(target)) {
             throw IllegalStateException("Could not move completed download into place")
           }
+          writeStamp(target)
           _status.value = Status.Ready(target.absolutePath)
           Log.d(TAG, "Model download complete: ${target.absolutePath}")
         } catch (t: Throwable) {
@@ -276,6 +372,7 @@ object ModelStore {
     withContext(Dispatchers.IO) {
       modelFile().delete()
       partialFile().delete()
+      clearStamp()
       refresh()
     }
 }
