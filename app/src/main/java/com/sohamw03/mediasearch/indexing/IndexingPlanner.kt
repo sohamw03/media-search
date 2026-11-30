@@ -104,7 +104,7 @@ object IndexingPlanner {
       }
       val localDoc = localDocumentBaselines[doc.id]
       if (localDoc != null) {
-        if (localDoc.lastModified == doc.lastModified && localDoc.sizeBytes == doc.sizeBytes) {
+        if (!localDoc.skipped && localDoc.lastModified == doc.lastModified && localDoc.sizeBytes == doc.sizeBytes) {
           alreadyIndexedIds.add(doc.id)
         } else {
           documentsToReplace.add(doc.id)

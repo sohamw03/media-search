@@ -669,6 +669,11 @@ constructor(
         throw e
       } catch (e: SkippedDocumentException) {
         Log.d(TAG, "Skipping $id: ${e.message}")
+        if (replaceExisting) {
+          MediaIndexingCoordinator.withVectorStore(applicationContext) { service ->
+            service.deleteRecordsForAssets(setOf(id))
+          }
+        }
         documentById[id]?.let { doc ->
           val skippedMeta =
             DocumentIndexMeta(

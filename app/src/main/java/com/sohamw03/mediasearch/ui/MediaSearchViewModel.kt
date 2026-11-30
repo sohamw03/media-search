@@ -925,8 +925,13 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   fun retryUnavailableAssets() {
     val app = getApplication<Application>()
     UnavailableAssetStore.clear(app)
+    val skipped = _skippedDocumentIds.value
+    if (skipped.isNotEmpty()) {
+      DocumentIndexMetaStore.remove(app, skipped)
+    }
     _unavailableIds.value = emptySet()
     _unavailableReasons.value = emptyMap()
+    _skippedDocumentIds.value = emptySet()
     startIndexing(
       forceRestart = true,
       trigger = MediaIndexingWorker.TRIGGER_RETRY,
@@ -959,10 +964,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       val skippedCount =
         docs.count { it.id !in indexed && it.id !in unavailable && it.id in skipped }
       LibraryCounts(
-        indexedCount = indexedCount + skippedCount,
+        indexedCount = indexedCount,
         unavailableCount =
           assets.count { it.id !in indexed && it.id in unavailable } +
-            docs.count { it.id !in indexed && it.id in unavailable },
+            docs.count { it.id !in indexed && it.id in unavailable } +
+            skippedCount,
         libraryTotal = assets.size + docs.size,
       )
     }

@@ -208,6 +208,11 @@ class DocumentTextExtractor(
       }
     }
 
+    val requiredBytes =
+      (document.sizeBytes.takeIf { it > 0 } ?: (16L * 1024L * 1024L)).coerceAtMost(MAX_PDF_TEMP_BYTES)
+    if (cacheDir.usableSpace < requiredBytes + 32L * 1024L * 1024L) {
+      throw IOException("Not enough free storage to open the PDF")
+    }
     val temp = java.io.File.createTempFile("document-", ".pdf", cacheDir)
     var descriptor: android.os.ParcelFileDescriptor? = null
     try {
@@ -328,10 +333,15 @@ class DocumentTextExtractor(
       } finally {
         zip.close()
       }
-    if (normalizeText(result.text).isNotBlank()) {
+    val normalized = normalizeText(result.text)
+    if (normalized.length >= MIN_PDF_TEXT_CHARS) {
       return textExtraction(document, result, pageCount = null)
     }
-    return extractDocxImages(document)
+    return try {
+      extractDocxImages(document)
+    } catch (e: Exception) {
+      if (normalized.isNotBlank()) textExtraction(document, result, pageCount = null) else throw e
+    }
   }
 
   private fun extractDocxImages(document: DocumentAsset): DocumentExtraction {
@@ -347,9 +357,11 @@ class DocumentTextExtractor(
           if (ext in DOCX_MEDIA_EXTENSIONS) {
             totalMediaImages++
             if (imageParts.size < MAX_DOCX_IMAGES) {
-              runCatching {
+              try {
                 val raw = LimitedInputStream(zip, MAX_XML_BYTES).readBytes()
                 decodeDocxImage(raw)?.let { imageParts += EmbedPart.Image(it) }
+              } catch (e: Exception) {
+                Log.w(TAG, "Skipped DOCX image $name: ${e.message}")
               }
             }
           }
@@ -384,14 +396,18 @@ class DocumentTextExtractor(
     while (srcW / sampleSize > maxDim * 2 || srcH / sampleSize > maxDim * 2) {
       sampleSize *= 2
     }
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val decodeOpts =
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+      }
     val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
     try {
       val longest = maxOf(decoded.width, decoded.height).toFloat().coerceAtLeast(1f)
       val scale = minOf(1f, MAX_PAGE_DIMENSION / longest)
       val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
       val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
-      val outBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+      val outBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
       try {
         outBitmap.eraseColor(Color.WHITE)
         val canvas = Canvas(outBitmap)
@@ -611,7 +627,7 @@ class DocumentTextExtractor(
       input.close()
     }
     val accumulator = TextAccumulator(MAX_DOCUMENT_TEXT_CHARS)
-    accumulator.append(decodeText(bytes))
+    accumulator.append(decodeTextBytes(bytes, hitLimit))
     if (hitLimit) accumulator.truncated = true
     return textExtraction(
       document,
@@ -626,31 +642,7 @@ class DocumentTextExtractor(
    * Treating everything as UTF-8 turned common UTF-16 or legacy `.txt` files into NUL-spaced
    * gibberish instead of searchable text.
    */
-  private fun decodeText(bytes: ByteArray): String {
-    if (bytes.size >= 3 &&
-      bytes[0] == 0xEF.toByte() &&
-      bytes[1] == 0xBB.toByte() &&
-      bytes[2] == 0xBF.toByte()
-    ) {
-      return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
-    }
-    if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
-      return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
-    }
-    if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
-      return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
-    }
-    return try {
-      Charsets.UTF_8
-        .newDecoder()
-        .onMalformedInput(CodingErrorAction.REPORT)
-        .onUnmappableCharacter(CodingErrorAction.REPORT)
-        .decode(ByteBuffer.wrap(bytes))
-        .toString()
-    } catch (e: CharacterCodingException) {
-      String(bytes, Charset.forName("windows-1252"))
-    }
-  }
+  private fun decodeText(bytes: ByteArray): String = decodeTextBytes(bytes, truncated = false)
 
   private fun readAtMost(input: InputStream, limit: Long): Pair<ByteArray, Boolean> {
     val output = ByteArrayOutputStream()
@@ -809,6 +801,41 @@ class DocumentTextExtractor(
 }
 
 /** Reads at most [maxBytes] from a decompressed ZIP entry. */
+internal fun decodeTextBytes(bytes: ByteArray, truncated: Boolean = false): String {
+  if (bytes.size >= 3 &&
+    bytes[0] == 0xEF.toByte() &&
+    bytes[1] == 0xBB.toByte() &&
+    bytes[2] == 0xBF.toByte()
+  ) {
+    return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+  }
+  if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+    return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+  }
+  if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+    return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+  }
+  val decoder =
+    Charsets.UTF_8
+      .newDecoder()
+      .onMalformedInput(CodingErrorAction.REPORT)
+      .onUnmappableCharacter(CodingErrorAction.REPORT)
+  return try {
+    if (!truncated) {
+      decoder.decode(ByteBuffer.wrap(bytes)).toString()
+    } else {
+      val inBuf = ByteBuffer.wrap(bytes)
+      val outBuf = java.nio.CharBuffer.allocate(bytes.size)
+      val result = decoder.decode(inBuf, outBuf, false)
+      if (result.isError) result.throwException()
+      outBuf.flip()
+      outBuf.toString()
+    }
+  } catch (e: CharacterCodingException) {
+    String(bytes, Charset.forName("windows-1252"))
+  }
+}
+
 private class LimitedInputStream(input: InputStream, private val maxBytes: Long) :
   FilterInputStream(input) {
   private var remaining = maxBytes

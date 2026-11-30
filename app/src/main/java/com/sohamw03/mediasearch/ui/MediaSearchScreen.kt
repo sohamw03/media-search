@@ -1501,7 +1501,14 @@ private fun MediaSearchHomeContent(
       // Only items that are still unindexed are listed, so the list shrinks again after a
       // successful retry or after hiding one of them.
       val failures =
-        remember(allAssets, allDocuments, indexedIds, unavailableIds, unavailableReasons) {
+        remember(
+          allAssets,
+          allDocuments,
+          indexedIds,
+          unavailableIds,
+          unavailableReasons,
+          skippedDocumentIds,
+        ) {
           buildList {
             allAssets
               .filter { it.id !in indexedIds && it.id in unavailableIds }
@@ -1517,13 +1524,17 @@ private fun MediaSearchHomeContent(
                 )
               }
             allDocuments
-              .filter { it.id !in indexedIds && it.id in unavailableIds }
+              .filter {
+                it.id !in indexedIds && (it.id in unavailableIds || it.id in skippedDocumentIds)
+              }
               .forEach { document ->
                 add(
                   UnavailableItem(
                     id = document.id,
                     name = document.displayName.ifBlank { "Item ${document.id}" },
-                    reason = unavailableReasons[document.id],
+                    reason =
+                      unavailableReasons[document.id]
+                        ?: if (document.id in skippedDocumentIds) "Password-protected or skipped" else null,
                     location = document.uri.path ?: document.uri.toString(),
                     document = document,
                   )
