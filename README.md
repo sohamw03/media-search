@@ -10,6 +10,10 @@ This app was initially extracted and adapted from the **Smart Album** feature of
 [Google AI Edge Gallery](https://github.com/google-ai-edge/gallery) (Apache License 2.0). Reused
 files retain their original license headers.
 
+## Demo
+
+<p><img src="docs/demo.webp" alt="Offline semantic search demo in Airplane Mode" width="280" /></p>
+
 ## Screenshots
 
 | Library | Semantic Search | File Preview | Media Sources |
