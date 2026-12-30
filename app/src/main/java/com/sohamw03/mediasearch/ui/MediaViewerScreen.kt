@@ -74,7 +74,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -124,6 +123,7 @@ fun MediaViewerScreen(
   photoLibraryService: PhotoLibraryService,
   onDismiss: () -> Unit,
   onFindSimilar: ((PhotoAsset) -> Unit)? = null,
+  onCurrentAssetChanged: ((String) -> Unit)? = null,
   loadEmbedding: (suspend (String) -> SemanticRetrievalResult?)? = null,
 ) {
   if (assets.isEmpty()) return
@@ -141,6 +141,9 @@ fun MediaViewerScreen(
   var chromeVisible by remember { mutableStateOf(true) }
   var infoRecordId by remember { mutableStateOf<String?>(null) }
   val currentAsset = assets.getOrNull(pagerState.currentPage)
+  LaunchedEffect(currentAsset?.id) {
+    currentAsset?.id?.let { onCurrentAssetChanged?.invoke(it) }
+  }
 
   // While the overlay fades out, replace the pager/player with a plain image. It has no pointer
   // input, so the grid underneath becomes usable immediately instead of waiting for the fade.

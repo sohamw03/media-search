@@ -11,15 +11,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,14 +33,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.filled.DataObject
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -51,35 +51,28 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentKind
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
@@ -87,16 +80,52 @@ import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 private val DESATURATED_COLOR_FILTER =
   ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
 
-private val TILE_CORNER = RoundedCornerShape(8.dp)
+private val FROSTED_PILL_COLOR = Color(0xC2111318)
 
 private val TILE_SCRIM =
-  Brush.verticalGradient(0.55f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.65f))
+  Brush.verticalGradient(0.68f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.42f))
+
+private val CAMERA_RESULT_SCRIM =
+  Brush.verticalGradient(0.45f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.8f))
+
+private val PRESS_SCALE_SPEC = spring<Float>(stiffness = Spring.StiffnessHigh)
+
+private val SOLO_ROW_SHAPE = RoundedCornerShape(20.dp)
+private val FIRST_ROW_SHAPE = RoundedCornerShape(22.dp, 22.dp, 6.dp, 6.dp)
+private val MIDDLE_ROW_SHAPE = RoundedCornerShape(6.dp)
+private val LAST_ROW_SHAPE = RoundedCornerShape(6.dp, 6.dp, 22.dp, 22.dp)
+private val FILE_THUMB_SHAPE = RoundedCornerShape(12.dp)
+
+enum class GroupedRowPosition { Solo, First, Middle, Last }
+
+internal fun groupedRowPosition(index: Int, count: Int): GroupedRowPosition =
+  when {
+    count <= 1 -> GroupedRowPosition.Solo
+    index == 0 -> GroupedRowPosition.First
+    index == count - 1 -> GroupedRowPosition.Last
+    else -> GroupedRowPosition.Middle
+  }
+
+internal fun groupedRowShape(position: GroupedRowPosition): RoundedCornerShape =
+  when (position) {
+    GroupedRowPosition.Solo -> SOLO_ROW_SHAPE
+    GroupedRowPosition.First -> FIRST_ROW_SHAPE
+    GroupedRowPosition.Middle -> MIDDLE_ROW_SHAPE
+    GroupedRowPosition.Last -> LAST_ROW_SHAPE
+  }
+
+internal fun documentKindIcon(kind: DocumentKind) =
+  when (kind) {
+    DocumentKind.PDF -> Icons.Default.PictureAsPdf
+    DocumentKind.XLSX -> Icons.Default.TableChart
+    DocumentKind.JSON -> Icons.Default.DataObject
+    DocumentKind.DOCX, DocumentKind.TEXT, DocumentKind.MARKDOWN -> Icons.Default.Description
+  }
 
 internal fun formatDuration(durationMs: Long): String {
   val totalSeconds = durationMs / 1000
@@ -108,10 +137,45 @@ internal fun formatDuration(durationMs: Long): String {
 internal fun formatDate(dateTakenMs: Long): String =
   SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(Date(dateTakenMs))
 
-/**
- * Tiny corner badge for an item still waiting to be indexed. Dimming alone disappears on tiles
- * with no thumbnail (audio, documents), so the hourglass carries the pending state on its own.
- */
+@Composable
+private fun Modifier.pressScale(
+  interactionSource: MutableInteractionSource,
+  pressedScale: Float,
+): Modifier {
+  val isPressed by interactionSource.collectIsPressedAsState()
+  val scale =
+    animateFloatAsState(
+      targetValue = if (isPressed) pressedScale else 1f,
+      animationSpec = PRESS_SCALE_SPEC,
+      label = "pressScale",
+    )
+  return graphicsLayer {
+    val s = scale.value
+    scaleX = s
+    scaleY = s
+  }
+}
+
+@Composable
+private fun rememberAssetBitmap(
+  asset: PhotoAsset,
+  photoLibraryService: PhotoLibraryService,
+  targetDimension: Int = 256,
+): Bitmap? {
+  val cached =
+    remember(asset.id, targetDimension) {
+      photoLibraryService.getCachedBitmap(asset, targetDimension)
+    }
+  val bitmap by
+    produceState(initialValue = cached, key1 = asset.id, key2 = targetDimension) {
+      value = cached
+      if (value == null) {
+        value = photoLibraryService.loadBitmap(asset, targetDimension)
+      }
+    }
+  return bitmap
+}
+
 @Composable
 private fun PendingIndexBadge(modifier: Modifier = Modifier) {
   Surface(
@@ -130,7 +194,6 @@ private fun PendingIndexBadge(modifier: Modifier = Modifier) {
   }
 }
 
-/** A square grid tile for a library or search-result asset. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MediaGridTile(
@@ -142,48 +205,25 @@ fun MediaGridTile(
   modifier: Modifier = Modifier,
   similarity: Float? = null,
   isDimmed: Boolean = false,
+  cornerRadius: Dp = 14.dp,
+  aspectRatio: Float = 1f,
 ) {
-  val initialBitmap =
-    remember(asset.id) { photoLibraryService.getCachedBitmap(asset, targetDimension = 256) }
-  val bitmap by
-    produceState<Bitmap?>(initialValue = initialBitmap, key1 = asset.id) {
-      if (value == null) {
-        value = photoLibraryService.loadBitmap(asset, targetDimension = 256)
-      }
-    }
-
-  val interactionSource = rememberEagerInteractionSource()
-  val isPressed by interactionSource.collectIsPressedAsState()
-  val pressScale by
-    animateFloatAsState(
-      targetValue = if (isPressed) 0.975f else 1f,
-      animationSpec = spring(stiffness = Spring.StiffnessHigh),
-      label = "mediaTilePressScale",
-    )
+  val tileShape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+  val bitmap = rememberAssetBitmap(asset, photoLibraryService)
+  val interactionSource = remember { MutableInteractionSource() }
 
   Box(
     modifier =
       modifier
-        .aspectRatio(1f)
-        .graphicsLayer {
-          scaleX = pressScale
-          scaleY = pressScale
-        }
-        .clip(TILE_CORNER)
+        .aspectRatio(aspectRatio)
+        .pressScale(interactionSource, 0.975f)
+        .clip(tileShape)
         .then(
-          if (isSelected) {
-            Modifier.border(
-              width = 2.5.dp,
-              color = MaterialTheme.colorScheme.primary,
-              shape = TILE_CORNER,
-            )
-          } else {
-            Modifier
-          }
+          if (isSelected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, tileShape)
+          else Modifier
         )
-        .background(MaterialTheme.colorScheme.surfaceVariant)
+        .background(MaterialTheme.colorScheme.surfaceContainer)
         .semantics { selected = isSelected }
-        .eagerPress(interactionSource)
         .combinedClickable(
           interactionSource = interactionSource,
           indication = LocalIndication.current,
@@ -223,7 +263,6 @@ fun MediaGridTile(
       }
     }
 
-    // Fade out to black at the bottom of the photo.
     Box(modifier = Modifier.fillMaxSize().background(TILE_SCRIM))
 
     if (isDimmed) {
@@ -250,27 +289,31 @@ fun MediaGridTile(
 
     if (asset.isVideo || asset.isAudio) {
       Surface(
-        shape = RoundedCornerShape(4.dp),
-        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
-        modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
+        shape = CircleShape,
+        color = FROSTED_PILL_COLOR,
+        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
       ) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         ) {
           Icon(
             imageVector =
               if (asset.isVideo) Icons.Default.PlayArrow else Icons.Rounded.MusicNote,
             contentDescription = if (asset.isVideo) "Video" else "Audio",
             tint = Color.White,
-            modifier = Modifier.size(12.dp),
+            modifier = Modifier.size(11.dp),
           )
           val durationMs = asset.durationMs
           if (durationMs != null && durationMs > 0L) {
             Spacer(modifier = Modifier.width(2.dp))
             Text(
               text = formatDuration(durationMs),
-              style = MaterialTheme.typography.labelSmall,
+              style =
+                MaterialTheme.typography.labelSmall.copy(
+                  fontFeatureSettings = "tnum",
+                  fontWeight = FontWeight.SemiBold,
+                ),
               color = Color.White,
               fontSize = 10.sp,
             )
@@ -280,70 +323,134 @@ fun MediaGridTile(
     }
 
     if (similarity != null) {
-      Text(
-        text = String.format(Locale.US, "%.2f", similarity),
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Bold,
-        color = Color.White,
-        fontSize = 11.sp,
-        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 4.dp),
-      )
+      Surface(
+        shape = CircleShape,
+        color = FROSTED_PILL_COLOR,
+        modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+      ) {
+        Text(
+          text = String.format(Locale.US, "%.2f", similarity),
+          style =
+            MaterialTheme.typography.labelSmall.copy(
+              fontFeatureSettings = "tnum",
+              fontWeight = FontWeight.SemiBold,
+            ),
+          color = Color.White,
+          fontSize = 10.sp,
+          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+      }
     }
   }
 }
 
-/** A lazy, font-free document tile: type icon plus filename, never a thumbnail. */
+@Composable
+private fun RowScope.FileRowBody(
+  title: String,
+  subtitle: String,
+  icon: ImageVector,
+  asset: PhotoAsset? = null,
+  photoLibraryService: PhotoLibraryService? = null,
+  isSelected: Boolean = false,
+  isDimmed: Boolean = false,
+  trailing: @Composable () -> Unit = {},
+) {
+  val artwork =
+    if (asset != null && photoLibraryService != null) {
+      rememberAssetBitmap(asset, photoLibraryService)
+    } else {
+      null
+    }
+  Box(
+    modifier =
+      Modifier.size(36.dp)
+        .clip(FILE_THUMB_SHAPE)
+        .background(
+          if (isSelected) MaterialTheme.colorScheme.primary
+          else MaterialTheme.colorScheme.primaryContainer
+        )
+        .then(if (isDimmed && !isSelected) Modifier.alpha(0.65f) else Modifier),
+    contentAlignment = Alignment.Center,
+  ) {
+    if (!isSelected && artwork != null) {
+      val imageBitmap = remember(artwork) { artwork.asImageBitmap() }
+      Image(
+        bitmap = imageBitmap,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        colorFilter = if (isDimmed) DESATURATED_COLOR_FILTER else null,
+        modifier = Modifier.fillMaxSize(),
+      )
+    } else {
+      Icon(
+        imageVector = if (isSelected) Icons.Rounded.Check else icon,
+        contentDescription = null,
+        tint =
+          if (isSelected) MaterialTheme.colorScheme.onPrimary
+          else MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier = Modifier.size(18.dp),
+      )
+    }
+  }
+  Column(
+    modifier = Modifier.weight(1f).then(if (isDimmed) Modifier.alpha(0.65f) else Modifier),
+    verticalArrangement = Arrangement.spacedBy(1.dp),
+  ) {
+    Text(
+      text = title,
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurface,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+    if (subtitle.isNotBlank()) {
+      Text(
+        text = subtitle,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+  trailing()
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun DocumentGridTile(
-  document: DocumentAsset,
+fun GroupedFileRow(
+  title: String,
+  subtitle: String,
+  icon: ImageVector,
+  position: GroupedRowPosition,
+  isSelected: Boolean,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
+  asset: PhotoAsset? = null,
+  photoLibraryService: PhotoLibraryService? = null,
   similarity: Float? = null,
   isDimmed: Boolean = false,
-  isSelected: Boolean = false,
 ) {
-  val icon =
-    when (document.kind) {
-      DocumentKind.PDF -> Icons.Default.PictureAsPdf
-      DocumentKind.XLSX -> Icons.Default.TableChart
-      DocumentKind.DOCX,
-      DocumentKind.TEXT,
-      DocumentKind.MARKDOWN,
-      DocumentKind.JSON -> Icons.Default.Description
-    }
-  val interactionSource = rememberEagerInteractionSource()
-  val isPressed by interactionSource.collectIsPressedAsState()
-  val pressScale by
-    animateFloatAsState(
-      targetValue = if (isPressed) 0.975f else 1f,
-      animationSpec = spring(stiffness = Spring.StiffnessHigh),
-      label = "docTilePressScale",
-    )
-  Box(
+  val rowShape = groupedRowShape(position)
+  val interactionSource = remember { MutableInteractionSource() }
+
+  Row(
     modifier =
       modifier
-        .aspectRatio(1f)
-        .graphicsLayer {
-          scaleX = pressScale
-          scaleY = pressScale
-        }
-        .clip(TILE_CORNER)
+        .fillMaxWidth()
+        .pressScale(interactionSource, 0.985f)
+        .clip(rowShape)
         .then(
-          if (isSelected) {
-            Modifier.border(
-              width = 2.5.dp,
-              color = MaterialTheme.colorScheme.primary,
-              shape = TILE_CORNER,
-            )
-          } else {
-            Modifier
-          }
+          if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, rowShape)
+          else Modifier
         )
-        .background(MaterialTheme.colorScheme.surfaceVariant)
+        .background(
+          if (isSelected) MaterialTheme.colorScheme.surfaceContainerHigh
+          else MaterialTheme.colorScheme.surfaceContainer
+        )
         .semantics { selected = isSelected }
-        .eagerPress(interactionSource)
         .combinedClickable(
           interactionSource = interactionSource,
           indication = LocalIndication.current,
@@ -352,281 +459,123 @@ fun DocumentGridTile(
           onClick = onClick,
           onLongClick = onLongClick,
         )
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(11.dp),
   ) {
-    Column(
-      modifier =
-        Modifier.fillMaxSize()
-          .padding(horizontal = 8.dp, vertical = 10.dp)
-          .then(if (isDimmed) Modifier.alpha(0.6f) else Modifier),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.Center,
-    ) {
-      Icon(
-        imageVector = icon,
-        contentDescription = document.kind.label,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(38.dp),
-      )
-      Spacer(modifier = Modifier.height(6.dp))
-      Text(
-        text = document.displayName,
-        style = MaterialTheme.typography.labelMedium,
-        textAlign = TextAlign.Center,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-      )
-    }
-
-    if (isDimmed) {
-      PendingIndexBadge(modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
-    }
-
-    if (isSelected) {
-      Box(
-        modifier =
-          Modifier.align(Alignment.TopStart)
-            .padding(6.dp)
-            .size(20.dp)
-            .background(MaterialTheme.colorScheme.primary, shape = CircleShape),
-        contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Check,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.onPrimary,
-          modifier = Modifier.size(14.dp),
-        )
+    FileRowBody(title, subtitle, icon, asset, photoLibraryService, isSelected, isDimmed) {
+      if (isDimmed) PendingIndexBadge()
+      if (similarity != null) {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+          Text(
+            text = String.format(Locale.US, "%.2f", similarity),
+            style =
+              MaterialTheme.typography.labelSmall.copy(
+                fontFeatureSettings = "tnum",
+                fontWeight = FontWeight.SemiBold,
+              ),
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
       }
-    }
-
-    Surface(
-      shape = RoundedCornerShape(4.dp),
-      color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f),
-      modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
-    ) {
-      Text(
-        text = document.subtitle,
-        style = MaterialTheme.typography.labelSmall,
-        color = Color.White,
-        fontSize = 10.sp,
-        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-      )
-    }
-
-    if (similarity != null) {
-      Text(
-        text = String.format(Locale.US, "%.2f", similarity),
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Bold,
-        color = Color.White,
-        fontSize = 11.sp,
-        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 6.dp, bottom = 4.dp),
-      )
     }
   }
 }
 
-/**
- * Fullscreen image viewer with double-tap zoom, pinch zoom, pan, and swipe-down-to-dismiss.
- */
 @Composable
-fun ZoomableImageViewer(
-  asset: PhotoAsset,
-  photoLibraryService: PhotoLibraryService,
-  onDismiss: () -> Unit,
+fun DocumentEntryCard(
+  title: String,
+  subtitle: String,
+  onClick: () -> Unit,
   modifier: Modifier = Modifier,
+  hasPending: Boolean = false,
 ) {
-  val pageBitmap by
-    produceState<Bitmap?>(initialValue = null, key1 = asset.id) {
-      value = photoLibraryService.loadBitmap(asset, targetDimension = 1024)
-    }
-
-  var scale by remember(asset.id) { mutableFloatStateOf(1f) }
-  var offset by remember(asset.id) { mutableStateOf(Offset.Zero) }
-
-  Box(
+  Row(
     modifier =
       modifier
-        .fillMaxSize()
-        .background(Color.Black)
-        .clipToBounds()
-        .pointerInput(asset.id) {
-          detectTapGestures(
-            onDoubleTap = { tapOffset ->
-              if (scale > 1f) {
-                scale = 1f
-                offset = Offset.Zero
-              } else {
-                scale = 2.5f
-                val centerX = size.width / 2f
-                val centerY = size.height / 2f
-                offset =
-                  Offset(
-                    (centerX - tapOffset.x) * (2.5f - 1f),
-                    (centerY - tapOffset.y) * (2.5f - 1f),
-                  )
-              }
-            },
-            onTap = { onDismiss() },
-          )
-        }
-        .then(
-          if (scale > 1f) {
-            Modifier.pointerInput(asset.id) {
-              detectTransformGestures { _, pan, zoom, _ ->
-                val newScale = (scale * zoom).coerceIn(1f, 5f)
-                if (newScale > 1f) {
-                  val maxOffsetX = (size.width * (newScale - 1f)) / 2f
-                  val maxOffsetY = (size.height * (newScale - 1f)) / 2f
-                  val newOffset = offset + pan
-                  offset =
-                    Offset(
-                      x = newOffset.x.coerceIn(-maxOffsetX, maxOffsetX),
-                      y = newOffset.y.coerceIn(-maxOffsetY, maxOffsetY),
-                    )
-                } else {
-                  offset = Offset.Zero
-                }
-                scale = newScale
-              }
-            }
-          } else {
-            Modifier.pointerInput(asset.id) {
-              awaitEachGesture {
-                awaitFirstDown(requireUnconsumed = false)
-                var totalY = 0f
-                var totalX = 0f
-                var isVerticalSwipe = false
-
-                while (true) {
-                  val event = awaitPointerEvent()
-                  val change = event.changes.firstOrNull() ?: break
-                  if (!change.pressed) break
-
-                  val delta = change.positionChange()
-                  totalY += delta.y
-                  totalX += delta.x
-
-                  if (
-                    !isVerticalSwipe && totalY > 30f && abs(totalY) > abs(totalX) * 1.5f
-                  ) {
-                    isVerticalSwipe = true
-                  }
-
-                  if (isVerticalSwipe && totalY > 160f) {
-                    change.consume()
-                    onDismiss()
-                    break
-                  }
-                }
-              }
-            }
-          }
-        ),
-    contentAlignment = Alignment.Center,
+        .fillMaxWidth()
+        .clip(SOLO_ROW_SHAPE)
+        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .clickable(onClick = onClick)
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(11.dp),
   ) {
-    val bitmap = pageBitmap
-    if (bitmap != null) {
-      Image(
-        bitmap = bitmap.asImageBitmap(),
-        contentDescription = asset.displayName,
-        contentScale = ContentScale.Fit,
-        modifier =
-          Modifier.fillMaxSize()
-            .graphicsLayer(
-              scaleX = scale,
-              scaleY = scale,
-              translationX = offset.x,
-              translationY = offset.y,
-            ),
+    FileRowBody(title, subtitle, Icons.Default.FolderOpen) {
+      if (hasPending) PendingIndexBadge()
+      Icon(
+        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(20.dp),
       )
-    } else {
-      CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
     }
   }
 }
 
-/** Detail dialog for a tapped asset with actions to find similar photos or inspect vectors. */
 @Composable
-fun PhotoDetailDialog(
-  match: MatchedAssetResult,
-  photoLibraryService: PhotoLibraryService,
-  onDismiss: () -> Unit,
-  onFindSimilar: () -> Unit,
-  onShowVectorDetails: () -> Unit,
-  onOpenFullscreen: () -> Unit,
+internal fun GroupedSeeAllRow(
+  label: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
-  val asset = match.asset
-  val initialBitmap =
-    remember(asset.id) { photoLibraryService.getCachedBitmap(asset, targetDimension = 512) }
-  val bitmap by
-    produceState<Bitmap?>(initialValue = initialBitmap, key1 = asset.id) {
-      if (value == null) {
-        value = photoLibraryService.loadBitmap(asset, targetDimension = 512)
-      }
-    }
+  val interactionSource = remember { MutableInteractionSource() }
+  Row(
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .pressScale(interactionSource, 0.985f)
+        .clip(LAST_ROW_SHAPE)
+        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .clickable(
+          interactionSource = interactionSource,
+          indication = LocalIndication.current,
+          onClick = onClick,
+        )
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.Center,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelLarge,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.primary,
+    )
+    Spacer(modifier = Modifier.width(2.dp))
+    Icon(
+      imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.primary,
+      modifier = Modifier.size(16.dp),
+    )
+  }
+}
 
-  Dialog(onDismissRequest = onDismiss) {
-    Surface(shape = RoundedCornerShape(20.dp), tonalElevation = 4.dp) {
-      Column(modifier = Modifier.fillMaxWidth()) {
-        Box(
-          modifier =
-            Modifier.fillMaxWidth()
-              .height(300.dp)
-              .background(MaterialTheme.colorScheme.surfaceVariant)
-              .clickable { onOpenFullscreen() },
-          contentAlignment = Alignment.Center,
-        ) {
-          val bmp = bitmap
-          if (bmp != null) {
-            Image(
-              bitmap = bmp.asImageBitmap(),
-              contentDescription = asset.displayName,
-              contentScale = ContentScale.Fit,
-              modifier = Modifier.fillMaxSize(),
-            )
-          } else {
-            CircularProgressIndicator()
-          }
-        }
-
-        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-          Text(
-            text =
-              asset.displayName.ifBlank {
-                if (asset.isVideo) "Video" else if (asset.isAudio) "Audio" else "Photo"
-              },
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-          )
-          Spacer(modifier = Modifier.height(8.dp))
-          InfoRow(
-            "Type",
-            when {
-              asset.isVideo ->
-                "Video" + (asset.durationMs?.let { " · ${formatDuration(it)}" } ?: "")
-              asset.isAudio ->
-                "Audio" + (asset.durationMs?.let { " · ${formatDuration(it)}" } ?: "")
-              else -> "Photo"
-            },
-          )
-          InfoRow("Captured", formatDate(asset.dateTaken))
-          if (match.similarity != null) {
-            InfoRow("Similarity", String.format(Locale.US, "%.3f", match.similarity))
-          }
-          InfoRow("ID", asset.id)
-          Spacer(modifier = Modifier.height(10.dp))
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            TextButton(onClick = onShowVectorDetails) { Text("Vector details") }
-            Spacer(modifier = Modifier.width(4.dp))
-            Button(onClick = onFindSimilar) { Text("Find similar") }
-          }
-        }
-      }
+@Composable
+internal fun SplitSectionHeader(
+  title: String,
+  trailingLabel: String? = null,
+  modifier: Modifier = Modifier,
+) {
+  Row(
+    modifier = modifier.fillMaxWidth().padding(start = 2.dp, top = 8.dp, end = 2.dp, bottom = 2.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    Text(
+      text = title,
+      style = MaterialTheme.typography.labelLarge,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurface,
+    )
+    if (trailingLabel != null) {
+      Text(
+        text = trailingLabel,
+        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
     }
   }
 }
@@ -652,10 +601,6 @@ private sealed interface EmbeddingLoadState {
   data object Unavailable : EmbeddingLoadState
 }
 
-/**
- * Dialog showing raw information about a stored embedding: the media file path it belongs to,
- * dimensions, statistics, the first few components, and the stored metadata.
- */
 @Composable
 fun EmbeddingInfoDialog(
   recordId: String,
@@ -673,7 +618,7 @@ fun EmbeddingInfoDialog(
     }
 
   Dialog(onDismissRequest = onDismiss) {
-    Surface(shape = RoundedCornerShape(20.dp), tonalElevation = 4.dp) {
+    Surface(shape = SOLO_ROW_SHAPE, tonalElevation = 4.dp) {
       Column(
         modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(20.dp),
       ) {
@@ -717,8 +662,6 @@ fun EmbeddingInfoDialog(
         val stats = remember(vector) { computeVectorStats(vector) }
 
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-          // Everything in the sheet is selectable, so any value (record id, path, statistics,
-          // metadata) can be copied out without retyping it.
           SelectionContainer {
             Column {
               InfoRow("Record ID", record.id)
@@ -800,17 +743,15 @@ private fun computeVectorStats(vector: FloatArray): VectorStats {
     val d = (v - mean).toDouble()
     variance += d * d
   }
-  val std = sqrt(variance / vector.size)
   return VectorStats(
     norm = sqrt(sumSq).toFloat(),
     mean = mean,
-    std = std.toFloat(),
+    std = sqrt(variance / vector.size).toFloat(),
     min = minV,
     max = maxV,
   )
 }
 
-/** Small carousel tile used by the live camera search results strip. */
 @Composable
 fun CameraSearchResultTile(
   match: MatchedAssetResult,
@@ -818,45 +759,16 @@ fun CameraSearchResultTile(
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val initialBitmap =
-    remember(match.asset.id) {
-      photoLibraryService.getCachedBitmap(match.asset, targetDimension = 256)
-    }
-  val bitmap by
-    produceState<Bitmap?>(initialValue = initialBitmap, key1 = match.asset.id) {
-      // The strip reuses a tile's composition for the asset in that slot. Reset the previous
-      // asset's frame first; otherwise the thumbnail never changes when results reorder.
-      value = initialBitmap
-      if (value == null) {
-        value = photoLibraryService.loadBitmap(match.asset, targetDimension = 256)
-      }
-    }
-
-  // Same touch-down feedback as the library grids: eager press, a 0.975 scale and the same
-  // high-stiffness spring. The eager handler never consumes the drag, so the strip still scrolls.
-  val interactionSource = rememberEagerInteractionSource()
-  val isPressed by interactionSource.collectIsPressedAsState()
-  val pressScale by
-    animateFloatAsState(
-      targetValue = if (isPressed) 0.975f else 1f,
-      animationSpec = spring(stiffness = Spring.StiffnessHigh),
-      label = "cameraResultPressScale",
-    )
-  val tileShape = RoundedCornerShape(12.dp)
+  val bitmap = rememberAssetBitmap(match.asset, photoLibraryService)
+  val interactionSource = remember { MutableInteractionSource() }
 
   Surface(
-    shape = tileShape,
+    shape = FILE_THUMB_SHAPE,
     modifier =
       modifier
         .size(116.dp)
-        .graphicsLayer {
-          scaleX = pressScale
-          scaleY = pressScale
-        }
-        .eagerPress(interactionSource)
-        // Clip before clickable so the ripple follows the rounded thumbnail instead of the square
-        // layout bounds.
-        .clip(tileShape)
+        .pressScale(interactionSource, 0.975f)
+        .clip(FILE_THUMB_SHAPE)
         .clickable(
           interactionSource = interactionSource,
           indication = LocalIndication.current,
@@ -872,17 +784,7 @@ fun CameraSearchResultTile(
           modifier = Modifier.fillMaxSize(),
         )
       }
-      // Fade out to black the bottom of the photo.
-      Box(
-        modifier =
-          Modifier.fillMaxSize()
-            .background(
-              Brush.verticalGradient(
-                0.45f to Color.Transparent,
-                1.0f to Color.Black.copy(alpha = 0.8f),
-              )
-            )
-      )
+      Box(modifier = Modifier.fillMaxSize().background(CAMERA_RESULT_SCRIM))
       if (match.asset.isVideo || match.asset.isAudio) {
         Surface(
           shape = CircleShape,

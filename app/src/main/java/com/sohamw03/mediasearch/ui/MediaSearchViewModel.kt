@@ -755,37 +755,18 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
 
   val mediaTypeFilters: StateFlow<Set<MediaTypeFilter>> = _mediaTypeFilters.asStateFlow()
 
-  /**
-   * Tap on a filter: that type becomes the only active filter, like a radio button. "All" clears
-   * the selection.
-   */
   fun selectMediaTypeFilter(filter: MediaTypeFilter) {
-    applyMediaTypeFilters(
-      when (filter) {
-        MediaTypeFilter.All -> emptySet()
-        else -> setOf(filter)
-      }
-    )
+    setMediaTypeFilters(if (filter == MediaTypeFilter.All) emptySet() else setOf(filter))
   }
 
-  /**
-   * Long-press on a filter: add that type to the current selection. "All" is a reset rather than
-   * a type, so it has no combine behaviour.
-   */
+  fun setMediaTypeFilters(filters: Set<MediaTypeFilter>) {
+    val concrete = filters.filterTo(mutableSetOf()) { it != MediaTypeFilter.All }
+    applyMediaTypeFilters(if (concrete.size >= MediaTypeFilter.entries.size - 1) emptySet() else concrete)
+  }
+
   fun addMediaTypeFilter(filter: MediaTypeFilter) {
     if (filter == MediaTypeFilter.All) return
-    val current = _mediaTypeFilters.value
-    if (filter in current) return
-    val combined = current + filter
-    // Every concrete type is the same as "All"; collapse it so All stays the single source of
-    // truth instead of leaving four chips lit at once.
-    applyMediaTypeFilters(
-      if (combined.size == MediaTypeFilter.entries.count { it != MediaTypeFilter.All }) {
-        emptySet()
-      } else {
-        combined
-      }
-    )
+    setMediaTypeFilters(_mediaTypeFilters.value + filter)
   }
 
   private fun applyMediaTypeFilters(filters: Set<MediaTypeFilter>) {

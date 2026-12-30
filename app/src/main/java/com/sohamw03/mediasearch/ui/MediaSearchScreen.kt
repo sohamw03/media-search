@@ -21,6 +21,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -39,6 +40,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -71,9 +73,11 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -116,15 +120,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Scaffold
@@ -136,6 +140,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -167,8 +172,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -178,7 +185,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
@@ -217,10 +223,13 @@ import com.sohamw03.mediasearch.search.MAX_SEARCH_ATTACHMENTS
 import com.sohamw03.mediasearch.search.SearchAttachment
 import com.sohamw03.mediasearch.search.SearchAttachmentKind
 import com.sohamw03.mediasearch.search.SearchAttachmentPreviews
+import com.sohamw03.mediasearch.sources.PRIMARY_VOLUME_ID
+import com.sohamw03.mediasearch.sources.splitFolderKey
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
@@ -228,14 +237,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** How long the completed home-header status stays before fading away (it reappears when needed). */
 private const val HEADER_STATUS_LINGER_MS = 5_000L
-
-/**
- * How long the card keeps its last active state after the unique-work chain briefly loses its only
- * non-finished entry during a replacement. A real finish clears it after this grace.
- */
-private const val INDEXING_ACTIVE_GRACE_MS = 1_000L
 
 private const val QUERY_LABEL_MAX_CHARS = 24
 
@@ -275,6 +277,9 @@ enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
   Audio("Audio", Icons.Rounded.MusicNote),
   Documents("Documents", Icons.Default.Description);
 
+  val chipLabel: String
+    get() = if (this == Documents) "Docs" else label
+
   val emptyMessage: String
     get() =
       when (this) {
@@ -284,15 +289,6 @@ enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
         Audio -> "No audio files found."
         Documents -> "No documents found."
       }
-
-  fun matches(asset: PhotoAsset): Boolean =
-    when (this) {
-      All -> true
-      Photos -> !asset.isVideo && !asset.isAudio
-      Videos -> asset.isVideo
-      Audio -> asset.isAudio
-      Documents -> false
-    }
 
   fun matches(item: LibraryGridItem): Boolean =
     when (this) {
@@ -304,10 +300,6 @@ enum class MediaTypeFilter(val label: String, val icon: ImageVector) {
     }
 }
 
-/** True when any selected filter matches; an empty selection means "All". */
-private fun Set<MediaTypeFilter>.matches(asset: PhotoAsset): Boolean =
-  isEmpty() || any { it.matches(asset) }
-
 private fun Set<MediaTypeFilter>.matches(item: LibraryGridItem): Boolean =
   isEmpty() || any { it.matches(item) }
 
@@ -317,6 +309,58 @@ private fun Set<MediaTypeFilter>.emptyMessage(): String =
     isEmpty() -> "Nothing here yet."
     size == 1 -> first().emptyMessage
     else -> "No matching items in the selected types."
+  }
+
+private fun LibraryGridItem.isFileItem(): Boolean =
+  this is DocumentGridItem || (this is MediaGridItem && asset.isAudio)
+
+private fun homeCountLabel(count: Int, singular: String, plural: String = "${singular}s"): String =
+  if (count == 1) "1 $singular" else "$count $plural"
+
+private fun folderDisplayPath(folderKey: String?): String {
+  if (folderKey.isNullOrBlank()) return ""
+  val (volumeId, relative) = splitFolderKey(folderKey) ?: return ""
+  return when {
+    volumeId == PRIMARY_VOLUME_ID -> relative
+    relative.isBlank() -> volumeId
+    else -> "$volumeId:$relative"
+  }
+}
+
+private fun fileRowTitle(item: LibraryGridItem): String =
+  when (item) {
+    is DocumentGridItem -> item.document.displayName
+    is MediaGridItem -> item.asset.displayName
+  }
+
+private fun fileRowSubtitle(item: LibraryGridItem): String =
+  when (item) {
+    is DocumentGridItem -> {
+      val folder = folderDisplayPath(item.document.sourceUri)
+      if (folder.isBlank()) item.document.subtitle else "$folder · ${item.document.subtitle}"
+    }
+    is MediaGridItem -> {
+      val folder = folderDisplayPath(item.asset.folderKey)
+      val meta = item.asset.durationMs?.takeIf { it > 0L }?.let(::formatDuration) ?: "Audio"
+      if (folder.isBlank()) meta else "$folder · $meta"
+    }
+  }
+
+private fun fileRowIcon(item: LibraryGridItem): ImageVector =
+  when (item) {
+    is DocumentGridItem -> documentKindIcon(item.document.kind)
+    is MediaGridItem -> Icons.Rounded.MusicNote
+  }
+
+private fun List<LibraryGridItem>.fileGroupTitle(): String =
+  if (all { it is DocumentGridItem }) "Documents"
+  else if (none { it is DocumentGridItem }) "Audio"
+  else "Documents & Audio"
+
+private fun List<LibraryGridItem>.fileFilters(): Set<MediaTypeFilter> =
+  buildSet {
+    if (this@fileFilters.any { it is DocumentGridItem }) add(MediaTypeFilter.Documents)
+    if (this@fileFilters.any { it is MediaGridItem && it.asset.isAudio }) add(MediaTypeFilter.Audio)
   }
 
 /**
@@ -332,57 +376,332 @@ private fun MediaTypeFilterRow(
   modifier: Modifier = Modifier,
 ) {
   val haptics = LocalHapticFeedback.current
-  Row(
-    modifier = modifier.horizontalScroll(rememberScrollState()),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    MediaTypeFilter.entries.forEach { option ->
-      // "All" is the absence of a concrete filter; selecting every type collapses back to it.
-      val isSelected = if (option == MediaTypeFilter.All) selected.isEmpty() else option in selected
-      val interactionSource = remember { MutableInteractionSource() }
-      val combine = {
-        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        onAdd(option)
+  val scrollState = rememberScrollState()
+  LaunchedEffect(selected) {
+    val activeIndex =
+      if (selected.isEmpty()) 0 else MediaTypeFilter.entries.indexOf(selected.first())
+    val target =
+      when {
+        activeIndex <= 1 -> 0
+        activeIndex >= 3 -> scrollState.maxValue
+        else -> scrollState.maxValue / 2
       }
-      Box {
-        FilterChip(
-          selected = isSelected,
-          // The transparent overlay below owns both gestures because FilterChip has no
-          // long-click callback. The shared interaction source keeps the chip's ripple.
-          onClick = {},
-          label = { Text(option.label) },
-          leadingIcon = {
-            Icon(
-              imageVector = option.icon,
-              contentDescription = null,
-              modifier = Modifier.size(FilterChipDefaults.IconSize),
+    scrollState.animateScrollTo(target)
+  }
+  val fadeWidthPx = with(LocalDensity.current) { 24.dp.toPx() }
+  val startFade by
+    animateFloatAsState(
+      if (scrollState.canScrollBackward) 1f else 0f,
+      tween(150),
+      label = "filterStartFade",
+    )
+  val endFade by
+    animateFloatAsState(
+      if (scrollState.canScrollForward) 1f else 0f,
+      tween(150),
+      label = "filterEndFade",
+    )
+  Box(
+    modifier =
+      modifier.fillMaxWidth()
+        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithContent {
+          drawContent()
+          if ((startFade > 0f || endFade > 0f) && size.width > 0f) {
+            val startStop = (fadeWidthPx / size.width).coerceIn(0f, 0.2f)
+            val endStop = (1f - fadeWidthPx / size.width).coerceIn(0.8f, 1f)
+            drawRect(
+              brush =
+                Brush.horizontalGradient(
+                  colorStops =
+                    arrayOf(
+                      0f to Color.Black.copy(alpha = 1f - startFade),
+                      startStop to Color.Black,
+                      endStop to Color.Black,
+                      1f to Color.Black.copy(alpha = 1f - endFade),
+                    ),
+                  startX = 0f,
+                  endX = size.width,
+                ),
+              blendMode = BlendMode.DstIn,
             )
-          },
-          interactionSource = interactionSource,
-          // The overlay owns accessibility too, so the chip's dummy click isn't announced.
-          modifier = Modifier.clearAndSetSemantics {},
-        )
-        Box(
+          }
+        }
+  ) {
+    CompositionLocalProvider(LocalOverscrollFactory provides null) {
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+      MediaTypeFilter.entries.forEach { option ->
+        val isSelected =
+          if (option == MediaTypeFilter.All) selected.isEmpty() else option in selected
+        val containerColor by
+          animateColorAsState(
+            if (isSelected) MaterialTheme.colorScheme.primaryContainer
+            else MaterialTheme.colorScheme.surfaceContainerLow,
+            tween(150),
+            label = "filterChipBg",
+          )
+        val contentColor by
+          animateColorAsState(
+            if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            tween(150),
+            label = "filterChipFg",
+          )
+        val interactionSource = remember { MutableInteractionSource() }
+        Surface(
+          shape = CircleShape,
+          color = containerColor,
+          contentColor = contentColor,
+          border =
+            if (isSelected) null
+            else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
           modifier =
-            Modifier.matchParentSize()
+            Modifier.height(34.dp)
+              .clip(CircleShape)
               .combinedClickable(
                 interactionSource = interactionSource,
-                indication = null,
+                indication = ripple(),
                 role = if (option == MediaTypeFilter.All) Role.Button else Role.Checkbox,
                 onClickLabel = "Show only ${option.label}",
                 onLongClickLabel =
                   if (option == MediaTypeFilter.All) null else "Add ${option.label}",
-                onLongClick = if (option == MediaTypeFilter.All) null else combine,
+                onLongClick =
+                  if (option == MediaTypeFilter.All) {
+                    null
+                  } else {
+                    {
+                      haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                      onAdd(option)
+                    }
+                  },
                 onClick = { onSelect(option) },
               )
               .semantics {
                 contentDescription = option.label
                 this.selected = isSelected
-              }
-        )
+              },
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(start = 10.dp, end = 12.dp),
+          ) {
+            Icon(
+              imageVector = option.icon,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = option.chipLabel,
+              style = MaterialTheme.typography.labelLarge,
+              maxLines = 1,
+            )
+          }
+        }
       }
     }
+    }
+  }
+}
+
+private fun LazyGridScope.sectionHeader(
+  key: String,
+  title: String,
+  trailing: String? = null,
+) {
+  item(key = key, span = { GridItemSpan(maxLineSpan) }) {
+    SplitSectionHeader(title, trailing)
+  }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+private val NO_BOUNCE_DRAWER_MOTION: MotionScheme =
+  object : MotionScheme by MotionScheme.standard() {
+    override fun <T> defaultSpatialSpec(): FiniteAnimationSpec<T> =
+      spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 700f)
+
+    override fun <T> fastSpatialSpec(): FiniteAnimationSpec<T> =
+      spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 1400f)
+
+    override fun <T> slowSpatialSpec(): FiniteAnimationSpec<T> =
+      spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 300f)
+  }
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun WithMotionScheme(motionScheme: MotionScheme, content: @Composable () -> Unit) =
+  MaterialExpressiveTheme(
+    colorScheme = MaterialTheme.colorScheme,
+    shapes = MaterialTheme.shapes,
+    typography = MaterialTheme.typography,
+    motionScheme = motionScheme,
+    content = content,
+  )
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun NoBounceMotionDrawer(
+  drawerState: androidx.compose.material3.DrawerState,
+  gesturesEnabled: Boolean,
+  drawerContent: @Composable () -> Unit,
+  content: @Composable () -> Unit,
+) {
+  val appMotionScheme = MaterialTheme.motionScheme
+  WithMotionScheme(NO_BOUNCE_DRAWER_MOTION) {
+    ModalNavigationDrawer(
+      drawerState = drawerState,
+      gesturesEnabled = gesturesEnabled,
+      drawerContent = { WithMotionScheme(appMotionScheme, drawerContent) },
+    ) {
+      WithMotionScheme(appMotionScheme, content)
+    }
+  }
+}
+
+private fun stepMediaTypeFilter(current: Set<MediaTypeFilter>, delta: Int): MediaTypeFilter {
+  val entries = MediaTypeFilter.entries
+  val currentIndex =
+    if (current.isEmpty()) 0 else entries.indexOf(current.first()).coerceAtLeast(0)
+  return entries[(currentIndex + delta).coerceIn(0, entries.lastIndex)]
+}
+
+@Composable
+private fun Modifier.filterSwipeSwitch(
+  enabled: Boolean,
+  canStepRight: Boolean,
+  onStep: (Int) -> Unit,
+): Modifier {
+  val latestOnStep by rememberUpdatedState(onStep)
+  val latestCanStepRight by rememberUpdatedState(canStepRight)
+  return if (!enabled) {
+    this
+  } else {
+    pointerInput(Unit) {
+      val slop = viewConfiguration.touchSlop
+      val thresholdPx = 64.dp.toPx()
+      val edgeGuardPx = 28.dp.toPx()
+      awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+        if (down.position.x < edgeGuardPx || down.position.x > size.width - edgeGuardPx) {
+          return@awaitEachGesture
+        }
+        val start = down.position
+        var last = start
+        var multiTouch = false
+        var lockedHorizontal = false
+        while (true) {
+          val event = awaitPointerEvent(PointerEventPass.Main)
+          if (event.changes.size > 1) multiTouch = true
+          val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+          last = change.position
+          val dx = last.x - start.x
+          val dy = last.y - start.y
+          if (!lockedHorizontal && !multiTouch) {
+            if (abs(dy) >= slop && abs(dy) > abs(dx) * 1.2f) return@awaitEachGesture
+            if (abs(dx) >= slop && abs(dx) > abs(dy) * 1.4f) {
+              if (dx > 0f && !latestCanStepRight) return@awaitEachGesture
+              lockedHorizontal = true
+            }
+          }
+          if (lockedHorizontal) change.consume()
+          if (!change.pressed) break
+        }
+        if (multiTouch || !lockedHorizontal) return@awaitEachGesture
+        val dx = last.x - start.x
+        val dy = last.y - start.y
+        if (abs(dx) >= thresholdPx && abs(dx) > abs(dy) * 1.4f) {
+          latestOnStep(if (dx < 0f) 1 else -1)
+        }
+      }
+    }
+  }
+}
+
+private fun LazyGridScope.groupedFileItems(
+  items: List<LibraryGridItem>,
+  viewModel: MediaSearchViewModel,
+  selectedIds: Set<String>,
+  isSelectionMode: Boolean,
+  openItem: (LibraryGridItem) -> Unit,
+  enterSelection: (String) -> Unit,
+  showSimilarity: Boolean,
+  footerLabel: String? = null,
+  onFooterClick: (() -> Unit)? = null,
+  dimCheck: (String) -> Boolean = { false },
+) {
+  val hasFooter = footerLabel != null && onFooterClick != null
+  val totalCount = if (hasFooter) items.size + 1 else items.size
+  itemsIndexed(
+    items = items,
+    key = { _, item -> item.id },
+    span = { _, _ -> GridItemSpan(maxLineSpan) },
+    contentType = { _, item -> if (item is MediaGridItem) 4 else 2 },
+  ) { index, item ->
+    val audioAsset = (item as? MediaGridItem)?.asset
+    GroupedFileRow(
+      title = fileRowTitle(item),
+      subtitle = fileRowSubtitle(item),
+      icon = fileRowIcon(item),
+      position = groupedRowPosition(index, totalCount),
+      isSelected = item.id in selectedIds,
+      asset = audioAsset,
+      photoLibraryService = if (audioAsset != null) viewModel.photoLibraryService else null,
+      similarity = if (showSimilarity) item.similarity else null,
+      isDimmed = dimCheck(item.id),
+      modifier = Modifier.trackTileBounds(item.id, if (totalCount <= 1) 20.dp else 14.dp),
+      onClick = { if (isSelectionMode) viewModel.toggleItemSelection(item.id) else openItem(item) },
+      onLongClick = { enterSelection(item.id) },
+    )
+  }
+  if (footerLabel != null && onFooterClick != null) {
+    item(key = "footer:search_files_more", span = { GridItemSpan(maxLineSpan) }) {
+      GroupedSeeAllRow(label = footerLabel, onClick = onFooterClick)
+    }
+  }
+}
+
+private fun LazyGridScope.mediaGridItems(
+  items: List<LibraryGridItem>,
+  viewModel: MediaSearchViewModel,
+  selectedIds: Set<String>,
+  isSelectionMode: Boolean,
+  openItem: (LibraryGridItem) -> Unit,
+  enterSelection: (String) -> Unit,
+  heroCount: Int = 0,
+  totalSpans: Int = 0,
+  showSimilarity: Boolean = false,
+  dimCheck: (String) -> Boolean = { false },
+) {
+  itemsIndexed(
+    items = items,
+    key = { _, item -> item.id },
+    span = { idx, _ -> GridItemSpan(if (idx < heroCount) totalSpans / 2 else 2) },
+    contentType = { idx, _ -> if (idx < heroCount) 3 else 0 },
+  ) { idx, item ->
+    val media = item as MediaGridItem
+    val isHero = idx < heroCount
+    val cornerRadius = if (isHero) 20.dp else 14.dp
+    MediaGridTile(
+      asset = media.asset,
+      photoLibraryService = viewModel.photoLibraryService,
+      isSelected = media.asset.id in selectedIds,
+      similarity = if (showSimilarity) media.similarity else null,
+      isDimmed = dimCheck(media.asset.id),
+      cornerRadius = cornerRadius,
+      aspectRatio = if (isHero) 1.08f else 1f,
+      modifier = Modifier.padding(vertical = 1.dp).trackTileBounds(media.asset.id, cornerRadius),
+      onClick = {
+        if (isSelectionMode) viewModel.toggleItemSelection(media.asset.id) else openItem(media)
+      },
+      onLongClick = { enterSelection(media.asset.id) },
+    )
   }
 }
 
@@ -577,11 +896,34 @@ private fun MediaSearchHomeContent(
   val gridBottomPadding =
     with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
 
+  val tileBounds = remember { TileBoundsRegistry() }
+  var viewerOrigin by remember { mutableStateOf<TileOrigin?>(null) }
+  var previewOrigin by remember { mutableStateOf<TileOrigin?>(null) }
+
   var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
 
   // Latched separately from viewerAssetId so the viewer keeps rendering its photo while it
   // animates out, and predictive-back peeks stay stable.
   var viewerContentId by rememberSaveable { mutableStateOf<String?>(null) }
+
+  val openItem: (LibraryGridItem) -> Unit = { item ->
+    focusManager.clearFocus()
+    when (item) {
+      is MediaGridItem -> {
+        viewerOrigin = tileBounds.originFor(item.asset.id)
+        viewerContentId = item.asset.id
+        viewerAssetId = item.asset.id
+      }
+      is DocumentGridItem -> {
+        previewOrigin = tileBounds.originFor(item.document.id)
+        viewModel.openDocument(item.document)
+      }
+    }
+  }
+  val enterSelection: (String) -> Unit = { id ->
+    focusManager.clearFocus()
+    viewModel.enterSelectionMode(id)
+  }
   // Text previews keep their last content latched so the overlay can fade out after the
   // ViewModel drops the state.
   var latchedPreview by remember { mutableStateOf<TextPreviewState?>(null) }
@@ -843,10 +1185,6 @@ private fun MediaSearchHomeContent(
     remember(libraryItems, selectedFilters) {
       libraryItems.filter { selectedFilters.matches(it) }
     }
-  // Slide-select needs the full ordered id list, not just the visible tiles: auto-scrolling moves
-  // tiles off-screen and the run must keep covering them.
-  val visibleResultKeys = remember(visibleResults) { visibleResults.orEmpty().map { it.id } }
-  val visibleItemKeys = remember(visibleItems) { visibleItems.map { it.id } }
   val viewerAssets =
     remember(currentResults, visibleResults, visibleItems) {
       val source = if (currentResults != null) visibleResults.orEmpty() else visibleItems
@@ -864,8 +1202,9 @@ private fun MediaSearchHomeContent(
       (allDocuments + searchDocuments).filter { it.id in selectedIds }.distinctBy { it.id }
     }
 
-  ModalNavigationDrawer(
-    drawerState = drawerState,
+  CompositionLocalProvider(LocalTileBoundsRegistry provides tileBounds) {
+    NoBounceMotionDrawer(
+      drawerState = drawerState,
     // Never steal the edge swipe while a fullscreen viewer, a management page, or slide-select
     // owns the screen. Dragging vertically in a page opened from the drawer used to arm the drawer
     // instead of scrolling its list, so pages also turn the gesture off entirely.
@@ -993,6 +1332,7 @@ private fun MediaSearchHomeContent(
         WindowInsets.systemBars.union(WindowInsets.displayCutout).union(WindowInsets.ime),
       topBar = {
         TopAppBar(
+          expandedHeight = 52.dp,
           navigationIcon = {
             IconButton(onClick = { drawerScope.launch { drawerState.open() } }) {
               Icon(Icons.Default.Menu, contentDescription = "Open navigation menu")
@@ -1051,11 +1391,25 @@ private fun MediaSearchHomeContent(
               selected = selectedFilters,
               onSelect = viewModel::selectMediaTypeFilter,
               onAdd = viewModel::addMediaTypeFilter,
-              modifier = Modifier.padding(horizontal = 12.dp),
             )
           }
 
-        when {
+        Column(
+          modifier =
+            Modifier.weight(1f)
+              .fillMaxWidth()
+              .filterSwipeSwitch(
+                enabled = canReadMedia && !isSelectionMode,
+                canStepRight = selectedFilters.isNotEmpty(),
+                onStep = { delta ->
+                  val next = stepMediaTypeFilter(selectedFilters, delta)
+                  if (selectedFilters.isNotEmpty() || next != MediaTypeFilter.All) {
+                    viewModel.selectMediaTypeFilter(next)
+                  }
+                },
+              )
+        ) {
+          when {
           !canReadMedia -> PermissionRequestContent(onOpenSettings = requestAccess)
 
           searchState is SearchUiState.Loading -> {
@@ -1116,7 +1470,7 @@ private fun MediaSearchHomeContent(
                 }
               }
             Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+              modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
@@ -1145,7 +1499,7 @@ private fun MediaSearchHomeContent(
                 modifier =
                   Modifier.clip(RoundedCornerShape(50))
                     .clickable(onClick = viewModel::clearSearch)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
               )
             }
 
@@ -1161,77 +1515,87 @@ private fun MediaSearchHomeContent(
                 )
               }
             } else {
-              LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Adaptive(minSize = 108.dp),
-                contentPadding = PaddingValues(start = 6.dp, top = 2.dp, end = 6.dp, bottom = gridBottomPadding),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier =
-                  Modifier.fillMaxSize()
-                    .minusculeScrollbar(gridState)
-                    .gridSlideSelect(
+              val (fileResults, visualResults) =
+                remember(shownResults) { shownResults.partition { it.isFileItem() } }
+              BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val baseCols = (maxWidth / 114.dp).toInt().coerceAtLeast(3)
+                val totalSpans = baseCols * 2
+                val isSplit = visualResults.isNotEmpty() && fileResults.isNotEmpty()
+                val fileFirst = isSplit && shownResults.first().isFileItem()
+                val heroCount = if (visualResults.size >= 2) 2 else 0
+                val topVisualLimit =
+                  if (isSplit && !fileFirst) heroCount + baseCols else visualResults.size
+                val topVisuals =
+                  remember(visualResults, topVisualLimit) { visualResults.take(topVisualLimit) }
+                val moreVisuals =
+                  remember(visualResults, topVisualLimit) { visualResults.drop(topVisualLimit) }
+                val shownFiles =
+                  remember(fileResults, isSplit) {
+                    if (isSplit) fileResults.take(3) else fileResults
+                  }
+                val orderedSearchKeys =
+                  remember(isSplit, fileFirst, topVisuals, shownFiles, moreVisuals) {
+                    buildList {
+                      if (isSplit && fileFirst) shownFiles.forEach { add(it.id) }
+                      topVisuals.forEach { add(it.id) }
+                      if (!(isSplit && fileFirst)) shownFiles.forEach { add(it.id) }
+                      moreVisuals.forEach { add(it.id) }
+                    }
+                  }
+                val fileFooterLabel =
+                  if (isSplit && fileResults.size > shownFiles.size) "See all ${fileResults.size}"
+                  else null
+                val openAllFiles = { viewModel.setMediaTypeFilters(fileResults.fileFilters()) }
+                LazyVerticalGrid(
+                  state = gridState,
+                  columns = GridCells.Fixed(totalSpans),
+                  contentPadding =
+                    PaddingValues(start = 12.dp, top = 2.dp, end = 12.dp, bottom = gridBottomPadding),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalArrangement = Arrangement.spacedBy(4.dp),
+                  modifier =
+                    Modifier.fillMaxSize().minusculeScrollbar(gridState).gridSlideSelect(
                       gridState = gridState,
                       selectionMode = isSelectionMode,
                       selectedIds = selectedIds,
-                      itemKeys = visibleResultKeys,
+                      itemKeys = orderedSearchKeys,
                       onSetSelected = viewModel::setItemsSelected,
                     ),
-              ) {
-                items(
-                  shownResults,
-                  key = { it.id },
-                  contentType = { if (it is DocumentGridItem) 1 else 0 },
-                ) { item ->
-                  when (item) {
-                    is MediaGridItem -> {
-                      val asset = item.asset
-                      MediaGridTile(
-                        asset = asset,
-                        photoLibraryService = viewModel.photoLibraryService,
-                        isSelected = asset.id in selectedIds,
-                        similarity = item.similarity,
-                        onClick = {
-                          if (isSelectionMode) {
-                            viewModel.toggleItemSelection(asset.id)
-                          } else {
-                            focusManager.clearFocus()
-                            viewerContentId = asset.id
-                            viewerAssetId = asset.id
-                          }
-                        },
-                        onLongClick = {
-                          focusManager.clearFocus()
-                          viewModel.enterSelectionMode(asset.id)
-                        },
-                      )
+                ) {
+                  fun emitSearchFiles() =
+                    groupedFileItems(
+                      shownFiles, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                      showSimilarity = true,
+                      footerLabel = fileFooterLabel,
+                      onFooterClick = openAllFiles,
+                    )
+                  if (isSplit && fileFirst) emitSearchFiles()
+                  if (topVisuals.isNotEmpty()) {
+                    if (isSplit && fileFirst) {
+                      sectionHeader("header:search_visuals", "Photos & Video")
                     }
-                    is DocumentGridItem -> {
-                      val document = item.document
-                      DocumentGridTile(
-                        document = document,
-                        similarity = item.similarity,
-                        isSelected = document.id in selectedIds,
-                        onClick = {
-                          if (isSelectionMode) {
-                            viewModel.toggleItemSelection(document.id)
-                          } else {
-                            focusManager.clearFocus()
-                            viewModel.openDocument(document)
-                          }
-                        },
-                        onLongClick = {
-                          focusManager.clearFocus()
-                          viewModel.enterSelectionMode(document.id)
-                        },
-                      )
+                    mediaGridItems(
+                      topVisuals, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                      heroCount = heroCount, totalSpans = totalSpans, showSimilarity = true,
+                    )
+                  }
+                  if (shownFiles.isNotEmpty() && !(isSplit && fileFirst)) {
+                    if (isSplit) {
+                      sectionHeader("header:search_files", fileResults.fileGroupTitle())
                     }
+                    emitSearchFiles()
+                  }
+                  if (moreVisuals.isNotEmpty()) {
+                    sectionHeader("header:search_more_visuals", "More visual matches")
+                    mediaGridItems(
+                      moreVisuals, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                      showSimilarity = true,
+                    )
                   }
                 }
               }
             }
           }
-
           (isLoadingAssets || isLoadingDocuments) && libraryItems.isEmpty() -> {
             Box(
               modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
@@ -1266,82 +1630,93 @@ private fun MediaSearchHomeContent(
           }
 
           else -> {
-            LazyVerticalGrid(
-              state = gridState,
-              columns = GridCells.Adaptive(minSize = 108.dp),
-              contentPadding = PaddingValues(start = 6.dp, top = 2.dp, end = 6.dp, bottom = gridBottomPadding),
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
-              verticalArrangement = Arrangement.spacedBy(4.dp),
-              modifier =
-                Modifier.fillMaxSize()
-                  .minusculeScrollbar(gridState)
-                  .gridSlideSelect(
+            val (browseFiles, browseVisuals) =
+              remember(visibleItems) { visibleItems.partition { it.isFileItem() } }
+            val showBrowseEntryCard =
+              selectedFilters.isEmpty() && browseVisuals.isNotEmpty() && browseFiles.isNotEmpty()
+            val orderedBrowseKeys =
+              remember(showBrowseEntryCard, browseFiles, browseVisuals) {
+                if (showBrowseEntryCard) browseVisuals.map { it.id }
+                else browseFiles.map { it.id } + browseVisuals.map { it.id }
+              }
+            val dimCheck: (String) -> Boolean = { id ->
+              pendingCount > 0 && id !in indexedIds && id !in unavailableIds
+            }
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+              val baseCols = (maxWidth / 114.dp).toInt().coerceAtLeast(3)
+              val totalSpans = baseCols * 2
+              LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(totalSpans),
+                contentPadding =
+                  PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = gridBottomPadding),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier =
+                  Modifier.fillMaxSize().minusculeScrollbar(gridState).gridSlideSelect(
                     gridState = gridState,
                     selectionMode = isSelectionMode,
                     selectedIds = selectedIds,
-                    itemKeys = visibleItemKeys,
+                    itemKeys = orderedBrowseKeys,
                     onSetSelected = viewModel::setItemsSelected,
                   ),
-            ) {
-              items(
-                visibleItems,
-                key = { it.id },
-                contentType = { if (it is DocumentGridItem) 1 else 0 },
-              ) { item ->
-                when (item) {
-                  is MediaGridItem -> {
-                    val asset = item.asset
-                    MediaGridTile(
-                      asset = asset,
-                      photoLibraryService = viewModel.photoLibraryService,
-                      isSelected = asset.id in selectedIds,
-                      isDimmed =
-                        pendingCount > 0 && asset.id !in indexedIds && asset.id !in unavailableIds,
-                      onClick = {
-                        if (isSelectionMode) {
-                          viewModel.toggleItemSelection(asset.id)
-                        } else {
-                          focusManager.clearFocus()
-                          viewerContentId = asset.id
-                          viewerAssetId = asset.id
-                        }
-                      },
-                      onLongClick = {
-                        focusManager.clearFocus()
-                        viewModel.enterSelectionMode(asset.id)
-                      },
+              ) {
+                if (showBrowseEntryCard) {
+                  val docs = browseFiles.count { it is DocumentGridItem }
+                  val audio = browseFiles.size - docs
+                  item(key = "header:browse_files_entry", span = { GridItemSpan(maxLineSpan) }) {
+                    DocumentEntryCard(
+                      title =
+                        when {
+                          docs > 0 && audio > 0 ->
+                            "Documents & Audio · ${homeCountLabel(browseFiles.size, "file")}"
+                          docs > 0 -> "Documents · ${homeCountLabel(docs, "file")}"
+                          else -> "Audio · ${homeCountLabel(audio, "file")}"
+                        },
+                      subtitle =
+                        when {
+                          docs > 0 && audio > 0 -> "$docs documents · $audio audio"
+                          docs > 0 -> "PDF, Markdown, TXT, JSON"
+                          else -> "Indexed audio clips"
+                        },
+                      onClick = { viewModel.setMediaTypeFilters(browseFiles.fileFilters()) },
+                      hasPending = browseFiles.any { dimCheck(it.id) },
+                      modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
                     )
                   }
-                  is DocumentGridItem -> {
-                    val document = item.document
-                    DocumentGridTile(
-                      document = document,
-                      isSelected = document.id in selectedIds,
-                      isDimmed =
-                        pendingCount > 0 &&
-                          document.id !in indexedIds &&
-                          document.id !in unavailableIds,
-                      onClick = {
-                        if (isSelectionMode) {
-                          viewModel.toggleItemSelection(document.id)
-                        } else {
-                          focusManager.clearFocus()
-                          viewModel.openDocument(document)
-                        }
-                      },
-                      onLongClick = {
-                        focusManager.clearFocus()
-                        viewModel.enterSelectionMode(document.id)
-                      },
+                } else if (browseFiles.isNotEmpty()) {
+                  if (selectedFilters.size != 1) {
+                    sectionHeader(
+                      "header:browse_files",
+                      browseFiles.fileGroupTitle(),
+                      trailing = homeCountLabel(browseFiles.size, "item"),
                     )
                   }
+                  groupedFileItems(
+                    browseFiles, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                    showSimilarity = false,
+                    dimCheck = dimCheck,
+                  )
+                }
+                if (browseVisuals.isNotEmpty()) {
+                  if (selectedFilters.size != 1) {
+                    sectionHeader(
+                      "header:browse_visuals",
+                      if (selectedFilters.isEmpty()) "Recent library" else "Photos & Video",
+                      trailing = homeCountLabel(browseVisuals.size, "item"),
+                    )
+                  }
+                  mediaGridItems(
+                    browseVisuals, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                    dimCheck = dimCheck,
+                  )
                 }
               }
             }
           }
         }
+        }
       }
-
       // Bottom-hovered control: the search pill floats over the grid (Edge Gallery style). It
       // slides away while selecting and rides above the keyboard. The gap is derived from the IME
       // inset itself, not from an is-keyboard-visible flag: the flag only flips after the keyboard
@@ -1434,6 +1809,7 @@ private fun MediaSearchHomeContent(
       }
     }
   }
+  }
 
   // -----------------------------------------------------------------------------------------
   // Overlays
@@ -1448,6 +1824,7 @@ private fun MediaSearchHomeContent(
     // Dropping the barrier is what lets a slow horizontal drag reach the pager reliably.
     dismissImmediately = true,
     blockBackgroundTouches = false,
+    originBounds = viewerOrigin,
   ) {
     val contentId = viewerContentId
     if (contentId != null && viewerAssets.any { it.id == contentId }) {
@@ -1456,6 +1833,7 @@ private fun MediaSearchHomeContent(
         startAssetId = contentId,
         photoLibraryService = viewModel.photoLibraryService,
         onDismiss = { viewerAssetId = null },
+        onCurrentAssetChanged = { id -> viewerOrigin = tileBounds.originFor(id) },
         onFindSimilar = { asset ->
           viewerAssetId = null
           viewModel.searchSimilarImages(asset)
@@ -1476,6 +1854,7 @@ private fun MediaSearchHomeContent(
     visible = previewVisible,
     motion = OverlayMotion.FadeThrough,
     blockBackgroundTouches = false,
+    originBounds = previewOrigin,
     onDismiss = viewModel::dismissTextPreview,
   ) {
     val preview = latchedPreview
@@ -2287,29 +2666,33 @@ private fun SelectionBottomBar(
   onShare: () -> Unit,
   onRemove: () -> Unit,
 ) {
-  Surface(tonalElevation = 3.dp) {
+  val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+  Surface(
+    shape = CircleShape,
+    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    shadowElevation = if (isDarkSurface) 0.dp else 3.dp,
+    modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp).fillMaxWidth(),
+  ) {
     Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+      modifier = Modifier.fillMaxWidth().padding(4.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      IconButton(onClick = onCancel) {
-        Icon(Icons.Default.Close, contentDescription = "Cancel selection")
-      }
+      IconButton(onClick = onCancel) { Icon(Icons.Default.Close, "Cancel selection") }
       Text(
         text = "$selectedCount selected",
         style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
         modifier = Modifier.weight(1f),
       )
       if (onFindSimilar != null) {
-        IconButton(onClick = onFindSimilar) {
-          Icon(Icons.Default.Search, contentDescription = "Find similar")
-        }
+        IconButton(onClick = onFindSimilar) { Icon(Icons.Default.Search, "Find similar") }
       }
       IconButton(onClick = onShare, enabled = shareEnabled) {
-        Icon(Icons.Default.Share, contentDescription = "Share selection")
+        Icon(Icons.Default.Share, "Share selection")
       }
       IconButton(onClick = onRemove, enabled = selectedCount > 0) {
-        Icon(Icons.Default.Delete, contentDescription = "Remove selection")
+        Icon(Icons.Default.Delete, "Remove selection")
       }
     }
   }
