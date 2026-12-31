@@ -16,6 +16,7 @@ param(
   [string]$Avd = "media_native_api35",
   [int]$Port = 5556,
   [int]$MemoryMb = 4096,
+  [string]$Gpu = "swangle",
   [switch]$Clean,
   [switch]$NoSnapshot,
   [switch]$Detach,
@@ -24,7 +25,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+$sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "D:\Android\Sdk" }
 $emulator = Join-Path $sdk "emulator\emulator.exe"
 $adb = Join-Path $sdk "platform-tools\adb.exe"
 $avdHome = if ($env:ANDROID_AVD_HOME) { $env:ANDROID_AVD_HOME } else { "D:\Android\avd" }
@@ -62,7 +63,7 @@ if ($Clean) {
 
 $emuArgs = @(
   "-avd", $Avd, "-port", "$Port", "-memory", "$MemoryMb",
-  "-gpu", "auto", "-no-boot-anim", "-noaudio"
+  "-gpu", $Gpu, "-no-boot-anim", "-noaudio"
 )
 if ($NoSnapshot) { $emuArgs += "-no-snapshot" }
 if ($Wipe) { $emuArgs += "-wipe-data" }

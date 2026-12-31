@@ -1,20 +1,24 @@
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Transition
+import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -24,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,6 +48,7 @@ import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,20 +56,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -77,10 +91,14 @@ import com.sohamw03.mediasearch.documents.DocumentKind
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
 import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
+import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.sqrt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 private val DESATURATED_COLOR_FILTER =
   ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
@@ -93,13 +111,30 @@ private val TILE_SCRIM =
 private val CAMERA_RESULT_SCRIM =
   Brush.verticalGradient(0.45f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.8f))
 
-private val PRESS_SCALE_SPEC = spring<Float>(stiffness = Spring.StiffnessHigh)
+private val PRESS_SCALE_SPEC =
+  spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMedium,
+    visibilityThreshold = 0.001f,
+  )
+
+private const val PRESS_SCALE_DELAY_MS = 45L
 
 private val SOLO_ROW_SHAPE = RoundedCornerShape(20.dp)
 private val FIRST_ROW_SHAPE = RoundedCornerShape(22.dp, 22.dp, 6.dp, 6.dp)
 private val MIDDLE_ROW_SHAPE = RoundedCornerShape(6.dp)
 private val LAST_ROW_SHAPE = RoundedCornerShape(6.dp, 6.dp, 22.dp, 22.dp)
-private val FILE_THUMB_SHAPE = RoundedCornerShape(12.dp)
+internal val FILE_THUMB_SHAPE = RoundedCornerShape(12.dp)
+internal val TOOL_START_SHAPE = RoundedCornerShape(22.dp, 6.dp, 6.dp, 22.dp)
+internal val TOOL_MIDDLE_SHAPE = MIDDLE_ROW_SHAPE
+internal val TOOL_END_SHAPE = RoundedCornerShape(6.dp, 22.dp, 22.dp, 6.dp)
+
+private val DARK_DANGER_CONTAINER = Color(0xFF2B1A1F)
+private val DARK_DANGER_CONTENT = Color(0xFFF2A7A2)
+
+private val CORNER_OPEN_SPEC = tween<Dp>(durationMillis = 200, easing = FastOutSlowInEasing)
+private val CORNER_CLOSE_SPEC =
+  tween<Dp>(durationMillis = 180, delayMillis = 60, easing = FastOutSlowInEasing)
 
 enum class GroupedRowPosition { Solo, First, Middle, Last }
 
@@ -119,6 +154,122 @@ internal fun groupedRowShape(position: GroupedRowPosition): RoundedCornerShape =
     GroupedRowPosition.Last -> LAST_ROW_SHAPE
   }
 
+internal data class AnimatedCorners(val top: State<Dp>, val bottom: State<Dp>)
+
+private class FixedDpState(override val value: Dp) : State<Dp>
+
+private val SOLO_CORNERS = AnimatedCorners(FixedDpState(20.dp), FixedDpState(20.dp))
+private val FIRST_CORNERS = AnimatedCorners(FixedDpState(22.dp), FixedDpState(6.dp))
+private val MIDDLE_CORNERS = AnimatedCorners(FixedDpState(6.dp), FixedDpState(6.dp))
+private val LAST_CORNERS = AnimatedCorners(FixedDpState(6.dp), FixedDpState(22.dp))
+
+internal fun staticGroupedCorners(position: GroupedRowPosition): AnimatedCorners =
+  when (position) {
+    GroupedRowPosition.Solo -> SOLO_CORNERS
+    GroupedRowPosition.First -> FIRST_CORNERS
+    GroupedRowPosition.Middle -> MIDDLE_CORNERS
+    GroupedRowPosition.Last -> LAST_CORNERS
+  }
+
+internal fun Modifier.clipAnimatedCorners(corners: AnimatedCorners): Modifier =
+  graphicsLayer {
+    val top = corners.top.value
+    val bottom = corners.bottom.value
+    shape = RoundedCornerShape(top, top, bottom, bottom)
+    clip = true
+  }
+
+@Composable
+internal fun Transition<Boolean>.animateExpandCorners(
+  collapsedTop: Dp,
+  expandedTop: Dp,
+  collapsedBottom: Dp,
+  expandedBottom: Dp = 6.dp,
+): AnimatedCorners {
+  val top =
+    animateDp(transitionSpec = { CORNER_OPEN_SPEC }, label = "expandTop") {
+      if (it) expandedTop else collapsedTop
+    }
+  val bottom =
+    animateDp(
+      transitionSpec = { if (targetState) CORNER_OPEN_SPEC else CORNER_CLOSE_SPEC },
+      label = "expandBottom",
+    ) {
+      if (it) expandedBottom else collapsedBottom
+    }
+  return remember(top, bottom) { AnimatedCorners(top, bottom) }
+}
+
+internal data class DangerColors(val container: Color, val content: Color, val text: Color)
+
+@Composable
+internal fun isDarkSurface(): Boolean = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+
+@Composable
+internal fun dangerColors(): DangerColors {
+  val scheme = MaterialTheme.colorScheme
+  return if (isDarkSurface()) {
+    DangerColors(DARK_DANGER_CONTAINER, DARK_DANGER_CONTENT, DARK_DANGER_CONTENT)
+  } else {
+    DangerColors(scheme.errorContainer, scheme.onErrorContainer, scheme.error)
+  }
+}
+
+@Composable
+internal fun BoxScope.BottomActionScrim(
+  modifier: Modifier = Modifier,
+  content: @Composable BoxScope.() -> Unit,
+) {
+  val surfaceColor = MaterialTheme.colorScheme.surface
+  val scrim =
+    remember(surfaceColor) {
+      Brush.verticalGradient(
+        0f to surfaceColor.copy(alpha = 0f),
+        0.35f to surfaceColor,
+        1f to surfaceColor,
+      )
+    }
+  Box(
+    modifier =
+      modifier
+        .align(Alignment.BottomCenter)
+        .fillMaxWidth()
+        .background(scrim)
+        .navigationBarsPadding()
+        .padding(start = 12.dp, top = 16.dp, end = 12.dp, bottom = 12.dp),
+    content = content,
+  )
+}
+
+@Composable
+internal fun DestructiveConfirmDialog(
+  title: String,
+  body: String,
+  confirmLabel: String,
+  onConfirm: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val danger = dangerColors()
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    title = { Text(title) },
+    text = { Text(body) },
+    confirmButton = {
+      TextButton(onClick = onConfirm) { Text(confirmLabel, color = danger.text) }
+    },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+  )
+}
+
+internal fun formatGroupedCount(value: Int): String = NumberFormat.getInstance(Locale.US).format(value)
+
+internal fun countLabel(
+  count: Int,
+  singular: String,
+  plural: String = "${singular}s",
+): String = "${formatGroupedCount(count)} ${if (count == 1) singular else plural}"
+
 internal fun documentKindIcon(kind: DocumentKind) =
   when (kind) {
     DocumentKind.PDF -> Icons.Default.PictureAsPdf
@@ -137,23 +288,51 @@ internal fun formatDuration(durationMs: Long): String {
 internal fun formatDate(dateTakenMs: Long): String =
   SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(Date(dateTakenMs))
 
-@Composable
-private fun Modifier.pressScale(
-  interactionSource: MutableInteractionSource,
-  pressedScale: Float,
-): Modifier {
-  val isPressed by interactionSource.collectIsPressedAsState()
-  val scale =
-    animateFloatAsState(
-      targetValue = if (isPressed) pressedScale else 1f,
-      animationSpec = PRESS_SCALE_SPEC,
-      label = "pressScale",
-    )
-  return graphicsLayer {
-    val s = scale.value
-    scaleX = s
-    scaleY = s
+private suspend fun AwaitPointerEventScope.awaitReleaseOrSlop(
+  pointerId: PointerId,
+  start: Offset,
+  slop: Float,
+) {
+  while (true) {
+    val change =
+      awaitPointerEvent(PointerEventPass.Final).changes.firstOrNull { it.id == pointerId }
+    if (change == null || !change.pressed) return
+    if (abs(change.position.x - start.x) > slop || abs(change.position.y - start.y) > slop) return
   }
+}
+
+@Composable
+internal fun Modifier.pressScale(pressedScale: Float): Modifier {
+  val scale = remember { Animatable(1f) }
+  val scope = rememberCoroutineScope()
+  val activeJob = remember { arrayOfNulls<Job>(1) }
+  fun animateScale(target: Float) {
+    activeJob[0]?.cancel()
+    activeJob[0] = scope.launch { scale.animateTo(target, PRESS_SCALE_SPEC) }
+  }
+  return graphicsLayer {
+      val s = scale.value
+      scaleX = s
+      scaleY = s
+    }
+    .pointerInput(pressedScale) {
+      val slop = viewConfiguration.touchSlop
+      awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val endedEarly =
+          withTimeoutOrNull(PRESS_SCALE_DELAY_MS) {
+            awaitReleaseOrSlop(down.id, down.position, slop)
+            true
+          } != null
+        if (endedEarly) return@awaitEachGesture
+        animateScale(pressedScale)
+        try {
+          awaitReleaseOrSlop(down.id, down.position, slop)
+        } finally {
+          animateScale(1f)
+        }
+      }
+    }
 }
 
 @Composable
@@ -210,13 +389,12 @@ fun MediaGridTile(
 ) {
   val tileShape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
   val bitmap = rememberAssetBitmap(asset, photoLibraryService)
-  val interactionSource = remember { MutableInteractionSource() }
 
   Box(
     modifier =
       modifier
         .aspectRatio(aspectRatio)
-        .pressScale(interactionSource, 0.975f)
+        .pressScale(0.96f)
         .clip(tileShape)
         .then(
           if (isSelected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, tileShape)
@@ -225,8 +403,6 @@ fun MediaGridTile(
         .background(MaterialTheme.colorScheme.surfaceContainer)
         .semantics { selected = isSelected }
         .combinedClickable(
-          interactionSource = interactionSource,
-          indication = LocalIndication.current,
           onClickLabel = if (isSelected) "Deselect" else "Open",
           onLongClickLabel = "Select",
           onClick = onClick,
@@ -434,13 +610,12 @@ fun GroupedFileRow(
   isDimmed: Boolean = false,
 ) {
   val rowShape = groupedRowShape(position)
-  val interactionSource = remember { MutableInteractionSource() }
 
   Row(
     modifier =
       modifier
         .fillMaxWidth()
-        .pressScale(interactionSource, 0.985f)
+        .pressScale(0.975f)
         .clip(rowShape)
         .then(
           if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, rowShape)
@@ -452,8 +627,6 @@ fun GroupedFileRow(
         )
         .semantics { selected = isSelected }
         .combinedClickable(
-          interactionSource = interactionSource,
-          indication = LocalIndication.current,
           onClickLabel = if (isSelected) "Deselect" else "Open",
           onLongClickLabel = "Select",
           onClick = onClick,
@@ -520,19 +693,14 @@ internal fun GroupedSeeAllRow(
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val interactionSource = remember { MutableInteractionSource() }
   Row(
     modifier =
       modifier
         .fillMaxWidth()
-        .pressScale(interactionSource, 0.985f)
+        .pressScale(0.975f)
         .clip(LAST_ROW_SHAPE)
         .background(MaterialTheme.colorScheme.surfaceContainer)
-        .clickable(
-          interactionSource = interactionSource,
-          indication = LocalIndication.current,
-          onClick = onClick,
-        )
+        .clickable(onClick = onClick)
         .padding(horizontal = 12.dp, vertical = 10.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.Center,
@@ -760,25 +928,21 @@ fun CameraSearchResultTile(
   modifier: Modifier = Modifier,
 ) {
   val bitmap = rememberAssetBitmap(match.asset, photoLibraryService)
-  val interactionSource = remember { MutableInteractionSource() }
 
   Surface(
     shape = FILE_THUMB_SHAPE,
     modifier =
       modifier
         .size(116.dp)
-        .pressScale(interactionSource, 0.975f)
+        .pressScale(0.96f)
         .clip(FILE_THUMB_SHAPE)
-        .clickable(
-          interactionSource = interactionSource,
-          indication = LocalIndication.current,
-          onClick = onClick,
-        ),
+        .clickable(onClick = onClick),
   ) {
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant)) {
-      bitmap?.let {
+      bitmap?.let { loaded ->
+        val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
         Image(
-          bitmap = it.asImageBitmap(),
+          bitmap = imageBitmap,
           contentDescription = match.asset.displayName,
           contentScale = ContentScale.Crop,
           modifier = Modifier.fillMaxSize(),

@@ -225,6 +225,7 @@ fun PredictiveBackOverlay(
     } else if (rendered) {
       if (dismissImmediately) {
         dismissing = true
+        withFrameNanos { }
         if (revealOrigin != null) {
           progress.animateTo(1f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
         } else {

@@ -409,6 +409,7 @@ private fun DismissPreview(asset: PhotoAsset, photoLibraryService: PhotoLibraryS
       photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
         ?: photoLibraryService.getCachedBitmap(asset, 1024)
         ?: photoLibraryService.getCachedBitmap(asset, 512)
+        ?: photoLibraryService.getCachedBitmap(asset, 256)
     }
   val bitmap by
     produceState<Bitmap?>(initialValue = initialBitmap, key1 = asset.id) {
@@ -420,9 +421,10 @@ private fun DismissPreview(asset: PhotoAsset, photoLibraryService: PhotoLibraryS
     modifier = Modifier.fillMaxSize().background(Color.Black),
     contentAlignment = Alignment.Center,
   ) {
-    bitmap?.let {
+    bitmap?.let { loaded ->
+      val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
       Image(
-        bitmap = it.asImageBitmap(),
+        bitmap = imageBitmap,
         contentDescription = asset.displayName,
         contentScale = ContentScale.Fit,
         modifier = Modifier.fillMaxSize(),

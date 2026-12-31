@@ -974,6 +974,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _indexVersions = MutableStateFlow<List<IndexVersion>>(emptyList())
   val indexVersions: StateFlow<List<IndexVersion>> = _indexVersions.asStateFlow()
 
+  private val _indexVersionsLoaded = MutableStateFlow(false)
+  val indexVersionsLoaded: StateFlow<Boolean> = _indexVersionsLoaded.asStateFlow()
+
   private val _activeIndexVersionId = MutableStateFlow<String?>(null)
   val activeIndexVersionId: StateFlow<String?> = _activeIndexVersionId.asStateFlow()
 
@@ -1046,6 +1049,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       val snapshot = IndexCatalog.read(getApplication<Application>(), activeItemCount)
       _indexVersions.value = snapshot.versions
       _activeIndexVersionId.value = snapshot.activeId
+      _indexVersionsLoaded.value = true
     }
   }
 

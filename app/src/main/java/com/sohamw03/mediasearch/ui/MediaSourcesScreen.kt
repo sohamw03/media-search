@@ -8,15 +8,19 @@ import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,25 +36,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -59,16 +64,12 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
@@ -84,14 +85,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -101,29 +113,48 @@ import com.sohamw03.mediasearch.sources.FolderTreeNode
 import com.sohamw03.mediasearch.sources.buildFolderTree
 import com.sohamw03.mediasearch.sources.switchableFolderKeys
 import com.sohamw03.mediasearch.sources.switchableFolderKeysInBranch
-import java.text.NumberFormat
 import java.util.Locale
 
-/**
- * Files-style selection over the folder tree.
- *
- * Long-pressing a row selects it; a folder with subfolders selects every switchable folder below it
- * in one step, so a whole app tree never has to be toggled leaf by leaf. Tap still turns a folder
- * on or off directly. Selecting nothing ends the mode.
- */
+private val MENU_SHAPE = RoundedCornerShape(16.dp)
+private val SUB_ICON_BOX_SHAPE = RoundedCornerShape(9.dp)
+private val CARD_SHAPE = RoundedCornerShape(22.dp)
+private val GATE_ICON_SHAPE = RoundedCornerShape(14.dp)
+
+private val EXPAND_VERTICAL_SPEC = tween<IntSize>(durationMillis = 220, easing = FastOutSlowInEasing)
+private val EXPAND_ENTER =
+  expandVertically(animationSpec = EXPAND_VERTICAL_SPEC, expandFrom = Alignment.Top) +
+    fadeIn(animationSpec = tween(durationMillis = 180))
+private val BRANCH_EXIT =
+  shrinkVertically(animationSpec = EXPAND_VERTICAL_SPEC, shrinkTowards = Alignment.Top) +
+    fadeOut(animationSpec = tween(durationMillis = 140))
+private val SUMMARY_EXIT =
+  shrinkVertically(animationSpec = EXPAND_VERTICAL_SPEC, shrinkTowards = Alignment.Top) +
+    fadeOut(animationSpec = tween(durationMillis = 160))
+private val CHEVRON_SPRING = spring<Float>(stiffness = 700f, dampingRatio = 0.8f)
+private val BADGE_ENTER = fadeIn(animationSpec = tween(durationMillis = 160, delayMillis = 60))
+private val BADGE_EXIT = fadeOut(animationSpec = tween(durationMillis = 90))
+
 private class SourceSelectionState {
   var isActive by mutableStateOf(false)
     private set
   var ids by mutableStateOf<Set<String>>(emptySet())
     private set
 
-  fun beginAll(idsToSelect: Collection<String>) {
+  fun selectOrToggle(idsToChange: Collection<String>) {
+    if (isActive) toggleBranch(idsToChange) else beginAll(idsToChange)
+  }
+
+  fun isNodeSelected(node: FolderTreeNode, branchKeys: List<String>): Boolean =
+    if (node.canToggle) node.key in ids
+    else branchKeys.isNotEmpty() && branchKeys.all { it in ids }
+
+  private fun beginAll(idsToSelect: Collection<String>) {
     if (idsToSelect.isEmpty()) return
     isActive = true
     ids = idsToSelect.toSet()
   }
 
-  fun toggleBranch(idsToChange: Collection<String>) {
+  private fun toggleBranch(idsToChange: Collection<String>) {
     if (!isActive || idsToChange.isEmpty()) return
     val allSelected = idsToChange.all { it in ids }
     val next = if (allSelected) ids - idsToChange.toSet() else ids + idsToChange
@@ -131,7 +162,6 @@ private class SourceSelectionState {
     if (next.isEmpty()) isActive = false
   }
 
-  /** Selects every key, or clears the selection when every key is already selected. */
   fun toggleAll(all: Collection<String>) {
     if (all.isEmpty()) return
     val next = if (ids.containsAll(all)) emptySet() else all.toSet()
@@ -139,7 +169,6 @@ private class SourceSelectionState {
     ids = next
   }
 
-  /** Drops selected keys that no longer exist, e.g. after a refresh. */
   fun retain(valid: Set<String>) {
     if (!isActive) return
     val next = ids intersect valid
@@ -154,13 +183,6 @@ private class SourceSelectionState {
   }
 }
 
-/**
- * The single sources page: an M3 Expressive folder tree backed by All files access.
- *
- * Toggles stay exact-folder: a row covers only the files directly inside that folder, never its
- * subfolders. Rows expand in place, the largest branches sort first, and enabled folders stay
- * visible in the summary even when their branch is collapsed.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaSourcesScreen(
@@ -176,9 +198,9 @@ fun MediaSourcesScreen(
   val hasStorageAccess by viewModel.allFilesGranted.collectAsState()
   val hasParkedRecords by viewModel.hasParkedRecords.collectAsState()
   val context = LocalContext.current
+  val darkSurface = isDarkSurface()
+  val danger = dangerColors()
 
-  // The baseline is captured once per visit, as soon as the first window load has produced tiles:
-  // Apply moves it forward. Refreshing the tiles must not erase unapplied toggles.
   var baseline by remember { mutableStateOf<Set<String>?>(null) }
   var menuExpanded by remember { mutableStateOf(false) }
   var showPruneConfirm by rememberSaveable { mutableStateOf(false) }
@@ -192,14 +214,12 @@ fun MediaSourcesScreen(
   var showEnabled by rememberSaveable { mutableStateOf(false) }
   val selection = remember { SourceSelectionState() }
   val tree = remember(tiles, enabledKeys) { buildFolderTree(tiles, enabledKeys) }
-  val rows = remember(tree, expanded, query) { visibleRows(tree, expanded, query) }
+  val visible = remember(tree, expanded, query) { visibleNodes(tree, expanded, query) }
   val allFolderKeys = remember(tree) { switchableFolderKeys(tree) }
   val visibleSelectableKeys =
-    remember(rows) { rows.mapNotNull { row -> row.node.key.takeIf { row.node.canToggle } } }
+    remember(visible) { visible.mapNotNull { node -> node.key.takeIf { node.canToggle } } }
   val snackbarHostState = remember { SnackbarHostState() }
 
-  // The ViewModel keeps the last Apply error until the next action, so a visit that starts with
-  // one must not replay it; only errors that arrive while this screen is open are announced.
   var errorWasShowing by remember { mutableStateOf(applyError != null) }
   LaunchedEffect(applyError) {
     val message = applyError
@@ -209,8 +229,6 @@ fun MediaSourcesScreen(
     errorWasShowing = message != null
   }
 
-  // Settings is a separate activity: re-read the grant and re-walk the device on every resume, so
-  // a folder made while the app was away and a newly granted permission both show up.
   val lifecycleOwner = LocalLifecycleOwner.current
   DisposableEffect(lifecycleOwner) {
     val observer =
@@ -229,8 +247,6 @@ fun MediaSourcesScreen(
     viewModel.refreshParkedState()
     if (viewModel.allFilesGranted.value) viewModel.loadFolders()
   }
-  // Tiles appearing is the "first load done" signal; a fast load cannot be missed the way a
-  // transient isLoading flag could.
   LaunchedEffect(tiles.size, isLoading) {
     if (!isLoading && baseline == null && tiles.isNotEmpty()) {
       baseline = viewModel.persistedFolderKeys.value
@@ -244,24 +260,22 @@ fun MediaSourcesScreen(
   val onCount = enabledKeys.size
   val allSelected =
     visibleSelectableKeys.isNotEmpty() && selection.ids.containsAll(visibleSelectableKeys)
+  val queryActive = query.isNotBlank()
 
   Scaffold(
-    snackbarHost = { SnackbarHost(snackbarHostState) },
+    snackbarHost = {
+      SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = Modifier.navigationBarsPadding().padding(bottom = if (hasStorageAccess) 80.dp else 0.dp),
+      )
+    },
     topBar = {
       TopAppBar(
         title = {
-          if (selection.isActive) {
-            Text("${selection.ids.size} selected", fontWeight = FontWeight.Bold)
-          } else {
-            Column {
-              Text("Media sources", fontWeight = FontWeight.Bold)
-              Text(
-                text = "Choose what gets indexed",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
+          Text(
+            text = if (selection.isActive) "${selection.ids.size} selected" else "Media sources",
+            fontWeight = FontWeight.Bold,
+          )
         },
         navigationIcon = {
           if (selection.isActive) {
@@ -282,27 +296,21 @@ fun MediaSourcesScreen(
                 selection.ids.isEmpty() -> ToggleableState.Off
                 else -> ToggleableState.Indeterminate
               }
-            Row(
+            Box(
               modifier =
                 Modifier.padding(end = 4.dp)
-                  .clip(RoundedCornerShape(50))
+                  .size(44.dp)
+                  .clip(CircleShape)
                   .clickable { selection.toggleAll(visibleSelectableKeys) }
                   .semantics {
                     contentDescription = if (allSelected) "Clear selection" else "Select all"
                   },
-              verticalAlignment = Alignment.CenterVertically,
+              contentAlignment = Alignment.Center,
             ) {
               TriStateCheckbox(state = selectAllState, onClick = null)
-              Icon(
-                imageVector = Icons.Default.SelectAll,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp),
-              )
             }
           } else if (hasStorageAccess) {
-            // The gate card is the whole page without all-files access, so maintenance hides too.
-            if (query.isBlank()) {
+            if (!queryActive) {
               IconButton(
                 onClick = {
                   expanded =
@@ -324,6 +332,9 @@ fun MediaSourcesScreen(
               DropdownMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
+                shape = MENU_SHAPE,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = if (darkSurface) 0.dp else 3.dp,
               ) {
                 DropdownMenuItem(
                   text = { Text("Refresh folders") },
@@ -334,10 +345,17 @@ fun MediaSourcesScreen(
                     viewModel.refreshFolderSources()
                   },
                 )
+                val pruneTint =
+                  if (hasParkedRecords) danger.text
+                  else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                 DropdownMenuItem(
-                  text = { Text("Prune cached embeddings") },
+                  text = { Text(text = "Prune cached embeddings", color = pruneTint) },
                   leadingIcon = {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = null)
+                    Icon(
+                      imageVector = Icons.Outlined.DeleteOutline,
+                      contentDescription = null,
+                      tint = pruneTint,
+                    )
                   },
                   onClick = {
                     menuExpanded = false
@@ -351,8 +369,107 @@ fun MediaSourcesScreen(
         },
       )
     },
-    bottomBar = {
-      if (hasStorageAccess) {
+  ) { padding ->
+    if (!hasStorageAccess) {
+      Box(
+        modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 20.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        AllFilesAccessCard(onOpenSettings = { openAllFilesAccessSettings(context) })
+      }
+      return@Scaffold
+    }
+
+    if (isLoading && tiles.isEmpty()) {
+      Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+      }
+      return@Scaffold
+    }
+
+    Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+      val listState = rememberLazyListState()
+      LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize().minusculeScrollbar(listState),
+        contentPadding = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 104.dp),
+      ) {
+        item(key = "search", contentType = "search") {
+          FolderSearchField(
+            query = query,
+            onQueryChange = { query = it },
+            modifier = Modifier.padding(bottom = 10.dp),
+          )
+        }
+        if (enabledKeys.isNotEmpty()) {
+          item(key = "enabled", contentType = "enabled") {
+            EnabledSummaryCard(
+              enabledKeys = enabledKeys,
+              tiles = tiles,
+              showEnabled = showEnabled,
+              onToggleShown = { showEnabled = !showEnabled },
+              onTurnOff = { key -> viewModel.setFoldersEnabled(listOf(key), enabled = false) },
+              modifier = Modifier.padding(bottom = 10.dp),
+            )
+          }
+        }
+        if (visible.isEmpty()) {
+          item(key = "empty", contentType = "empty") {
+            Text(
+              text = if (queryActive) "No matches for \"$query\"." else "No folders found.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp),
+            )
+          }
+        } else if (queryActive) {
+          itemsIndexed(
+            visible,
+            key = { _, node -> node.key },
+            contentType = { _, node -> if (node.canToggle) "folder_toggle" else "folder_group" },
+          ) { index, node ->
+            val branchKeys = remember(node) { switchableFolderKeysInBranch(node) }
+            SourceTreeRow(
+              node = node,
+              isRoot = true,
+              queryActive = true,
+              corners = staticGroupedCorners(groupedRowPosition(index, visible.size)),
+              expanded = false,
+              included = node.key in enabledKeys,
+              selected = selection.isNodeSelected(node, branchKeys),
+              selectionActive = selection.isActive,
+              branchSelectable = branchKeys.isNotEmpty(),
+              onToggleEnabled = { viewModel.toggleFolderEnabled(node.key) },
+              onExpand = {},
+              onSelect = { selection.selectOrToggle(branchKeys) },
+              modifier = Modifier.padding(top = if (index == 0) 0.dp else 3.dp),
+            )
+          }
+        } else {
+          itemsIndexed(
+            tree,
+            key = { _, root -> root.key },
+            contentType = { _, _ -> "root_branch" },
+          ) { index, root ->
+            SourceBranchGroup(
+              node = root,
+              expandedKeys = expanded,
+              enabledKeys = enabledKeys,
+              selection = selection,
+              isLastInBranch = true,
+              onToggleEnabled = { key -> viewModel.toggleFolderEnabled(key) },
+              onToggleExpand = { key ->
+                expanded = if (key in expanded) expanded - key else expanded + key
+              },
+              onSelectBranch = { branchKeys -> selection.selectOrToggle(branchKeys) },
+              modifier = Modifier.padding(top = if (index == 0) 0.dp else 8.dp),
+            )
+          }
+        }
+      }
+
+      BottomActionScrim {
         if (selection.isActive) {
           SourceSelectionBar(
             canTurnOn = selection.ids.any { it !in enabledKeys },
@@ -368,7 +485,8 @@ fun MediaSourcesScreen(
           )
         } else {
           SourceApplyBar(
-            summary = if (dirty) "Unapplied changes" else "$onCount folders on",
+            summary =
+              if (dirty) "Unapplied changes" else countLabel(onCount, "folder on", "folders on"),
             dirty = dirty,
             isApplying = isApplying,
             onApply = {
@@ -380,156 +498,83 @@ fun MediaSourcesScreen(
           )
         }
       }
-    },
-  ) { padding ->
-    if (!hasStorageAccess) {
-      Box(
-        modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 24.dp),
-        contentAlignment = Alignment.Center,
-      ) {
-        AllFilesAccessCard(onOpenSettings = { openAllFilesAccessSettings(context) })
-      }
-      return@Scaffold
-    }
-
-    if (isLoading && tiles.isEmpty()) {
-      Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator()
-      }
-      return@Scaffold
-    }
-
-    val listState = rememberLazyListState()
-    LazyColumn(
-      state = listState,
-      modifier = Modifier.fillMaxSize().padding(padding),
-      contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 16.dp),
-      verticalArrangement = Arrangement.spacedBy(0.dp),
-    ) {
-      item(key = "intro") {
-        Text(
-          text =
-            "A folder's switch covers only the files directly inside it. Expand a folder to " +
-              "reach its subfolders.",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-        )
-      }
-      item(key = "search") {
-        OutlinedTextField(
-          value = query,
-          onValueChange = { query = it },
-          singleLine = true,
-          placeholder = { Text("Search folders") },
-          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-          trailingIcon = {
-            if (query.isNotEmpty()) {
-              IconButton(onClick = { query = "" }) {
-                Icon(Icons.Default.Close, contentDescription = "Clear search")
-              }
-            }
-          },
-          shape = RoundedCornerShape(28.dp),
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
-        )
-      }
-      if (enabledKeys.isNotEmpty()) {
-        item(key = "enabled") {
-          EnabledSummary(
-            enabledKeys = enabledKeys,
-            tiles = tiles,
-            showEnabled = showEnabled,
-            onToggleShown = { showEnabled = !showEnabled },
-            onTurnOff = { key -> viewModel.setFoldersEnabled(listOf(key), enabled = false) },
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-          )
-        }
-      }
-      if (rows.isEmpty()) {
-        item(key = "empty") {
-          Text(
-            text =
-              if (query.isBlank()) {
-                "No folders with media or documents were found. Refresh to look again."
-              } else {
-                "No folders match \"$query\"."
-              },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 24.dp),
-          )
-        }
-      } else {
-        items(
-          rows,
-          key = { it.node.key },
-          contentType = { if (it.node.canToggle) "folder_toggle" else "folder_group" },
-        ) { row ->
-          val branchKeys = remember(row.node) { switchableFolderKeysInBranch(row.node) }
-          SourceTreeRow(
-            row = row,
-            expanded = row.node.key in expanded,
-            queryActive = query.isNotBlank(),
-            included = row.node.key in enabledKeys,
-            selected =
-              if (row.node.canToggle) {
-                row.node.key in selection.ids
-              } else {
-                branchKeys.isNotEmpty() && branchKeys.all { it in selection.ids }
-              },
-            selectionActive = selection.isActive,
-            branchSelectable = branchKeys.isNotEmpty(),
-            onToggleEnabled = { viewModel.toggleFolderEnabled(row.node.key) },
-            onExpand = {
-              expanded =
-                if (row.node.key in expanded) expanded - row.node.key
-                else expanded + row.node.key
-            },
-            onSelect = {
-              if (selection.isActive) selection.toggleBranch(branchKeys)
-              else selection.beginAll(branchKeys)
-            },
-            modifier = Modifier.animateItem(),
-          )
-        }
-      }
     }
   }
 
   if (showPruneConfirm) {
-    AlertDialog(
-      onDismissRequest = { showPruneConfirm = false },
-      title = { Text("Delete saved embeddings?") },
-      text = {
-        Text(
-          "Embeddings saved for folders that are turned off will be deleted. Turning those " +
-            "folders back on will re-index them from scratch."
-        )
-      },
-      confirmButton = {
-        TextButton(
-          onClick = {
-            showPruneConfirm = false
-            snackbarHostState.currentSnackbarData?.dismiss()
-            viewModel.pruneParkedEmbeddings {
-              Toast.makeText(context, "Cached embeddings deleted", Toast.LENGTH_SHORT).show()
-            }
-          }
-        ) {
-          Text("Delete", color = MaterialTheme.colorScheme.error)
+    DestructiveConfirmDialog(
+      title = "Delete saved embeddings?",
+      body =
+        "Embeddings saved for folders that are turned off will be deleted. Turning those " +
+          "folders back on will re-index them from scratch.",
+      confirmLabel = "Delete",
+      onConfirm = {
+        showPruneConfirm = false
+        snackbarHostState.currentSnackbarData?.dismiss()
+        viewModel.pruneParkedEmbeddings {
+          Toast.makeText(context, "Cached embeddings deleted", Toast.LENGTH_SHORT).show()
         }
       },
-      dismissButton = {
-        TextButton(onClick = { showPruneConfirm = false }) { Text("Cancel") }
-      },
+      onDismiss = { showPruneConfirm = false },
     )
   }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Bars
-// -----------------------------------------------------------------------------------------------
+@Composable
+private fun FolderSearchField(
+  query: String,
+  onQueryChange: (String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val textStyle =
+    MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface)
+  Row(
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .height(48.dp)
+        .clip(CircleShape)
+        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .padding(start = 16.dp, end = 6.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    Icon(
+      imageVector = Icons.Default.Search,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.size(20.dp),
+    )
+    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+      if (query.isEmpty()) {
+        Text(
+          text = "Search folders",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+        )
+      }
+      BasicTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        singleLine = true,
+        textStyle = textStyle,
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        modifier = Modifier.fillMaxWidth(),
+      )
+    }
+    if (query.isNotEmpty()) {
+      IconButton(onClick = { onQueryChange("") }, modifier = Modifier.size(36.dp)) {
+        Icon(
+          imageVector = Icons.Default.Close,
+          contentDescription = "Clear search",
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.size(18.dp),
+        )
+      }
+    }
+  }
+}
 
 @Composable
 private fun SourceApplyBar(
@@ -538,46 +583,57 @@ private fun SourceApplyBar(
   isApplying: Boolean,
   onApply: () -> Unit,
 ) {
-  Box(
+  Row(
     modifier =
-      Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)
+      Modifier.fillMaxWidth()
+        .clip(CARD_SHAPE)
+        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+        .padding(start = 16.dp, top = 10.dp, end = 10.dp, bottom = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
   ) {
-    Surface(
-      color = MaterialTheme.colorScheme.surfaceContainerHigh,
-      shape = RoundedCornerShape(24.dp),
-      modifier = Modifier.fillMaxWidth(),
+    if (dirty) {
+      Box(
+        modifier = Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape)
+      )
+    }
+    Text(
+      text = summary,
+      style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+      fontWeight = if (dirty) FontWeight.SemiBold else FontWeight.Normal,
+      color =
+        if (dirty) MaterialTheme.colorScheme.onSurface
+        else MaterialTheme.colorScheme.onSurfaceVariant,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
+    Button(
+      onClick = onApply,
+      enabled = dirty && !isApplying,
+      shape = CircleShape,
+      contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+      colors =
+        ButtonDefaults.buttonColors(
+          containerColor = MaterialTheme.colorScheme.primary,
+          contentColor = MaterialTheme.colorScheme.onPrimary,
+          disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+          disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+        ),
     ) {
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Text(
-          text = summary,
-          style = MaterialTheme.typography.bodySmall,
-          color =
-            if (dirty) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier.weight(1f),
+      if (isApplying) {
+        CircularProgressIndicator(
+          modifier = Modifier.size(16.dp),
+          strokeWidth = 2.dp,
+          color = MaterialTheme.colorScheme.onPrimary,
         )
-        Button(
-          onClick = onApply,
-          enabled = dirty && !isApplying,
-        ) {
-          if (isApplying) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-            Spacer(modifier = Modifier.width(8.dp))
-          }
-          Text("Apply")
-        }
+        Spacer(modifier = Modifier.width(8.dp))
       }
+      Text("Apply", fontWeight = FontWeight.SemiBold)
     }
   }
 }
 
-/**
- * Replaces the Apply bar while tiles are selected. Turn on and Turn off only stage the change, so
- * the Apply bar comes back with "Unapplied changes" after either action.
- */
 @Composable
 private fun SourceSelectionBar(
   canTurnOn: Boolean,
@@ -585,66 +641,83 @@ private fun SourceSelectionBar(
   onTurnOn: () -> Unit,
   onTurnOff: () -> Unit,
 ) {
-  Box(
-    modifier =
-      Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
   ) {
-    Surface(
-      color = MaterialTheme.colorScheme.surfaceContainerHigh,
-      shape = RoundedCornerShape(24.dp),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Button(onClick = onTurnOn, enabled = canTurnOn, modifier = Modifier.weight(1f)) {
-          Text("Turn on")
-        }
-        OutlinedButton(onClick = onTurnOff, enabled = canTurnOff, modifier = Modifier.weight(1f)) {
-          Text("Turn off")
-        }
-      }
-    }
+    SelectionToolButton(
+      label = "Turn on",
+      shape = TOOL_START_SHAPE,
+      container = MaterialTheme.colorScheme.primary,
+      content = MaterialTheme.colorScheme.onPrimary,
+      enabled = canTurnOn,
+      onClick = onTurnOn,
+      modifier = Modifier.weight(1f),
+    )
+    SelectionToolButton(
+      label = "Turn off",
+      shape = TOOL_END_SHAPE,
+      container = MaterialTheme.colorScheme.surfaceContainerHigh,
+      content = MaterialTheme.colorScheme.onSurface,
+      enabled = canTurnOff,
+      onClick = onTurnOff,
+      modifier = Modifier.weight(1f),
+    )
   }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Tree pieces
-// -----------------------------------------------------------------------------------------------
+@Composable
+private fun SelectionToolButton(
+  label: String,
+  shape: Shape,
+  container: Color,
+  content: Color,
+  enabled: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val bg = if (enabled) container else MaterialTheme.colorScheme.surfaceContainerLow
+  val fg = if (enabled) content else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+  Box(
+    modifier =
+      modifier
+        .height(54.dp)
+        .pressScale(0.965f)
+        .clip(shape)
+        .background(bg)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = fg,
+      maxLines = 1,
+    )
+  }
+}
 
-private data class TreeRow(
-  val node: FolderTreeNode,
-  val depth: Int,
-  val expandable: Boolean,
-)
-
-/** Flattens the expanded tree, or lists every match when a search query is active. */
-private fun visibleRows(
+private fun visibleNodes(
   roots: List<FolderTreeNode>,
   expanded: Set<String>,
   query: String,
-): List<TreeRow> {
-  val needle = query.trim()
-  val result = mutableListOf<TreeRow>()
-  if (needle.isNotEmpty()) {
-    val lowered = needle.lowercase(Locale.US)
-    fun visit(node: FolderTreeNode) {
+): List<FolderTreeNode> {
+  val needle = query.trim().lowercase(Locale.US)
+  val result = mutableListOf<FolderTreeNode>()
+  fun visit(node: FolderTreeNode) {
+    if (needle.isEmpty()) {
+      result += node
+      if (node.key in expanded) node.children.forEach(::visit)
+    } else {
       if (
-        node.name.lowercase(Locale.US).contains(lowered) ||
-          node.relativePath.lowercase(Locale.US).contains(lowered)
+        node.name.lowercase(Locale.US).contains(needle) ||
+          node.relativePath.lowercase(Locale.US).contains(needle)
       ) {
-        result += TreeRow(node, depth = 0, expandable = false)
+        result += node
       }
       node.children.forEach(::visit)
     }
-    roots.forEach(::visit)
-    return result
-  }
-  fun visit(node: FolderTreeNode) {
-    result += TreeRow(node, node.depth, node.hasChildren)
-    if (node.key in expanded) node.children.forEach(::visit)
   }
   roots.forEach(::visit)
   return result
@@ -666,24 +739,91 @@ private fun compactCounts(node: FolderTreeNode): String {
   val below = node.belowCount
   return when {
     below == 0 -> "0 items"
-    here == below -> countLabel(here, "item", "items")
-    here == 0 -> "${formatCount(below)} below"
-    else -> "${formatCount(here)} here · ${formatCount(below)} below"
+    here == below -> countLabel(here, "item")
+    here == 0 -> "${formatGroupedCount(below)} below"
+    else -> "${formatGroupedCount(here)} here · ${formatGroupedCount(below)} below"
   }
 }
 
 private fun directItemCount(tile: FolderTile): Int =
   tile.imageCount + tile.videoCount + tile.audioCount + tile.documentCount
 
-/**
- * One dense row of the folder list: chevron, folder icon, name, counts and a Material switch.
- * Long-pressing a folder selects its whole branch; the switch always toggles that exact folder.
- */
+@Composable
+private fun SourceBranchGroup(
+  node: FolderTreeNode,
+  expandedKeys: Set<String>,
+  enabledKeys: Set<String>,
+  selection: SourceSelectionState,
+  isLastInBranch: Boolean,
+  onToggleEnabled: (String) -> Unit,
+  onToggleExpand: (String) -> Unit,
+  onSelectBranch: (Collection<String>) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val isRoot = node.depth == 0
+  val isExpanded = node.hasChildren && node.key in expandedKeys
+  val branchKeys = remember(node) { switchableFolderKeysInBranch(node) }
+  val branchTransition = updateTransition(targetState = isExpanded, label = "branchExpand")
+  val corners =
+    branchTransition.animateExpandCorners(
+      collapsedTop = if (isRoot) 20.dp else 6.dp,
+      expandedTop = if (isRoot) 22.dp else 6.dp,
+      collapsedBottom =
+        when {
+          isRoot -> 20.dp
+          isLastInBranch -> 22.dp
+          else -> 6.dp
+        },
+    )
+
+  Column(modifier = modifier.fillMaxWidth()) {
+    SourceTreeRow(
+      node = node,
+      isRoot = isRoot,
+      queryActive = false,
+      corners = corners,
+      expanded = isExpanded,
+      included = node.key in enabledKeys,
+      selected = selection.isNodeSelected(node, branchKeys),
+      selectionActive = selection.isActive,
+      branchSelectable = branchKeys.isNotEmpty(),
+      onToggleEnabled = { onToggleEnabled(node.key) },
+      onExpand = { onToggleExpand(node.key) },
+      onSelect = { onSelectBranch(branchKeys) },
+    )
+    if (node.hasChildren) {
+      branchTransition.AnimatedVisibility(
+        visible = { it },
+        enter = EXPAND_ENTER,
+        exit = BRANCH_EXIT,
+      ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          node.children.forEachIndexed { idx, child ->
+            SourceBranchGroup(
+              node = child,
+              expandedKeys = expandedKeys,
+              enabledKeys = enabledKeys,
+              selection = selection,
+              isLastInBranch = isLastInBranch && idx == node.children.lastIndex,
+              onToggleEnabled = onToggleEnabled,
+              onToggleExpand = onToggleExpand,
+              onSelectBranch = onSelectBranch,
+              modifier = Modifier.padding(top = 3.dp),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
 @Composable
 private fun SourceTreeRow(
-  row: TreeRow,
-  expanded: Boolean,
+  node: FolderTreeNode,
+  isRoot: Boolean,
   queryActive: Boolean,
+  corners: AnimatedCorners,
+  expanded: Boolean,
   included: Boolean,
   selected: Boolean,
   selectionActive: Boolean,
@@ -693,19 +833,35 @@ private fun SourceTreeRow(
   onSelect: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val node = row.node
-  val canExpand = row.expandable && !queryActive
-  val rotation by
-    animateFloatAsState(
-      targetValue = if (expanded) 180f else 0f,
-      animationSpec = spring(stiffness = 700f, dampingRatio = 0.8f),
-      label = "sourceRowChevron",
-    )
+  val canExpand = node.hasChildren && !queryActive
+  val subIndentDp = if (isRoot) 0 else (node.depth - 1).coerceAtMost(3) * 16
+  val isSelected = selected && selectionActive
+  val isHighlighted = included || node.enabledBelow > 0
+  val scheme = MaterialTheme.colorScheme
+  val containerColor = if (isSelected) scheme.primaryContainer else scheme.surfaceContainer
+  val titleColor = if (isSelected) scheme.onPrimaryContainer else scheme.onSurface
+  val metaColor =
+    if (isSelected) scheme.onPrimaryContainer.copy(alpha = 0.78f) else scheme.onSurfaceVariant
+  val iconBoxBg =
+    when {
+      isSelected -> scheme.primary.copy(alpha = 0.22f)
+      isHighlighted -> scheme.primaryContainer
+      else -> scheme.surfaceContainerHigh
+    }
+  val iconTint =
+    if (isSelected || isHighlighted) scheme.onPrimaryContainer else scheme.onSurfaceVariant
+  val tickColor =
+    if (isHighlighted) scheme.primary.copy(alpha = 0.52f)
+    else scheme.onSurfaceVariant.copy(alpha = 0.28f)
+
   Row(
     modifier =
       modifier
         .fillMaxWidth()
-        .heightIn(min = 48.dp)
+        .pressScale(0.985f)
+        .clipAnimatedCorners(corners)
+        .background(containerColor)
+        .heightIn(min = if (isRoot) 62.dp else 54.dp)
         .combinedClickable(
           onClickLabel =
             when {
@@ -726,12 +882,7 @@ private fun SourceTreeRow(
           },
           onLongClick = if (branchSelectable) onSelect else null,
         )
-        .padding(
-          start = 4.dp + (if (queryActive) 0 else row.depth * 14).dp,
-          end = 4.dp,
-          top = 1.dp,
-          bottom = 1.dp,
-        )
+        .padding(start = (12 + subIndentDp).dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
         .semantics(mergeDescendants = true) {
           stateDescription =
             buildString {
@@ -749,84 +900,140 @@ private fun SourceTreeRow(
         },
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    when {
-      selectionActive && branchSelectable ->
-        Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.size(32.dp))
-      canExpand ->
-        Box(
-          modifier = Modifier.size(32.dp).clip(CircleShape).clickable(onClick = onExpand),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = Icons.Default.ExpandMore,
-            contentDescription = if (expanded) "Collapse" else "Expand",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = rotation },
-          )
-        }
-      else -> Spacer(modifier = Modifier.size(32.dp))
+    if (!isRoot) {
+      CornerTick(color = tickColor, modifier = Modifier.padding(horizontal = 6.dp))
     }
-    Icon(
-      imageVector = Icons.Default.Folder,
-      contentDescription = null,
-      tint =
-        if (included) MaterialTheme.colorScheme.primary
-        else MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.size(20.dp),
-    )
-    Spacer(modifier = Modifier.width(8.dp))
-    Column(modifier = Modifier.weight(1f).padding(vertical = 3.dp)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
+    Box(
+      modifier =
+        Modifier.size(if (isRoot) 36.dp else 28.dp)
+          .clip(if (isRoot) FILE_THUMB_SHAPE else SUB_ICON_BOX_SHAPE)
+          .background(iconBoxBg),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = if (expanded && canExpand) Icons.Default.FolderOpen else Icons.Default.Folder,
+        contentDescription = null,
+        tint = iconTint,
+        modifier = Modifier.size(if (isRoot) 19.dp else 15.dp),
+      )
+    }
+    Spacer(modifier = Modifier.width(if (isRoot) 12.dp else 10.dp))
+    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
         Text(
           text = node.name,
-          style = MaterialTheme.typography.bodyMedium,
-          fontWeight = if (row.depth == 0) FontWeight.Medium else FontWeight.Normal,
-          color = MaterialTheme.colorScheme.onSurface,
+          style = if (isRoot) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+          fontWeight = if (isRoot) FontWeight.SemiBold else FontWeight.Medium,
+          color = titleColor,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.weight(1f, fill = false),
         )
-        // Only the root levels summarize their branch; repeating it down a deep chain is noise.
-        if (row.depth == 0 && node.hasChildren && !expanded && node.enabledBelow > 0) {
-          Spacer(modifier = Modifier.width(4.dp))
+        AnimatedVisibility(
+          visible = !queryActive && isRoot && node.hasChildren && !expanded && node.enabledBelow > 0,
+          enter = BADGE_ENTER,
+          exit = BADGE_EXIT,
+        ) {
           Text(
             text = "${node.enabledBelow} on",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.Medium,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = scheme.onPrimaryContainer,
+            modifier =
+              Modifier.clip(CircleShape)
+                .background(scheme.primaryContainer)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
           )
         }
       }
-      if (queryActive) {
-        val path = node.relativePath.takeIf { it.contains('/') }
-        if (path != null) {
-          Text(
-            text = path,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-      }
+      val path = if (queryActive) node.relativePath.takeIf { it.contains('/') } else null
+      val subline = if (path != null) "$path · ${compactCounts(node)}" else compactCounts(node)
+      Text(
+        text = subline,
+        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+        color = metaColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
     }
-    Text(
-      text = compactCounts(node),
-      style = MaterialTheme.typography.labelSmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      maxLines = 1,
-      modifier = Modifier.padding(start = 8.dp),
-    )
-    if (!selectionActive && node.canToggle) {
-      Spacer(modifier = Modifier.width(12.dp))
-      Switch(checked = included, onCheckedChange = { onToggleEnabled() })
+    if (canExpand && !selectionActive) {
+      ExpandChevron(
+        expanded = expanded,
+        contentDescription = if (expanded) "Collapse" else "Expand",
+        tint = metaColor,
+        onClick = onExpand,
+      )
+    }
+    when {
+      selectionActive && branchSelectable ->
+        Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.size(36.dp))
+      !selectionActive && node.canToggle -> {
+        Spacer(modifier = Modifier.width(6.dp))
+        Switch(checked = included, onCheckedChange = { onToggleEnabled() })
+      }
     }
   }
 }
 
-/** Plain enabled-folder summary; expands into the enabled list so branches can stay closed. */
 @Composable
-private fun EnabledSummary(
+private fun ExpandChevron(
+  expanded: Boolean,
+  contentDescription: String,
+  tint: Color,
+  onClick: (() -> Unit)? = null,
+) {
+  val rotation =
+    animateFloatAsState(
+      targetValue = if (expanded) 180f else 0f,
+      animationSpec = CHEVRON_SPRING,
+      label = "expandChevron",
+    )
+  val boxModifier =
+    if (onClick != null) {
+      val interaction = remember { MutableInteractionSource() }
+      Modifier.size(34.dp)
+        .clip(CircleShape)
+        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+    } else {
+      Modifier.size(34.dp)
+    }
+  Box(modifier = boxModifier, contentAlignment = Alignment.Center) {
+    Icon(
+      imageVector = Icons.Default.ExpandMore,
+      contentDescription = contentDescription,
+      tint = tint,
+      modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = rotation.value },
+    )
+  }
+}
+
+@Composable
+private fun CornerTick(color: Color, modifier: Modifier = Modifier) {
+  Spacer(
+    modifier =
+      modifier.size(width = 16.dp, height = 24.dp).drawWithCache {
+        val strokePx = 1.6.dp.toPx()
+        val radiusPx = 7.dp.toPx()
+        val x = strokePx / 2f
+        val yEnd = size.height * 0.56f
+        val path =
+          Path().apply {
+            moveTo(x, 0f)
+            lineTo(x, (yEnd - radiusPx).coerceAtLeast(0f))
+            quadraticTo(x, yEnd, x + radiusPx, yEnd)
+            lineTo(size.width, yEnd)
+          }
+        val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        onDrawBehind { drawPath(path = path, color = color, style = stroke) }
+      }
+  )
+}
+
+@Composable
+private fun EnabledSummaryCard(
   enabledKeys: Set<String>,
   tiles: List<FolderTile>,
   showEnabled: Boolean,
@@ -835,80 +1042,109 @@ private fun EnabledSummary(
   modifier: Modifier = Modifier,
 ) {
   val tileByKey = remember(tiles) { tiles.associateBy { it.key } }
-  val totalItems = enabledKeys.sumOf { key -> tileByKey[key]?.let(::directItemCount) ?: 0 }
-  val rotation by
-    animateFloatAsState(
-      targetValue = if (showEnabled) 180f else 0f,
-      animationSpec = spring(stiffness = 700f, dampingRatio = 0.8f),
-      label = "enabledSummaryChevron",
+  val totalItems =
+    remember(enabledKeys, tileByKey) {
+      enabledKeys.sumOf { key -> tileByKey[key]?.let(::directItemCount) ?: 0 }
+    }
+  val sortedKeys = remember(enabledKeys) { enabledKeys.sorted() }
+  val expandTransition = updateTransition(targetState = showEnabled, label = "enabledSummary")
+  val headerCorners =
+    expandTransition.animateExpandCorners(
+      collapsedTop = 20.dp,
+      expandedTop = 22.dp,
+      collapsedBottom = 20.dp,
     )
-  Column(modifier = modifier.fillMaxWidth()) {
+  Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
     Row(
       modifier =
         Modifier.fillMaxWidth()
-          .clip(RoundedCornerShape(12.dp))
+          .pressScale(0.98f)
+          .clipAnimatedCorners(headerCorners)
+          .background(MaterialTheme.colorScheme.surfaceContainer)
           .clickable(onClick = onToggleShown)
-          .padding(horizontal = 8.dp, vertical = 10.dp),
+          .padding(horizontal = 12.dp, vertical = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Icon(
-        imageVector = Icons.Default.Check,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(20.dp),
-      )
-      Spacer(modifier = Modifier.width(10.dp))
-      Column(modifier = Modifier.weight(1f)) {
+      Box(
+        modifier =
+          Modifier.size(34.dp)
+            .clip(FILE_THUMB_SHAPE)
+            .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Default.Check,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onPrimaryContainer,
+          modifier = Modifier.size(18.dp),
+        )
+      }
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
         Text(
-          text = "${formatCount(enabledKeys.size)} folders on",
-          style = MaterialTheme.typography.titleSmall,
+          text = countLabel(enabledKeys.size, "folder on", "folders on"),
+          style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
         )
         Text(
-          text = "${formatCount(totalItems)} items directly inside them",
-          style = MaterialTheme.typography.labelSmall,
+          text = countLabel(totalItems, "item"),
+          style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
-      Icon(
-        imageVector = Icons.Default.ExpandMore,
-        contentDescription =
-          if (showEnabled) "Hide enabled folders" else "Show enabled folders",
+      ExpandChevron(
+        expanded = showEnabled,
+        contentDescription = if (showEnabled) "Hide enabled folders" else "Show enabled folders",
         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.size(22.dp).graphicsLayer { rotationZ = rotation },
       )
     }
-    AnimatedVisibility(
-      visible = showEnabled,
-      enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-      exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+    expandTransition.AnimatedVisibility(
+      visible = { it },
+      enter = EXPAND_ENTER,
+      exit = SUMMARY_EXIT,
     ) {
-      Column(modifier = Modifier.padding(start = 38.dp, end = 8.dp, bottom = 8.dp)) {
-        for (key in enabledKeys.sorted()) {
+      Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        sortedKeys.forEachIndexed { idx, key ->
           val tile = tileByKey[key]
           val relativePath = key.substringAfter(':')
           val name = tile?.name ?: relativePath.substringAfterLast('/').ifBlank { "Loose files" }
           val meta =
-            tile?.let { countLabel(directItemCount(it), "item", "items") }
-              ?: if (relativePath.isBlank()) "No direct items right now"
-              else "Not found on this device"
+            tile?.let { countLabel(directItemCount(it), "item") }
+              ?: if (relativePath.isBlank()) "0 items" else "Not found"
+          val pos =
+            if (idx == sortedKeys.lastIndex) GroupedRowPosition.Last else GroupedRowPosition.Middle
           Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            modifier =
+              Modifier.fillMaxWidth()
+                .clip(groupedRowShape(pos))
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .padding(start = 16.dp, top = 8.dp, end = 6.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
                 text = name,
                 style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
               Text(
                 text = meta,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-            TextButton(onClick = { onTurnOff(key) }) { Text("Turn off") }
+            IconButton(onClick = { onTurnOff(key) }, modifier = Modifier.size(36.dp)) {
+              Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Turn off $name",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+              )
+            }
           }
         }
       }
@@ -916,57 +1152,58 @@ private fun EnabledSummary(
   }
 }
 
-/**
- * The All files access gate, shared by the sources page and the home empty state.
- *
- * Without it the app cannot list a folder or read a document at a real path, so it is the one
- * permission this build asks for.
- */
 @Composable
 internal fun AllFilesAccessCard(onOpenSettings: () -> Unit) {
-  Surface(
-    color = MaterialTheme.colorScheme.tertiaryContainer,
-    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-    shape = MaterialTheme.shapes.large,
-    modifier = Modifier.fillMaxWidth(),
+  Column(
+    modifier =
+      Modifier.fillMaxWidth()
+        .clip(CARD_SHAPE)
+        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .padding(20.dp),
+    verticalArrangement = Arrangement.spacedBy(16.dp),
   ) {
-    Column(modifier = Modifier.padding(20.dp)) {
-      Row(
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top,
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(14.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Box(
+        modifier =
+          Modifier.size(42.dp)
+            .clip(GATE_ICON_SHAPE)
+            .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center,
       ) {
         Icon(
           imageVector = Icons.Default.Folder,
           contentDescription = null,
+          tint = MaterialTheme.colorScheme.onPrimaryContainer,
           modifier = Modifier.size(22.dp),
         )
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = "All files access is off",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-          )
-          Spacer(modifier = Modifier.height(6.dp))
-          Text(
-            text =
-              "Media Search needs it to list your folders and index the photos, videos, audio, " +
-                "and documents inside them.",
-            style = MaterialTheme.typography.bodySmall,
-          )
-        }
       }
-      Spacer(modifier = Modifier.height(16.dp))
-      Button(onClick = onOpenSettings, modifier = Modifier.align(Alignment.End)) {
-        Text("Open Settings")
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+          text = "All files access is off",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+          text = "Needed to list and index your folders.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
+    }
+    Button(
+      onClick = onOpenSettings,
+      shape = CircleShape,
+      modifier = Modifier.align(Alignment.End),
+    ) {
+      Text("Open Settings", fontWeight = FontWeight.SemiBold)
     }
   }
 }
 
-private fun countLabel(count: Int, singular: String, plural: String): String =
-  "${formatCount(count)} ${if (count == 1) singular else plural}"
-
-/** Opens this app's All files access page, falling back to the app details page. */
 internal fun openAllFilesAccessSettings(context: Context) {
   val packageUri = Uri.parse("package:${context.packageName}")
   try {
@@ -982,5 +1219,3 @@ internal fun openAllFilesAccessSettings(context: Context) {
     }
   }
 }
-
-private fun formatCount(value: Int): String = NumberFormat.getInstance(Locale.US).format(value)

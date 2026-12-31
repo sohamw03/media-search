@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
@@ -72,6 +73,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
@@ -88,6 +90,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
@@ -99,7 +102,6 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.CenterFocusStrong
@@ -110,6 +112,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Memory
@@ -120,7 +123,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -129,8 +131,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.MotionScheme
-import androidx.compose.material3.NavigationDrawerItem
-import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -1215,112 +1215,111 @@ private fun MediaSearchHomeContent(
         !showIndexes &&
         !showMediaSources &&
         !showAiModel &&
-        !showAbout,
+        !showAbout &&
+        !showUnavailableDetails,
     drawerContent = {
       val drawerScrollState = rememberScrollState()
-      ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
+      ModalDrawerSheet(
+        drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        drawerContentColor = MaterialTheme.colorScheme.onSurface,
+        drawerTonalElevation = 0.dp,
+        modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth(0.86f),
+      ) {
         Column(
           modifier =
             Modifier.weight(1f)
               .minusculeScrollbar(drawerScrollState)
-              .verticalScroll(drawerScrollState),
+              .verticalScroll(drawerScrollState)
+              .padding(horizontal = 12.dp),
         ) {
-          // 12 dp keeps the header's rounded press target off the sheet's top edge without making
-          // the title feel low.
-          Spacer(modifier = Modifier.height(12.dp))
-          // The header uses the same 12 dp item inset + 16 dp content inset as every drawer row, so
-          // the title lines up with the icons instead of floating closer to the edge. The indexing
-          // summary now lives only in the card below, so the header keeps just the title and a
-          // tighter bottom inset to avoid a dead gap above that card.
-          Column(
+          Spacer(modifier = Modifier.height(10.dp))
+          Row(
             modifier =
               Modifier.fillMaxWidth()
-                .padding(NavigationDrawerItemDefaults.ItemPadding)
-                .clip(MaterialTheme.shapes.extraLarge)
+                .clip(CircleShape)
                 .clickable {
                   drawerScope.launch { drawerState.close() }
                   goHome()
                 }
-                .padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
           ) {
             Text(
               text = "Media Search",
               style = MaterialTheme.typography.titleLarge,
               fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSurface,
             )
           }
-          // 8 dp keeps the heading close to the first group; the heading is already a distinct
-          // block, so it needs no divider of its own.
-          Spacer(modifier = Modifier.height(8.dp))
+          Spacer(modifier = Modifier.height(6.dp))
           if (showIndexingCard) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-              IndexingProgressCard(
-                indexingState = indexingState,
-                pendingCount = pendingCount,
-                expanded = indexingCardExpanded,
-                onToggleExpanded = {
-                  if (canExpandIndexingCard) indexingCardExpanded = !indexingCardExpanded
-                },
-                assetById = assetById,
-                photoLibraryService = viewModel.photoLibraryService,
-                onPause = viewModel::pauseIndexing,
-                onResume = viewModel::resumeIndexing,
-                onRetryUnavailable = viewModel::retryUnavailableAssets,
-                onShowUnavailable = { showUnavailableDetails = true },
-              )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
+            IndexingProgressCard(
+              indexingState = indexingState,
+              pendingCount = pendingCount,
+              expanded = indexingCardExpanded,
+              onToggleExpanded = {
+                if (canExpandIndexingCard) indexingCardExpanded = !indexingCardExpanded
+              },
+              assetById = assetById,
+              photoLibraryService = viewModel.photoLibraryService,
+              onPause = viewModel::pauseIndexing,
+              onResume = viewModel::resumeIndexing,
+              onRetryUnavailable = viewModel::retryUnavailableAssets,
+              onShowUnavailable = { showUnavailableDetails = true },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
           }
 
-          // Pages are drawn above the drawer, so it can stay open underneath: backing out lands on
-          // the open drawer with no close/reopen animation in between.
-          DrawerItem(Icons.Default.History, "Index") {
-            closeAllPages()
-            showIndexes = true
-          }
-          DrawerItem(Icons.Default.FolderOpen, "Media sources") {
-            closeAllPages()
-            showMediaSources = true
-          }
-          DrawerItem(Icons.Outlined.Memory, "AI Model") {
-            closeAllPages()
-            showAiModel = true
-          }
-
-          Spacer(modifier = Modifier.height(8.dp))
-          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-          Spacer(modifier = Modifier.height(8.dp))
-
-          DrawerSwitchItem(
-            icon = Icons.Default.Sync,
-            label = "Index in background",
-            supporting =
-              if (backgroundIndexingEnabled) "Runs in the background"
-              else "Only while the app is open",
-            checked = backgroundIndexingEnabled,
-            onCheckedChange = viewModel::setBackgroundIndexingEnabled,
-          )
-
-          if (hiddenIds.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-            Spacer(modifier = Modifier.height(8.dp))
-
-            DrawerItem(Icons.Default.Restore, "Index hidden files again") {
-              drawerScope.launch { drawerState.close() }
+          Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            DrawerItem(Icons.Default.History, "Index", position = GroupedRowPosition.First) {
               closeAllPages()
-              viewModel.indexRemovedMediaAgain()
+              showIndexes = true
+            }
+            DrawerItem(Icons.Default.FolderOpen, "Media sources", position = GroupedRowPosition.Middle) {
+              closeAllPages()
+              showMediaSources = true
+            }
+            DrawerItem(Icons.Outlined.Memory, "AI Model", position = GroupedRowPosition.Last) {
+              closeAllPages()
+              showAiModel = true
             }
           }
 
-          Spacer(modifier = Modifier.height(16.dp))
+          Spacer(modifier = Modifier.height(10.dp))
+
+          Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val hasHidden = hiddenIds.isNotEmpty()
+            DrawerSwitchItem(
+              icon = Icons.Default.Sync,
+              label = "Background indexing",
+              supporting =
+                if (backgroundIndexingEnabled) "Runs in background"
+                else "Only while open",
+              checked = backgroundIndexingEnabled,
+              position = if (hasHidden) GroupedRowPosition.First else GroupedRowPosition.Solo,
+              onCheckedChange = viewModel::setBackgroundIndexingEnabled,
+            )
+            if (hasHidden) {
+              DrawerItem(
+                icon = Icons.Default.Restore,
+                label = "Index hidden files again",
+                position = GroupedRowPosition.Last,
+              ) {
+                drawerScope.launch { drawerState.close() }
+                closeAllPages()
+                viewModel.indexRemovedMediaAgain()
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(12.dp))
         }
-        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-        DrawerItem(Icons.Outlined.Info, "About") {
-          closeAllPages()
-          showAbout = true
+        Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+          DrawerItem(Icons.Outlined.Info, "About", position = GroupedRowPosition.Solo) {
+            closeAllPages()
+            showAbout = true
+          }
         }
-        Spacer(modifier = Modifier.height(8.dp))
       }
     },
   ) {
@@ -2043,26 +2042,29 @@ private fun MediaSearchHomeContent(
         }
       AlertDialog(
         onDismissRequest = { showUnavailableDetails = false },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         title = { Text("Couldn't be read") },
         text = {
-          Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+          Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
             Text(
-              "These items are left out of search. Automatic indexing skips them, so they won't " +
-                "start a run every time the app opens. Retry to try them again, or hide them to " +
-                "drop them from this list.",
+              "These items are skipped by automatic indexing. Retry to try again, or hide to " +
+                "remove them from this list.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(modifier = Modifier.height(6.dp))
             if (failures.isEmpty()) {
-              Spacer(modifier = Modifier.height(12.dp))
               Text("Everything readable is indexed.", style = MaterialTheme.typography.bodyMedium)
             }
             for (item in failures) {
-              Spacer(modifier = Modifier.height(4.dp))
               Row(
                 modifier =
                   Modifier.fillMaxWidth()
-                    .clip(MaterialTheme.shapes.medium)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
                     .clickable {
                       val asset = item.asset
                       val document = item.document
@@ -2070,7 +2072,6 @@ private fun MediaSearchHomeContent(
                         when {
                           asset != null -> ShareUtils.openWith(context, asset)
                           document != null -> {
-                            // The preview is an overlay; a dialog left open would sit above it.
                             showUnavailableDetails = false
                             viewModel.openDocument(document)
                           }
@@ -2079,41 +2080,42 @@ private fun MediaSearchHomeContent(
                         Toast.makeText(context, "Could not open file", Toast.LENGTH_SHORT).show()
                       }
                     }
-                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                   Text(
                     item.name,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                   )
                   Text(
                     item.reason ?: "Couldn't be read",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                   )
-                  if (item.location.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    // The file's actual location, so tapping it open (or failing to) still tells
-                    // the user where the unreadable item lives.
+                  val parentFolder = item.location.substringBeforeLast('/', missingDelimiterValue = "")
+                  if (parentFolder.isNotBlank()) {
                     Text(
-                      item.location,
+                      parentFolder,
                       style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      maxLines = 2,
-                      overflow = TextOverflow.Ellipsis,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                      maxLines = 1,
+                      overflow = TextOverflow.StartEllipsis,
                     )
                   }
                 }
-                Icon(
-                  imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                TextButton(onClick = { viewModel.hideIds(setOf(item.id)) }) { Text("Hide") }
+                TextButton(
+                  onClick = { viewModel.hideIds(setOf(item.id)) },
+                  contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                  Text("Hide")
+                }
               }
             }
           }
@@ -2196,60 +2198,92 @@ private data class UnavailableItem(
 )
 
 @Composable
+private fun DrawerGroupedRow(
+  icon: ImageVector,
+  position: GroupedRowPosition,
+  onClick: () -> Unit,
+  content: @Composable RowScope.() -> Unit,
+) {
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .pressScale(0.975f)
+        .clip(groupedRowShape(position))
+        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .clickable(onClick = onClick)
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(11.dp),
+  ) {
+    Box(
+      modifier =
+        Modifier.size(34.dp)
+          .clip(FILE_THUMB_SHAPE)
+          .background(MaterialTheme.colorScheme.primaryContainer),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier = Modifier.size(18.dp),
+      )
+    }
+    content()
+  }
+}
+
+@Composable
 private fun DrawerItem(
   icon: ImageVector,
   label: String,
-  isDestructive: Boolean = false,
+  position: GroupedRowPosition = GroupedRowPosition.Solo,
   onClick: () -> Unit,
 ) {
-  NavigationDrawerItem(
-    label = { Text(label) },
-    icon = { Icon(icon, contentDescription = null) },
-    selected = false,
-    onClick = onClick,
-    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
-    colors =
-      if (isDestructive) {
-        NavigationDrawerItemDefaults.colors(
-          unselectedTextColor = MaterialTheme.colorScheme.error,
-          unselectedIconColor = MaterialTheme.colorScheme.error,
-        )
-      } else {
-        NavigationDrawerItemDefaults.colors()
-      },
-  )
+  DrawerGroupedRow(icon = icon, position = position, onClick = onClick) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = MaterialTheme.colorScheme.onSurface,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
+    Icon(
+      imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.size(18.dp),
+    )
+  }
 }
 
-/** A drawer row whose trailing switch (and the row itself) flips a boolean setting. */
 @Composable
 private fun DrawerSwitchItem(
   icon: ImageVector,
   label: String,
   supporting: String,
   checked: Boolean,
+  position: GroupedRowPosition = GroupedRowPosition.Solo,
   onCheckedChange: (Boolean) -> Unit,
 ) {
-  Row(
-    modifier =
-      Modifier.fillMaxWidth()
-        .padding(NavigationDrawerItemDefaults.ItemPadding)
-        .clip(MaterialTheme.shapes.extraLarge)
-        .clickable { onCheckedChange(!checked) }
-        .padding(horizontal = 16.dp, vertical = 10.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    Icon(
-      imageVector = icon,
-      contentDescription = null,
-      tint = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(modifier = Modifier.width(12.dp))
-    Column(modifier = Modifier.weight(1f)) {
-      Text(text = label, style = MaterialTheme.typography.labelLarge)
+  DrawerGroupedRow(icon = icon, position = position, onClick = { onCheckedChange(!checked) }) {
+    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
       Text(
         text = supporting,
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
       )
     }
     Switch(checked = checked, onCheckedChange = onCheckedChange)
@@ -2344,21 +2378,37 @@ private fun IndexingProgressCard(
   val previewItems = indexingState.previewItems
   val isExpandable = previewItems.isNotEmpty() || folderLabel != null
   val showExpanded = expanded && isExpandable
-  val cardShape = RoundedCornerShape(20.dp)
-  Surface(
-    shape = cardShape,
-    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+  val hasErrorFooter = unavailableCount > 0
+  val cardShape = groupedRowShape(if (hasErrorFooter) GroupedRowPosition.First else GroupedRowPosition.Solo)
+  val scheme = MaterialTheme.colorScheme
+  val darkSurface = isDarkSurface()
+  val danger = dangerColors()
+  val indicatorColor =
+    when {
+      !isRunning && !isMaintenance && hasErrorFooter ->
+        if (darkSurface) Color(0xFFC95B5B) else scheme.error
+      !isRunning && !isMaintenance && hasPending -> scheme.secondary
+      else -> if (darkSurface) Color(0xFF6B8FD6) else scheme.primary
+    }
+  val trackColor = if (darkSurface) Color(0xFF13161D) else scheme.surfaceContainerLow
+  val actionFg = if (darkSurface) Color(0xFFB4C6FF) else scheme.primary
+  Column(
     modifier = Modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(3.dp),
   ) {
-    Box(
+    Column(
       modifier =
         Modifier.fillMaxWidth()
           .clip(cardShape)
+          .background(MaterialTheme.colorScheme.surfaceContainer)
           .then(if (isExpandable) Modifier.clickable(onClick = onToggleExpanded) else Modifier)
+          .padding(14.dp),
     ) {
-      Column(modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
               text =
@@ -2367,15 +2417,19 @@ private fun IndexingProgressCard(
                   isPreparing -> "Preparing…"
                   isRunning -> "Indexing…"
                   hasPending && isPaused -> "Indexing paused"
-                  unavailableCount > 0 -> "Some items couldn't be read"
+                  unavailableCount > 0 -> "Needs attention"
                   hasPending -> "Indexing stopped"
                   else -> "Indexing complete"
                 },
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.SemiBold,
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
             )
             if (isExpandable) {
-              Spacer(modifier = Modifier.width(4.dp))
+              Spacer(modifier = Modifier.width(2.dp))
               Icon(
                 imageVector =
                   if (showExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -2387,23 +2441,16 @@ private fun IndexingProgressCard(
           }
           Text(
             text =
-              buildString {
-                if (isPreparing && totalCount == 0) {
-                  append("Scanning library…")
-                } else if (!isRunning && !isMaintenance && hasPending && !isPaused && unavailableCount == 0) {
-                  append("$pendingCount ${if (pendingCount == 1) "item" else "items"} waiting")
-                } else {
-                  append("$indexedCount of $totalCount indexed")
-                  if (unavailableCount > 0) {
-                    append(" · $unavailableCount couldn't be read (tap for details)")
-                  }
-                }
+              when {
+                isPreparing && totalCount == 0 -> "Scanning library…"
+                !isRunning && !isMaintenance && hasPending && !isPaused && unavailableCount == 0 ->
+                  "$pendingCount ${if (pendingCount == 1) "item" else "items"} waiting"
+                else -> "$indexedCount of $totalCount indexed"
               },
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier =
-              if (unavailableCount > 0) Modifier.clickable(onClick = onShowUnavailable)
-              else Modifier,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
         val action =
@@ -2414,16 +2461,13 @@ private fun IndexingProgressCard(
             else -> null
           }
         if (action != null) {
-          val actionInteraction = remember { MutableInteractionSource() }
           val iconEffectsSpec = MaterialTheme.motionScheme.slowEffectsSpec<Float>()
           val iconSpatialSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
           Box(
             modifier =
-              Modifier.size(52.dp)
+              Modifier.size(40.dp)
                 .clip(CircleShape)
                 .clickable(
-                  interactionSource = actionInteraction,
-                  indication = ripple(bounded = true, radius = 26.dp),
                   role = Role.Button,
                   onClick = {
                     when (action) {
@@ -2458,19 +2502,27 @@ private fun IndexingProgressCard(
                     IndexingCardAction.RESUME -> "Resume indexing"
                     IndexingCardAction.RETRY -> "Retry unreadable items"
                   },
-                modifier = Modifier.size(24.dp),
+                tint = actionFg,
+                modifier = Modifier.size(20.dp),
               )
             }
           }
         }
       }
-      Spacer(modifier = Modifier.height(4.dp))
+      Spacer(modifier = Modifier.height(10.dp))
+      val barModifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
       if (isPreparing || isMaintenance) {
-        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(end = 8.dp))
+        LinearProgressIndicator(
+          color = indicatorColor,
+          trackColor = trackColor,
+          modifier = barModifier,
+        )
       } else {
         LinearProgressIndicator(
           progress = { indexingState.progressFraction },
-          modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
+          color = indicatorColor,
+          trackColor = trackColor,
+          modifier = barModifier,
         )
       }
       AnimatedVisibility(
@@ -2482,7 +2534,7 @@ private fun IndexingProgressCard(
           shrinkVertically(animationSpec = MaterialTheme.motionScheme.fastSpatialSpec()) +
             fadeOut(animationSpec = MaterialTheme.motionScheme.fastEffectsSpec()),
       ) {
-        Column(modifier = Modifier.fillMaxWidth().padding(end = 8.dp)) {
+        Column(modifier = Modifier.fillMaxWidth()) {
           Spacer(modifier = Modifier.height(10.dp))
           if (folderLabel != null) {
             Row(
@@ -2515,6 +2567,37 @@ private fun IndexingProgressCard(
         }
       }
     }
+    if (hasErrorFooter) {
+      Row(
+        modifier =
+          Modifier.fillMaxWidth()
+            .pressScale(0.975f)
+            .clip(groupedRowShape(GroupedRowPosition.Last))
+            .background(danger.container)
+            .clickable(onClick = onShowUnavailable)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.ErrorOutline,
+          contentDescription = null,
+          tint = danger.content,
+          modifier = Modifier.size(16.dp),
+        )
+        Text(
+          text = "$unavailableCount couldn't be read",
+          style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+          color = danger.content,
+          modifier = Modifier.weight(1f),
+        )
+        Icon(
+          imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+          contentDescription = null,
+          tint = danger.content,
+          modifier = Modifier.size(16.dp),
+        )
+      }
     }
   }
 }
@@ -2621,8 +2704,9 @@ private fun IndexingPreviewTile(
   ) {
     val loadedBitmap = preview.bitmap
     if (loadedBitmap != null) {
+      val imageBitmap = remember(loadedBitmap) { loadedBitmap.asImageBitmap() }
       Image(
-        bitmap = loadedBitmap.asImageBitmap(),
+        bitmap = imageBitmap,
         contentDescription = null,
         contentScale = ContentScale.Crop,
         modifier = Modifier.fillMaxSize(),
