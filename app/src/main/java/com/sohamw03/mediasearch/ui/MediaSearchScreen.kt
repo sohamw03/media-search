@@ -578,47 +578,47 @@ private fun Modifier.filterSwipeSwitch(
   canStepRight: Boolean,
   onStep: (Int) -> Unit,
 ): Modifier {
+  val latestEnabled by rememberUpdatedState(enabled)
   val latestOnStep by rememberUpdatedState(onStep)
   val latestCanStepRight by rememberUpdatedState(canStepRight)
-  return if (!enabled) {
-    this
-  } else {
-    pointerInput(Unit) {
-      val slop = viewConfiguration.touchSlop
-      val thresholdPx = 64.dp.toPx()
-      val edgeGuardPx = 28.dp.toPx()
-      awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
-        if (down.position.x < edgeGuardPx || down.position.x > size.width - edgeGuardPx) {
-          return@awaitEachGesture
-        }
-        val start = down.position
-        var last = start
-        var multiTouch = false
-        var lockedHorizontal = false
-        while (true) {
-          val event = awaitPointerEvent(PointerEventPass.Main)
-          if (event.changes.size > 1) multiTouch = true
-          val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
-          last = change.position
-          val dx = last.x - start.x
-          val dy = last.y - start.y
-          if (!lockedHorizontal && !multiTouch) {
-            if (abs(dy) >= slop && abs(dy) > abs(dx) * 1.2f) return@awaitEachGesture
-            if (abs(dx) >= slop && abs(dx) > abs(dy) * 1.4f) {
-              if (dx > 0f && !latestCanStepRight) return@awaitEachGesture
-              lockedHorizontal = true
-            }
+  return pointerInput(Unit) {
+    val slop = viewConfiguration.touchSlop
+    val thresholdPx = 64.dp.toPx()
+    val edgeGuardPx = 28.dp.toPx()
+    val longPressMs = viewConfiguration.longPressTimeoutMillis
+    awaitEachGesture {
+      val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+      if (!latestEnabled) return@awaitEachGesture
+      if (down.position.x < edgeGuardPx || down.position.x > size.width - edgeGuardPx) {
+        return@awaitEachGesture
+      }
+      val start = down.position
+      var dx = 0f
+      var dy = 0f
+      var multiTouch = false
+      var lockedHorizontal = false
+      while (true) {
+        val event = awaitPointerEvent(PointerEventPass.Main)
+        if (!latestEnabled) return@awaitEachGesture
+        if (event.changes.size > 1) multiTouch = true
+        val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+        dx = change.position.x - start.x
+        dy = change.position.y - start.y
+        if (!lockedHorizontal && !multiTouch) {
+          if (change.uptimeMillis - down.uptimeMillis >= longPressMs) return@awaitEachGesture
+          if (abs(dy) >= slop && abs(dy) > abs(dx) * 1.2f) return@awaitEachGesture
+          if (abs(dx) >= slop && abs(dx) > abs(dy) * 1.4f) {
+            if (dx > 0f && !latestCanStepRight) return@awaitEachGesture
+            lockedHorizontal = true
           }
-          if (lockedHorizontal) change.consume()
-          if (!change.pressed) break
         }
-        if (multiTouch || !lockedHorizontal) return@awaitEachGesture
-        val dx = last.x - start.x
-        val dy = last.y - start.y
-        if (abs(dx) >= thresholdPx && abs(dx) > abs(dy) * 1.4f) {
-          latestOnStep(if (dx < 0f) 1 else -1)
-        }
+        if (lockedHorizontal) change.consume()
+        if (!change.pressed) break
+      }
+      if (!multiTouch && lockedHorizontal && latestEnabled &&
+        abs(dx) >= thresholdPx && abs(dx) > abs(dy) * 1.4f
+      ) {
+        latestOnStep(if (dx < 0f) 1 else -1)
       }
     }
   }
@@ -791,22 +791,33 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
     }
   }
 
+  val tileBounds = remember { TileBoundsRegistry() }
+  var cameraOrigin by remember { mutableStateOf<TileOrigin?>(null) }
+
   ReplacingPage(
     visible = isCameraActive,
     motion = OverlayMotion.FadeThrough,
     onDismiss = viewModel::closeLiveCameraSearch,
+    originBounds = cameraOrigin,
     background = {
       MediaSearchHomeContent(
         viewModel = viewModel,
         gridState = gridState,
         indexingState = indexingState,
         isCameraActive = isCameraActive,
+        tileBounds = tileBounds,
+        onOpenCamera = {
+          cameraOrigin = tileBounds.originFor(CAMERA_TRIGGER_ID)
+          viewModel.openLiveCameraSearch()
+        },
       )
     },
   ) {
     CameraSearchScreen(viewModel)
   }
 }
+
+private const val CAMERA_TRIGGER_ID = "ui:camera_trigger"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -815,6 +826,8 @@ private fun MediaSearchHomeContent(
   gridState: LazyGridState,
   indexingState: IndexingDisplayState,
   isCameraActive: Boolean,
+  tileBounds: TileBoundsRegistry,
+  onOpenCamera: () -> Unit,
 ) {
   val context = LocalContext.current
   val focusManager = LocalFocusManager.current
@@ -896,7 +909,6 @@ private fun MediaSearchHomeContent(
   val gridBottomPadding =
     with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
 
-  val tileBounds = remember { TileBoundsRegistry() }
   var viewerOrigin by remember { mutableStateOf<TileOrigin?>(null) }
   var previewOrigin by remember { mutableStateOf<TileOrigin?>(null) }
 
@@ -1758,7 +1770,7 @@ private fun MediaSearchHomeContent(
             onRemoveSearchAttachment = viewModel::removeSearchAttachment,
             onCameraSearch = {
               focusManager.clearFocus()
-              viewModel.openLiveCameraSearch()
+              onOpenCamera()
             },
             onPickFiles = {
               focusManager.clearFocus()
@@ -2246,7 +2258,7 @@ private fun DrawerItem(
       style = MaterialTheme.typography.titleSmall,
       fontWeight = FontWeight.SemiBold,
       color = MaterialTheme.colorScheme.onSurface,
-      maxLines = 1,
+      maxLines = 2,
       overflow = TextOverflow.Ellipsis,
       modifier = Modifier.weight(1f),
     )
@@ -3039,6 +3051,7 @@ private fun FloatingSearchBar(
                 contentDescription = "Search with camera",
                 onClick = onCameraSearch,
                 enabled = canSearchMedia && !isRecording,
+                modifier = Modifier.trackTileBounds(CAMERA_TRIGGER_ID, SEARCH_BAR_ACTION_SIZE / 2),
               )
               SearchBarIconButton(
                 icon = Icons.Default.Add,
@@ -3070,6 +3083,7 @@ private fun SearchBarIconButton(
   contentDescription: String,
   onClick: () -> Unit,
   enabled: Boolean = true,
+  modifier: Modifier = Modifier,
 ) {
   val interactionSource = remember { MutableInteractionSource() }
   // Big, soft ripple: it spills past the 48 dp target instead of being clipped to a tight circle.
@@ -3079,7 +3093,8 @@ private fun SearchBarIconButton(
     else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
   Box(
     modifier =
-      Modifier.size(SEARCH_BAR_ACTION_SIZE)
+      modifier
+        .size(SEARCH_BAR_ACTION_SIZE)
         .clickable(
           interactionSource = interactionSource,
           indication = indication,
@@ -3394,6 +3409,7 @@ private fun HoldToRecordButton(
   onStop: () -> Unit,
   onCancel: () -> Unit,
 ) {
+  val latestEnabled by rememberUpdatedState(enabled)
   val latestOnStart by rememberUpdatedState(onStart)
   val latestOnStop by rememberUpdatedState(onStop)
   val latestOnCancel by rememberUpdatedState(onCancel)
@@ -3436,33 +3452,39 @@ private fun HoldToRecordButton(
             }
           }
         }
-        .pointerInput(enabled) {
-          if (!enabled) return@pointerInput
+        .pointerInput(Unit) {
           awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
+            if (!latestEnabled) return@awaitEachGesture
             val center = Offset(size.width / 2f, size.height / 2f)
             if (!latestOnStart()) return@awaitEachGesture
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             down.consume()
             var cancelled = false
-            while (true) {
-              val event = awaitPointerEvent()
-              val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
-              if (!pointer.pressed) {
-                pointer.consume()
-                if (cancelled) latestOnCancel() else latestOnStop()
-                break
-              }
-              val distance = (pointer.position - center).getDistance()
-              if (distance > holdThresholdPx) {
-                if (!cancelled) {
-                  cancelled = true
-                  haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            var ended = false
+            try {
+              while (true) {
+                val event = awaitPointerEvent()
+                val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!pointer.pressed) {
+                  pointer.consume()
+                  ended = true
+                  if (cancelled) latestOnCancel() else latestOnStop()
+                  break
                 }
-              } else {
-                cancelled = false
+                val distance = (pointer.position - center).getDistance()
+                if (distance > holdThresholdPx) {
+                  if (!cancelled) {
+                    cancelled = true
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                  }
+                } else {
+                  cancelled = false
+                }
+                pointer.consume()
               }
-              pointer.consume()
+            } finally {
+              if (!ended) latestOnCancel()
             }
           }
         },

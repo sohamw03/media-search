@@ -52,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -138,7 +139,10 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
 
   val isPaused by viewModel.isCameraSearchPaused.collectAsState()
   val isSearching by viewModel.isCameraSearching.collectAsState()
+  val cameraOverlaySettled = LocalOverlaySettled.current
   var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
+  val tileBounds = remember { TileBoundsRegistry() }
+  var previewOrigin by remember { mutableStateOf<TileOrigin?>(null) }
 
   // Latched so the viewer keeps its photo and stable pager list while open and while animating out.
   var viewerContentId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -197,12 +201,14 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
   }
   val openResultAsset: (PhotoAsset) -> Unit = { asset ->
     focusManager.clearFocus()
+    previewOrigin = tileBounds.originFor(asset.id)
     viewerSnapshotAssets = stripResults.map { it.asset }
     viewerContentId = asset.id
     viewerAssetId = asset.id
   }
 
-  Box(modifier = Modifier.fillMaxSize()) {
+  CompositionLocalProvider(LocalTileBoundsRegistry provides tileBounds) {
+    Box(modifier = Modifier.fillMaxSize()) {
     if (isLandscape) {
       Row(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
@@ -227,25 +233,28 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             )
           } else {
             val analysisPaused = isPaused || stripHeld
-            LiveCameraView(
-              onBitmap = { bitmap, imageProxy ->
-                if (!analysisPaused) {
-                  viewModel.processCameraFrame(bitmap)
-                } else {
-                  bitmap.recycle()
-                }
-                imageProxy.close()
-              },
-              cameraSelector = cameraSelector,
-              preferredSize = 720,
-              isPaused = isPaused || viewerAssetId != null,
-              skipFramesWhilePaused = true,
-              shouldAnalyzeFrame = { !analysisPaused && viewModel.canAcceptCameraFrame() },
-              onError = viewModel::closeLiveCameraSearch,
-              fallBackToAvailableCamera = true,
-              captureController = captureController,
-              modifier = Modifier.fillMaxSize(),
-            )
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+            if (cameraOverlaySettled) {
+              LiveCameraView(
+                onBitmap = { bitmap, imageProxy ->
+                  if (!analysisPaused) {
+                    viewModel.processCameraFrame(bitmap)
+                  } else {
+                    bitmap.recycle()
+                  }
+                  imageProxy.close()
+                },
+                cameraSelector = cameraSelector,
+                preferredSize = 720,
+                isPaused = isPaused || viewerAssetId != null,
+                skipFramesWhilePaused = true,
+                shouldAnalyzeFrame = { !analysisPaused && viewModel.canAcceptCameraFrame() },
+                onError = viewModel::closeLiveCameraSearch,
+                fallBackToAvailableCamera = true,
+                captureController = captureController,
+                modifier = Modifier.fillMaxSize(),
+              )
+            }
 
             Row(
               modifier =
@@ -357,6 +366,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
                     match = match,
                     photoLibraryService = viewModel.photoLibraryService,
                     onClick = { openResultAsset(match.asset) },
+                    modifier = Modifier.trackTileBounds(match.asset.id, 12.dp),
                   )
                 }
               }
@@ -403,30 +413,32 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             )
           }
         } else {
-          Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+          Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
             // The preview keeps moving while the strip is browsed; only analysis holds still.
             val analysisPaused = isPaused || stripHeld
-            LiveCameraView(
-              onBitmap = { bitmap, imageProxy ->
-                if (!analysisPaused) {
-                  viewModel.processCameraFrame(bitmap)
-                } else {
-                  bitmap.recycle()
-                }
-                imageProxy.close()
-              },
-              cameraSelector = cameraSelector,
-              // The embedder downsizes to 960 anyway; a 720 analysis stream cuts the per-frame
-              // bitmap/TGA cost roughly in half without hurting match quality.
-              preferredSize = 720,
-              isPaused = isPaused || viewerAssetId != null,
-              skipFramesWhilePaused = true,
-              shouldAnalyzeFrame = { !analysisPaused && viewModel.canAcceptCameraFrame() },
-              onError = viewModel::closeLiveCameraSearch,
-              fallBackToAvailableCamera = true,
-              captureController = captureController,
-              modifier = Modifier.fillMaxSize(),
-            )
+            if (cameraOverlaySettled) {
+              LiveCameraView(
+                onBitmap = { bitmap, imageProxy ->
+                  if (!analysisPaused) {
+                    viewModel.processCameraFrame(bitmap)
+                  } else {
+                    bitmap.recycle()
+                  }
+                  imageProxy.close()
+                },
+                cameraSelector = cameraSelector,
+                // The embedder downsizes to 960 anyway; a 720 analysis stream cuts the per-frame
+                // bitmap/TGA cost roughly in half without hurting match quality.
+                preferredSize = 720,
+                isPaused = isPaused || viewerAssetId != null,
+                skipFramesWhilePaused = true,
+                shouldAnalyzeFrame = { !analysisPaused && viewModel.canAcceptCameraFrame() },
+                onError = viewModel::closeLiveCameraSearch,
+                fallBackToAvailableCamera = true,
+                captureController = captureController,
+                modifier = Modifier.fillMaxSize(),
+              )
+            }
 
             Box(
               modifier =
@@ -515,6 +527,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
                     match = match,
                     photoLibraryService = viewModel.photoLibraryService,
                     onClick = { openResultAsset(match.asset) },
+                    modifier = Modifier.trackTileBounds(match.asset.id, 12.dp),
                   )
                 }
               }
@@ -534,6 +547,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
       onDismiss = { viewerAssetId = null },
       dismissImmediately = true,
       blockBackgroundTouches = false,
+      originBounds = previewOrigin,
     ) {
       val contentId = viewerContentId
       if (contentId != null && resultAssets.any { it.id == contentId }) {
@@ -542,6 +556,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
           startAssetId = contentId,
           photoLibraryService = viewModel.photoLibraryService,
           onDismiss = { viewerAssetId = null },
+          onCurrentAssetChanged = { id -> previewOrigin = tileBounds.originFor(id) },
           onFindSimilar = { asset ->
             viewerAssetId = null
             viewModel.closeLiveCameraSearch()
@@ -550,6 +565,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
           loadEmbedding = viewModel::fetchRecordEmbedding,
         )
       }
+    }
     }
   }
 }

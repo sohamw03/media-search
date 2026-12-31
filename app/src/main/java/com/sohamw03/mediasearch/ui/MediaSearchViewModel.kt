@@ -1319,6 +1319,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isRefreshingFolders = MutableStateFlow(false)
   val isRefreshingFolders: StateFlow<Boolean> = _isRefreshingFolders.asStateFlow()
 
+  private val _foldersLoaded = MutableStateFlow(false)
+  val foldersLoaded: StateFlow<Boolean> = _foldersLoaded.asStateFlow()
+
   private val _isApplyingFolderChanges = MutableStateFlow(false)
   val isApplyingFolderChanges: StateFlow<Boolean> = _isApplyingFolderChanges.asStateFlow()
 
@@ -1347,6 +1350,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       } catch (e: Exception) {
         Log.e(TAG, "Could not load folders", e)
       } finally {
+        _foldersLoaded.value = true
         _isLoadingFolders.value = false
       }
     }
@@ -1370,6 +1374,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
       } catch (e: Exception) {
         Log.e(TAG, "Could not refresh folders", e)
       } finally {
+        _foldersLoaded.value = true
         _isRefreshingFolders.value = false
       }
     }

@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -235,7 +234,6 @@ internal fun BoxScope.BottomActionScrim(
         .align(Alignment.BottomCenter)
         .fillMaxWidth()
         .background(scrim)
-        .navigationBarsPadding()
         .padding(start = 12.dp, top = 16.dp, end = 12.dp, bottom = 12.dp),
     content = content,
   )
@@ -668,6 +666,7 @@ fun DocumentEntryCard(
     modifier =
       modifier
         .fillMaxWidth()
+        .pressScale(0.975f)
         .clip(SOLO_ROW_SHAPE)
         .background(MaterialTheme.colorScheme.surfaceContainer)
         .clickable(onClick = onClick)

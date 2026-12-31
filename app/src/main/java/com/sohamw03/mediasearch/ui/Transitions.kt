@@ -75,6 +75,8 @@ val LocalTileBoundsRegistry = staticCompositionLocalOf<TileBoundsRegistry?> { nu
 
 val LocalOverlayDismissing = staticCompositionLocalOf { false }
 
+val LocalOverlaySettled = staticCompositionLocalOf { true }
+
 @Composable
 fun Modifier.trackTileBounds(id: String, cornerRadius: Dp): Modifier {
   val registry = LocalTileBoundsRegistry.current ?: return this
@@ -142,27 +144,79 @@ private fun OverlayPredictiveBackHandler(
   }
 }
 
+private fun Modifier.revealClipLayer(
+  progress: Animatable<Float, *>,
+  origin: TileOrigin,
+  exiting: Boolean,
+  exitAlpha: () -> Float = { 1f },
+): Modifier =
+  fillMaxSize()
+    .graphicsLayer {
+      val p = progress.value.coerceIn(0f, 1f)
+      val t = 1f - p
+      val revealAlpha = if (exiting) 1f - p * p * (3f - 2f * p) else 1f - p * p * p
+      alpha = revealAlpha.coerceIn(0f, 1f) * exitAlpha()
+      if (p > 0.001f && size.width > 0f && size.height > 0f) {
+        val r = origin.rect
+        shape =
+          LerpRoundRectShape(
+            left = lerp(r.left, 0f, t),
+            top = lerp(r.top, 0f, t),
+            right = lerp(r.right, size.width, t),
+            bottom = lerp(r.bottom, size.height, t),
+            radius = lerp(origin.cornerRadiusPx, 0f, t),
+          )
+        clip = true
+      } else {
+        clip = false
+      }
+    }
+    .graphicsLayer {
+      val p = progress.value.coerceIn(0f, 1f)
+      if (p > 0.001f && size.width > 0f && size.height > 0f) {
+        val r = origin.rect
+        val startScale = maxOf(r.width / size.width, r.height / size.height).coerceIn(0.28f, 1f)
+        val s = lerp(startScale, 1f, 1f - p * 0.45f)
+        transformOrigin = TransformOrigin.Center
+        scaleX = s
+        scaleY = s
+        translationX = (r.center.x - size.width * 0.5f) * p * 0.35f
+        translationY = (r.center.y - size.height * 0.5f) * p * 0.35f
+      }
+    }
+
 @Composable
 fun ReplacingPage(
   visible: Boolean,
   motion: OverlayMotion,
   onDismiss: () -> Unit,
+  originBounds: TileOrigin? = null,
   background: @Composable () -> Unit,
   content: @Composable () -> Unit,
 ) {
   var pageRendered by remember { mutableStateOf(false) }
   var backgroundVisible by remember { mutableStateOf(true) }
+  var exiting by remember { mutableStateOf(false) }
   val progress = remember { Animatable(1f) }
+  val revealOrigin = if (motion == OverlayMotion.FadeThrough) originBounds else null
 
   LaunchedEffect(visible) {
     if (visible) {
-      pageRendered = true
+      if (!pageRendered) {
+        progress.snapTo(1f)
+        pageRendered = true
+        withFrameNanos { }
+      }
+      exiting = false
       progress.animateTo(0f, tween(durationMillis = EnterMillis, easing = FastOutSlowInEasing))
       backgroundVisible = false
     } else if (pageRendered) {
       backgroundVisible = true
+      exiting = true
+      withFrameNanos { }
       progress.animateTo(1f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
       pageRendered = false
+      exiting = false
     } else {
       backgroundVisible = true
     }
@@ -187,9 +241,17 @@ fun ReplacingPage(
         } else {
           Modifier
         }
+      val layerModifier =
+        if (revealOrigin != null) {
+          Modifier.revealClipLayer(progress, revealOrigin, exiting)
+        } else {
+          Modifier.fillMaxSize().overlayMotionLayer(motion, progress)
+        }
       Box(modifier = Modifier.fillMaxSize().then(barrier)) {
-        Box(modifier = Modifier.fillMaxSize().overlayMotionLayer(motion, progress)) {
-          content()
+        CompositionLocalProvider(
+          LocalOverlaySettled provides (visible && !backgroundVisible && !exiting)
+        ) {
+          Box(modifier = layerModifier) { content() }
         }
       }
     }
@@ -208,6 +270,7 @@ fun PredictiveBackOverlay(
 ) {
   var rendered by remember { mutableStateOf(false) }
   var dismissing by remember { mutableStateOf(false) }
+  var exiting by remember { mutableStateOf(false) }
   val progress = remember { Animatable(1f) }
   val dismissAlpha = remember { Animatable(1f) }
   val revealOrigin = if (motion == OverlayMotion.FadeThrough) originBounds else null
@@ -220,9 +283,11 @@ fun PredictiveBackOverlay(
         withFrameNanos { }
       }
       dismissing = false
+      exiting = false
       dismissAlpha.snapTo(1f)
       progress.animateTo(0f, tween(durationMillis = EnterMillis, easing = FastOutSlowInEasing))
     } else if (rendered) {
+      exiting = true
       if (dismissImmediately) {
         dismissing = true
         withFrameNanos { }
@@ -233,9 +298,11 @@ fun PredictiveBackOverlay(
         }
         rendered = false
         dismissing = false
+        exiting = false
       } else {
         progress.animateTo(1f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
         rendered = false
+        exiting = false
       }
     }
   }
@@ -252,41 +319,9 @@ fun PredictiveBackOverlay(
 
     val layerModifier =
       if (revealOrigin != null) {
-        Modifier.fillMaxSize()
-          .graphicsLayer {
-            val p = progress.value.coerceIn(0f, 1f)
-            val t = 1f - p
-            val exitAlpha = if (dismissImmediately) dismissAlpha.value else 1f
-            alpha = (1f - p * p * p).coerceIn(0f, 1f) * exitAlpha
-            if (p > 0.001f && size.width > 0f && size.height > 0f) {
-              val r = revealOrigin.rect
-              shape =
-                LerpRoundRectShape(
-                  left = lerp(r.left, 0f, t),
-                  top = lerp(r.top, 0f, t),
-                  right = lerp(r.right, size.width, t),
-                  bottom = lerp(r.bottom, size.height, t),
-                  radius = lerp(revealOrigin.cornerRadiusPx, 0f, t),
-                )
-              clip = true
-            } else {
-              clip = false
-            }
-          }
-          .graphicsLayer {
-            val p = progress.value.coerceIn(0f, 1f)
-            if (p > 0.001f && size.width > 0f && size.height > 0f) {
-              val r = revealOrigin.rect
-              val startScale =
-                maxOf(r.width / size.width, r.height / size.height).coerceIn(0.28f, 1f)
-              val s = lerp(startScale, 1f, 1f - p * 0.45f)
-              transformOrigin = TransformOrigin.Center
-              scaleX = s
-              scaleY = s
-              translationX = (r.center.x - size.width * 0.5f) * p * 0.35f
-              translationY = (r.center.y - size.height * 0.5f) * p * 0.35f
-            }
-          }
+        Modifier.revealClipLayer(progress, revealOrigin, exiting) {
+          if (dismissImmediately) dismissAlpha.value else 1f
+        }
       } else {
         Modifier.fillMaxSize().overlayMotionLayer(motion, progress) {
           if (dismissImmediately) dismissAlpha.value else 1f
@@ -302,6 +337,6 @@ fun PredictiveBackOverlay(
 }
 
 private const val EnterMillis = 340
-private const val ExitMillis = 260
-private const val CommitMillis = 180
+private const val ExitMillis = 300
+private const val CommitMillis = 200
 private const val SettleMillis = 280

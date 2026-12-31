@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -94,7 +95,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -193,6 +196,7 @@ fun MediaSourcesScreen(
   val enabledKeys by viewModel.enabledFolderKeys.collectAsState()
   val isLoading by viewModel.isLoadingFolders.collectAsState()
   val isRefreshing by viewModel.isRefreshingFolders.collectAsState()
+  val foldersLoaded by viewModel.foldersLoaded.collectAsState()
   val isApplying by viewModel.isApplyingFolderChanges.collectAsState()
   val applyError by viewModel.folderApplyError.collectAsState()
   val hasStorageAccess by viewModel.allFilesGranted.collectAsState()
@@ -380,19 +384,22 @@ fun MediaSourcesScreen(
       return@Scaffold
     }
 
-    if (isLoading && tiles.isEmpty()) {
+    if (tiles.isEmpty() && (isLoading || isRefreshing || !foldersLoaded)) {
       Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
         CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
       }
       return@Scaffold
     }
 
-    Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+    Box(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
       val listState = rememberLazyListState()
+      val density = LocalDensity.current
+      var bottomBarHeight by remember { mutableStateOf(96.dp) }
       LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize().minusculeScrollbar(listState),
-        contentPadding = PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 104.dp),
+        contentPadding =
+          PaddingValues(start = 12.dp, top = 4.dp, end = 12.dp, bottom = bottomBarHeight + 8.dp),
       ) {
         item(key = "search", contentType = "search") {
           FolderSearchField(
@@ -469,7 +476,10 @@ fun MediaSourcesScreen(
         }
       }
 
-      BottomActionScrim {
+      BottomActionScrim(
+        modifier =
+          Modifier.onSizeChanged { size -> bottomBarHeight = with(density) { size.height.toDp() } }
+      ) {
         if (selection.isActive) {
           SourceSelectionBar(
             canTurnOn = selection.ids.any { it !in enabledKeys },
