@@ -51,13 +51,17 @@ object ModelStore {
   /** Expected SHA-256 digest of the pinned model revision. */
   const val MODEL_SHA256 = "e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c"
 
+  const val HF_REPO_ORG = "litert-community"
+  const val HF_REPO_NAME = "embeddinggemma-2-740m-litert-lm"
+
   /** HuggingFace commit this app pins the model to. */
   const val HF_COMMIT = "86b903a293f96d042bb92e1b7af333d94114458f"
 
+  const val HF_REPO_URL = "https://huggingface.co/$HF_REPO_ORG/$HF_REPO_NAME/tree/$HF_COMMIT"
+
   /** Direct (resolve) URL for the model file. */
   const val DOWNLOAD_URL =
-    "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/" +
-      "$HF_COMMIT/$MODEL_FILE_NAME"
+    "https://huggingface.co/$HF_REPO_ORG/$HF_REPO_NAME/resolve/$HF_COMMIT/$MODEL_FILE_NAME"
 
   /** HTTP 416, which a resume request past the end of the file receives. */
   private const val HTTP_RANGE_NOT_SATISFIABLE = 416

@@ -1,6 +1,13 @@
 package com.sohamw03.mediasearch.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Build
+import android.widget.Toast
+import androidx.core.net.toUri
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -277,6 +284,27 @@ internal fun formatDuration(durationMs: Long): String {
 
 internal fun formatDate(dateTakenMs: Long): String =
   SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(Date(dateTakenMs))
+
+internal fun openExternalUrl(context: Context, url: String) {
+  try {
+    context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+  } catch (_: Exception) {
+    Toast.makeText(context, "Could not open link", Toast.LENGTH_SHORT).show()
+  }
+}
+
+internal fun copyTextToClipboard(
+  context: Context,
+  label: String,
+  text: String,
+  toastMessage: String,
+) {
+  val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+  clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+  if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+    Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+  }
+}
 
 private suspend fun AwaitPointerEventScope.awaitReleaseOrSlop(
   pointerId: PointerId,
