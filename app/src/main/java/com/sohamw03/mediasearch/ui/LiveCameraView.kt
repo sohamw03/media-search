@@ -1,8 +1,6 @@
 package com.sohamw03.mediasearch.ui
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.Handler
@@ -10,8 +8,6 @@ import android.os.Looper
 import android.util.Log
 import android.util.Size
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraInfoUnavailableException
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -23,46 +19,56 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sohamw03.mediasearch.R
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
-/**
- * Handle to the still-capture use case bound by [LiveCameraView].
- *
- * Stills are captured with [ImageCapture] instead of reusing an analysis frame: analysis frames
- * are downscaled for the embedder and may be mid-exposure, while a capture gives the same frame
- * the system camera would save. [capture] hands back a bitmap already rotated (and mirrored for
- * the front camera) to match the preview, on the main thread.
- */
+private const val TAG = "LiveCameraView"
+private val CAMERA_EXECUTOR = Dispatchers.Default.asExecutor()
+private val CAMERA_PREVIEW_FADE_SPEC = tween<Float>(durationMillis = 180)
+private val CAPTURE_RESOLUTION_SELECTOR =
+  ResolutionSelector.Builder()
+    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+    .setResolutionStrategy(
+      ResolutionStrategy(
+        Size(1440, 1080),
+        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+      )
+    )
+    .build()
+
 @Stable
 class LiveCameraCaptureController {
   private var imageCapture: ImageCapture? = null
@@ -70,11 +76,9 @@ class LiveCameraCaptureController {
   private var bindGeneration = 0
   private val mainHandler = Handler(Looper.getMainLooper())
 
-  /** True while a capture use case is bound and able to take a picture. */
   var isReady by mutableStateOf(false)
     private set
 
-  /** True from the shutter tap until its bitmap, or a failure, arrives. */
   var isCapturing by mutableStateOf(false)
     private set
 
@@ -86,10 +90,6 @@ class LiveCameraCaptureController {
     if (useCase == null) isCapturing = false
   }
 
-  /**
-   * Takes one still. Returns false when the camera is not ready or a capture is already running.
-   * The callbacks run on the main thread; the caller owns the bitmap.
-   */
   fun capture(onCaptured: (Bitmap) -> Unit, onFailure: () -> Unit): Boolean {
     val useCase = imageCapture
     if (useCase == null || isCapturing) return false
@@ -98,28 +98,30 @@ class LiveCameraCaptureController {
     val generation = bindGeneration
     try {
       useCase.takePicture(
-        Dispatchers.Default.asExecutor(),
+        CAMERA_EXECUTOR,
         object : ImageCapture.OnImageCapturedCallback() {
           override fun onCaptureSuccess(image: ImageProxy) {
             val bitmap =
               try {
                 image.toDisplayBitmap(mirror)
               } catch (e: Exception) {
-                Log.e("LiveCameraView", "Could not decode the captured frame", e)
+                Log.e(TAG, "Could not decode the captured frame", e)
                 null
               } finally {
                 image.close()
               }
             mainHandler.post {
-              // A rebound camera means this capture belongs to a lens that is no longer in use.
-              if (generation != bindGeneration) return@post
+              if (generation != bindGeneration) {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+                return@post
+              }
               isCapturing = false
-              if (bitmap != null) onCaptured(bitmap) else onFailure()
+              if (bitmap != null && !bitmap.isRecycled) onCaptured(bitmap) else onFailure()
             }
           }
 
           override fun onError(exception: ImageCaptureException) {
-            Log.e("LiveCameraView", "Still capture failed", exception)
+            Log.e(TAG, "Still capture failed", exception)
             mainHandler.post {
               if (generation != bindGeneration) return@post
               isCapturing = false
@@ -129,7 +131,7 @@ class LiveCameraCaptureController {
         },
       )
     } catch (e: Exception) {
-      Log.e("LiveCameraView", "Could not start still capture", e)
+      Log.e(TAG, "Could not start still capture", e)
       isCapturing = false
       return false
     }
@@ -145,17 +147,19 @@ private data class PreviewFrameState(
 )
 
 private class PreviewFramePool {
-  private val buffers = arrayOfNulls<Bitmap>(2)
+  private val buffers = arrayOfNulls<Bitmap>(3)
   private var nextIndex = 0
   private var packedBytes: ByteArray? = null
+  @Volatile private var released = false
 
   @Synchronized
-  fun copyFrom(imageProxy: ImageProxy): Bitmap {
+  fun copyFrom(imageProxy: ImageProxy): Bitmap? {
+    if (released) return null
     val width = imageProxy.width
     val height = imageProxy.height
+    if (width <= 0 || height <= 0) return null
     var bitmap = buffers[nextIndex]
     if (bitmap == null || bitmap.width != width || bitmap.height != height || bitmap.isRecycled) {
-      bitmap?.recycle()
       bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
       buffers[nextIndex] = bitmap
     }
@@ -186,10 +190,8 @@ private class PreviewFramePool {
 
   @Synchronized
   fun release() {
-    for (i in buffers.indices) {
-      buffers[i]?.recycle()
-      buffers[i] = null
-    }
+    released = true
+    buffers.fill(null)
     packedBytes = null
   }
 }
@@ -199,124 +201,112 @@ fun LiveCameraView(
   onBitmap: (Bitmap, ImageProxy) -> Unit,
   modifier: Modifier = Modifier,
   preferredSize: Int = 500,
-  @ImageAnalysis.OutputImageFormat
-  outputImageFormat: Int = ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888,
-  renderPreview: Boolean = true,
   cameraSelector: CameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA,
   isPaused: Boolean = false,
   onError: (() -> Unit)? = null,
-  fallBackToAvailableCamera: Boolean = false,
-  skipFramesWhilePaused: Boolean = false,
   shouldAnalyzeFrame: () -> Boolean = { true },
   captureController: LiveCameraCaptureController? = null,
 ) {
   val context = LocalContext.current
-  val scope = rememberCoroutineScope()
   val lifecycleOwner = LocalLifecycleOwner.current
-  var previewFrame by remember { mutableStateOf<PreviewFrameState?>(null) }
-  var frameSeq by remember { mutableLongStateOf(0L) }
-  var cameraProvider: ProcessCameraProvider? by remember { mutableStateOf(null) }
+  val previewFrameState = remember { mutableStateOf<PreviewFrameState?>(null) }
+  val hasPreviewFrame by remember { derivedStateOf { previewFrameState.value != null } }
+  val frameSeq = remember { AtomicLong(0L) }
+  val disposed = remember { AtomicBoolean(false) }
+  val mainHandler = remember { Handler(Looper.getMainLooper()) }
+  val cameraProviderRef = remember { arrayOfNulls<ProcessCameraProvider>(1) }
   val previewPool = remember { PreviewFramePool() }
 
   val currentOnBitmap by rememberUpdatedState(onBitmap)
   val currentIsPaused by rememberUpdatedState(isPaused)
-  val currentSkipFramesWhilePaused by rememberUpdatedState(skipFramesWhilePaused)
   val currentShouldAnalyzeFrame by rememberUpdatedState(shouldAnalyzeFrame)
   val currentOnError by rememberUpdatedState(onError)
 
-  val launchCamera = {
-    scope.launch {
-      cameraProvider =
-        startCamera(
-          context = context,
-          lifecycleOwner = lifecycleOwner,
-          onFrame = { previewBitmap, rotationDegrees, mirrorHorizontally, imageProxy ->
-            if (!currentIsPaused && renderPreview) {
-              val seq = ++frameSeq
-              previewFrame =
-                PreviewFrameState(
-                  imageBitmap = previewBitmap.asImageBitmap(),
-                  rotationDegrees = rotationDegrees,
-                  mirrorHorizontally = mirrorHorizontally,
-                  frameSeq = seq,
-                )
-            }
-            if (currentShouldAnalyzeFrame()) {
-              val upright =
-                createUprightBitmap(previewBitmap, rotationDegrees, mirrorHorizontally)
-              currentOnBitmap(upright, imageProxy)
-            } else {
-              imageProxy.close()
-            }
-          },
-          previewPool = previewPool,
-          preferredSize = preferredSize,
-          outputImageFormat = outputImageFormat,
-          cameraSelector = cameraSelector,
-          fallBackToAvailableCamera = fallBackToAvailableCamera,
-          shouldSkipFrame = { currentSkipFramesWhilePaused && currentIsPaused },
-          onError = currentOnError,
-          captureController = captureController,
-        )
-    }
-  }
-
-  val liveCameraPermissionLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { permissionGranted ->
-      if (permissionGranted) {
-        launchCamera()
-      }
-    }
-
-  LaunchedEffect(cameraSelector) {
-    when (PackageManager.PERMISSION_GRANTED) {
-      ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) -> {
-        launchCamera()
-      }
-      else -> {
-        liveCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-      }
-    }
+  LaunchedEffect(cameraSelector, lifecycleOwner) {
+    if (!context.hasCameraPermission()) return@LaunchedEffect
+    startCamera(
+      context = context,
+      lifecycleOwner = lifecycleOwner,
+      onProviderReady = { provider -> cameraProviderRef[0] = provider },
+      isDisposed = { disposed.get() },
+      onFrame = { previewBitmap, rotationDegrees, mirrorHorizontally, imageProxy ->
+        if (disposed.get()) {
+          imageProxy.close()
+          return@startCamera
+        }
+        if (!currentIsPaused) {
+          val nextFrame =
+            PreviewFrameState(
+              imageBitmap = previewBitmap.asImageBitmap(),
+              rotationDegrees = rotationDegrees,
+              mirrorHorizontally = mirrorHorizontally,
+              frameSeq = frameSeq.incrementAndGet(),
+            )
+          mainHandler.post {
+            if (!disposed.get()) previewFrameState.value = nextFrame
+          }
+        }
+        if (!disposed.get() && currentShouldAnalyzeFrame() && !previewBitmap.isRecycled) {
+          val upright =
+            createUprightBitmap(previewBitmap, rotationDegrees, mirrorHorizontally)
+          currentOnBitmap(upright, imageProxy)
+        } else {
+          imageProxy.close()
+        }
+      },
+      previewPool = previewPool,
+      preferredSize = preferredSize,
+      cameraSelector = cameraSelector,
+      shouldSkipFrame = { disposed.get() || currentIsPaused },
+      onError = { currentOnError?.invoke() },
+      captureController = captureController,
+    )
   }
 
   DisposableEffect(Unit) {
     onDispose {
-      cameraProvider?.unbindAll()
+      disposed.set(true)
+      mainHandler.removeCallbacksAndMessages(null)
+      runCatching { cameraProviderRef[0]?.unbindAll() }
+      cameraProviderRef[0] = null
       captureController?.bind(null, mirror = false)
       previewPool.release()
     }
   }
 
-  if (renderPreview) {
-    Row(modifier = modifier.background(Color.Black), horizontalArrangement = Arrangement.Center) {
-      val frame = previewFrame
-      if (frame != null) {
-        Canvas(modifier = Modifier.fillMaxSize().clipToBounds()) {
-          // Read frameSeq so Compose redraws when the pooled bitmap is updated in place.
-          @Suppress("UNUSED_VARIABLE") val seq = frame.frameSeq
-          val ib = frame.imageBitmap
-          val srcW = ib.width.toFloat()
-          val srcH = ib.height.toFloat()
-          val rotated = frame.rotationDegrees % 180 != 0
-          val orientedW = if (rotated) srcH else srcW
-          val orientedH = if (rotated) srcW else srcH
-          val scale = maxOf(size.width / orientedW, size.height / orientedH)
-          withTransform({
-            translate(left = size.width / 2f, top = size.height / 2f)
-            if (frame.mirrorHorizontally) {
-              scale(scaleX = -1f, scaleY = 1f, pivot = androidx.compose.ui.geometry.Offset.Zero)
-            }
-            if (frame.rotationDegrees != 0) {
-              rotate(
-                degrees = frame.rotationDegrees.toFloat(),
-                pivot = androidx.compose.ui.geometry.Offset.Zero,
-              )
-            }
-            scale(scaleX = scale, scaleY = scale, pivot = androidx.compose.ui.geometry.Offset.Zero)
-            translate(left = -srcW / 2f, top = -srcH / 2f)
-          }) {
-            drawImage(image = ib)
+  val frameAlphaState =
+    animateFloatAsState(
+      targetValue = if (hasPreviewFrame) 1f else 0f,
+      animationSpec = CAMERA_PREVIEW_FADE_SPEC,
+      label = "cameraPreviewFade",
+    )
+  Box(modifier = modifier.background(CAMERA_SHEET_BG)) {
+    if (hasPreviewFrame) {
+      Canvas(
+        modifier =
+          Modifier.fillMaxSize().clipToBounds().graphicsLayer { alpha = frameAlphaState.value },
+      ) {
+        val frame = previewFrameState.value ?: return@Canvas
+        val ib = frame.imageBitmap
+        val srcW = ib.width.toFloat()
+        val srcH = ib.height.toFloat()
+        if (srcW <= 0f || srcH <= 0f) return@Canvas
+        val rotated = frame.rotationDegrees % 180 != 0
+        val orientedW = if (rotated) srcH else srcW
+        val orientedH = if (rotated) srcW else srcH
+        val scale = maxOf(size.width / orientedW, size.height / orientedH)
+        withTransform({
+          translate(left = size.width / 2f, top = size.height / 2f)
+          if (frame.mirrorHorizontally) {
+            scale(scaleX = -1f, scaleY = 1f, pivot = Offset.Zero)
           }
+          if (frame.rotationDegrees != 0) {
+            rotate(degrees = frame.rotationDegrees.toFloat(), pivot = Offset.Zero)
+          }
+          scale(scaleX = scale, scaleY = scale, pivot = Offset.Zero)
+          translate(left = -srcW / 2f, top = -srcH / 2f)
+        }) {
+          drawImage(image = ib)
         }
       }
     }
@@ -326,24 +316,22 @@ fun LiveCameraView(
 private suspend fun startCamera(
   context: Context,
   lifecycleOwner: LifecycleOwner,
+  onProviderReady: (ProcessCameraProvider) -> Unit,
+  isDisposed: () -> Boolean,
   onFrame: (Bitmap, Int, Boolean, ImageProxy) -> Unit,
   previewPool: PreviewFramePool,
   preferredSize: Int,
-  @ImageAnalysis.OutputImageFormat outputImageFormat: Int,
   cameraSelector: CameraSelector,
-  fallBackToAvailableCamera: Boolean,
   shouldSkipFrame: () -> Boolean,
-  onError: (() -> Unit)? = null,
-  captureController: LiveCameraCaptureController? = null,
-): ProcessCameraProvider {
+  onError: () -> Unit,
+  captureController: LiveCameraCaptureController?,
+) {
   val cameraProvider = ProcessCameraProvider.awaitInstance(context)
+  onProviderReady(cameraProvider)
+  currentCoroutineContext().ensureActive()
+  if (isDisposed()) return
 
-  val effectiveCameraSelector =
-    if (fallBackToAvailableCamera) {
-      resolveAvailableCameraSelector(cameraProvider, cameraSelector)
-    } else {
-      cameraSelector
-    }
+  val effectiveCameraSelector = resolveAvailableCameraSelector(cameraProvider, cameraSelector)
   val mirrorHorizontally = effectiveCameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA
 
   captureController?.bind(null, mirror = false)
@@ -360,17 +348,21 @@ private suspend fun startCamera(
   val imageAnalysis =
     ImageAnalysis.Builder()
       .setResolutionSelector(resolutionSelector)
-      .setOutputImageFormat(outputImageFormat)
+      .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
       .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
       .build()
       .also {
-        it.setAnalyzer(Dispatchers.Default.asExecutor()) { imageProxy ->
+        it.setAnalyzer(CAMERA_EXECUTOR) { imageProxy ->
           if (shouldSkipFrame()) {
             imageProxy.close()
             return@setAnalyzer
           }
           try {
             val previewBitmap = previewPool.copyFrom(imageProxy)
+            if (previewBitmap == null) {
+              imageProxy.close()
+              return@setAnalyzer
+            }
             onFrame(previewBitmap, imageProxy.imageInfo.rotationDegrees, mirrorHorizontally, imageProxy)
           } catch (t: Throwable) {
             imageProxy.close()
@@ -379,25 +371,15 @@ private suspend fun startCamera(
         }
       }
 
-  // Stills are bounded well above the 1024 px search size but far below the sensor's full
-  // resolution, so decoding a capture stays cheap. 4:3 is the usual still-photo shape.
-  val captureResolutionSelector =
-    ResolutionSelector.Builder()
-      .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-      .setResolutionStrategy(
-        ResolutionStrategy(
-          Size(1440, 1080),
-          ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
-        )
-      )
-      .build()
   val imageCapture =
     ImageCapture.Builder()
       .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-      .setResolutionSelector(captureResolutionSelector)
+      .setResolutionSelector(CAPTURE_RESOLUTION_SELECTOR)
       .build()
 
   try {
+    currentCoroutineContext().ensureActive()
+    if (isDisposed()) return
     cameraProvider.unbindAll()
     cameraProvider.bindToLifecycle(
       lifecycleOwner,
@@ -405,19 +387,22 @@ private suspend fun startCamera(
       imageAnalysis,
       imageCapture,
     )
-    captureController?.bind(imageCapture, mirror = mirrorHorizontally)
+    if (!isDisposed()) {
+      captureController?.bind(imageCapture, mirror = mirrorHorizontally)
+    } else {
+      cameraProvider.unbindAll()
+    }
+  } catch (e: CancellationException) {
+    throw e
   } catch (exc: Exception) {
-    Log.e("LiveCameraView", "Failed to start camera", exc)
-    Toast.makeText(context, R.string.camera_init_failed, Toast.LENGTH_LONG).show()
-    onError?.invoke()
+    Log.e(TAG, "Failed to start camera", exc)
+    if (!isDisposed()) {
+      Toast.makeText(context, R.string.camera_init_failed, Toast.LENGTH_LONG).show()
+      onError()
+    }
   }
-  return cameraProvider
 }
 
-/**
- * Applies [ImageProxy.imageInfo] rotation and front-camera mirroring to a frame, so previews and
- * captured stills both show the same upright, un-flipped image.
- */
 private fun ImageProxy.toDisplayBitmap(mirrorHorizontally: Boolean): Bitmap {
   val raw = toBitmap()
   val upright = createUprightBitmap(raw, imageInfo.rotationDegrees, mirrorHorizontally)
@@ -430,23 +415,17 @@ private fun createUprightBitmap(
   rotationDegrees: Int,
   mirrorHorizontally: Boolean,
 ): Bitmap {
-  val matrix = Matrix()
-  if (rotationDegrees != 0) {
-    matrix.postRotate(rotationDegrees.toFloat())
-  }
-  if (mirrorHorizontally) {
-    matrix.postScale(-1f, 1f)
-  }
-  if (matrix.isIdentity) {
+  if (rotationDegrees == 0 && !mirrorHorizontally) {
     return source.copy(Bitmap.Config.ARGB_8888, false)
   }
+  val matrix =
+    Matrix().apply {
+      if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+      if (mirrorHorizontally) postScale(-1f, 1f)
+    }
   return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
 }
 
-/**
- * Returns [cameraSelector] if the device has that camera, otherwise the front or back camera,
- * whichever is available. Falls back to [cameraSelector] if neither is available.
- */
 private fun resolveAvailableCameraSelector(
   cameraProvider: ProcessCameraProvider,
   cameraSelector: CameraSelector,
@@ -454,7 +433,7 @@ private fun resolveAvailableCameraSelector(
   fun hasCamera(selector: CameraSelector): Boolean =
     try {
       cameraProvider.hasCamera(selector)
-    } catch (e: CameraInfoUnavailableException) {
+    } catch (_: CameraInfoUnavailableException) {
       false
     }
   return when {

@@ -65,6 +65,7 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -102,7 +103,8 @@ private const val PREVIEW_MAX_INPUT_BYTES = 800_000L
 private const val PREVIEW_MAX_CHARS = 200_000
 
 /** Minimum spacing between live-camera inferences; frames are dropped, never queued. */
-private const val CAMERA_FRAME_MIN_INTERVAL_MS = 400L
+private const val CAMERA_FRAME_MIN_INTERVAL_MS = 1_200L
+private const val CAMERA_SEARCH_RESULT_LIMIT = 100
 
 /** Longest typed query text; attached document text is split by the multimodal embedder. */
 private const val MAX_QUERY_CHARS = 256
@@ -126,9 +128,6 @@ private const val MIN_ASSET_REFRESH_GAP_MS = 1_000L
  * syncs the screen folds in the worker's recently indexed IDs instead of scanning the store.
  */
 private const val INDEX_SYNC_MIN_INTERVAL_MS = 5_000L
-
-/** One search hit: the device asset plus its cosine similarity to the query. */
-data class MatchedAssetResult(val asset: PhotoAsset, val similarity: Float? = null)
 
 /** One item in the unified library or text-search result grid. */
 sealed interface LibraryGridItem {
@@ -745,9 +744,9 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     if (filters == _mediaTypeFilters.value) return
     _mediaTypeFilters.value = filters
     AppPreferences.setMediaTypeFilters(getApplication(), filters.map { it.name }.toSet())
-    // Filters are applied during scoring, so an active query must run again to reach matches that
-    // were previously below the unfiltered top-1000 cut.
-    if (_searchText.value.isNotBlank() || _searchAttachments.value.isNotEmpty()) {
+    if (_isLiveCameraSearchActive.value) {
+      rescoreLiveCameraResults()
+    } else if (_searchText.value.isNotBlank() || _searchAttachments.value.isNotEmpty()) {
       launchSearch(immediate = true)
     }
   }
@@ -1770,10 +1769,11 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * the new query runs on the main screen.
    */
   fun searchWithCapturedPhoto(bitmap: Bitmap) {
+    if (bitmap.isRecycled) return
     exitSelectionMode()
     viewModelScope.launch {
       if (_searchAttachments.value.size >= MAX_SEARCH_ATTACHMENTS) {
-        bitmap.recycle()
+        if (!bitmap.isRecycled) bitmap.recycle()
         Toast.makeText(
             getApplication(),
             "Up to $MAX_SEARCH_ATTACHMENTS files can be attached",
@@ -1788,7 +1788,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
             try {
               saveCameraCapture(bitmap)
             } finally {
-              bitmap.recycle()
+              if (!bitmap.isRecycled) bitmap.recycle()
             }
           }
         } catch (e: CancellationException) {
@@ -2272,42 +2272,34 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     return cachedDocumentMap
   }
 
-  /**
-   * Maps retrieval hits of every kind into grid items.
-   *
-   * Search runs over one shared multimodal index, so a text query, an image, a document, or an
-   * audio clip is scored against every record the same way. Documents are never dropped here:
-   * an image query can legitimately match the text embedded from a PDF, and a document query can
-   * match photos and audio. Type filters are a browsing choice applied later by the UI, not a
-   * retrieval restriction.
-   */
-  private suspend fun updateSearchResults(results: List<SemanticRetrievalResult>) {
-    val generation = searchGeneration
+  private suspend fun mapRetrievalResults(
+    results: List<SemanticRetrievalResult>,
+  ): List<LibraryGridItem> {
     val assetMap = currentAssetMap()
     val documentMap = currentDocumentMap()
-    // Mapping hundreds of hits and sorting them off the main thread keeps typing smooth while
-    // results land.
-    val matched =
-      withContext(Dispatchers.Default) {
-        results
-          .mapNotNull { result ->
-            documentMap[result.id]?.let { document ->
-              return@mapNotNull DocumentGridItem(
-                document = document,
-                similarity = result.similarityScore ?: 0f,
-              )
-            }
-              if (result.id.startsWith(DOCUMENT_ID_PREFIX)) return@mapNotNull null
-              val asset =
-                assetMap[result.id]
-                  ?: if (assetMap.isEmpty()) photoLibraryService.fetchAsset(result.id) else null
-              asset?.let { MediaGridItem(asset = it, similarity = result.similarityScore ?: 0f) }
+    return withContext(Dispatchers.Default) {
+      results
+        .mapNotNull { result ->
+          documentMap[result.id]?.let { document ->
+            return@mapNotNull DocumentGridItem(
+              document = document,
+              similarity = result.similarityScore ?: 0f,
+            )
           }
-          .distinctBy { it.id }
-          .sortedByDescending { it.similarity ?: 0f }
-      }
-    // clearSearch() bumps the generation without taking the search mutex; without this check a
-    // mapping that was already underway could publish results after the field was cleared.
+          if (result.id.startsWith(DOCUMENT_ID_PREFIX)) return@mapNotNull null
+          val asset =
+            assetMap[result.id]
+              ?: if (assetMap.isEmpty()) photoLibraryService.fetchAsset(result.id) else null
+          asset?.let { MediaGridItem(asset = it, similarity = result.similarityScore ?: 0f) }
+        }
+        .distinctBy { it.id }
+        .sortedByDescending { it.similarity ?: 0f }
+    }
+  }
+
+  private suspend fun updateSearchResults(results: List<SemanticRetrievalResult>) {
+    val generation = searchGeneration
+    val matched = mapRetrievalResults(results)
     if (generation != searchGeneration) return
     if (_searchAttachments.value.isEmpty()) {
       lastTextQuery = _searchText.value.trim()
@@ -2353,99 +2345,127 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
   private val _isCameraSearchPaused = MutableStateFlow(false)
   val isCameraSearchPaused: StateFlow<Boolean> = _isCameraSearchPaused.asStateFlow()
 
-  private val _cameraSearchResults = MutableStateFlow<List<MatchedAssetResult>>(emptyList())
-  val cameraSearchResults: StateFlow<List<MatchedAssetResult>> = _cameraSearchResults.asStateFlow()
+  private val _cameraSearchResults = MutableStateFlow<List<LibraryGridItem>>(emptyList())
+  val cameraSearchResults: StateFlow<List<LibraryGridItem>> = _cameraSearchResults.asStateFlow()
 
-  private val _isCameraSearching = MutableStateFlow(false)
-  val isCameraSearching: StateFlow<Boolean> = _isCameraSearching.asStateFlow()
+  private val isCameraSearching = AtomicBoolean(false)
 
   private var cameraSearchJob: Job? = null
-  private var lastCameraFrameAtMs = 0L
+  private var cameraRescoreJob: Job? = null
+  @Volatile private var lastCameraFrameAtMs = 0L
+  @Volatile private var lastCameraEmbedding: FloatArray? = null
+  @Volatile private var cameraSessionGeneration = 0
+
+  private fun isCameraSessionActive(sessionGen: Int): Boolean =
+    sessionGen == cameraSessionGeneration && _isLiveCameraSearchActive.value
+
+  private fun resetCameraSession() {
+    cameraSessionGeneration++
+    cameraSearchJob?.cancel()
+    cameraRescoreJob?.cancel()
+    lastCameraFrameAtMs = 0L
+    lastCameraEmbedding = null
+    isCameraSearching.set(false)
+  }
 
   fun openLiveCameraSearch() {
     exitSelectionMode()
+    resetCameraSession()
     _isLiveCameraSearchActive.value = true
     _isCameraSearchPaused.value = false
     _cameraSearchResults.value = emptyList()
-    _isCameraSearching.value = false
   }
 
   fun closeLiveCameraSearch() {
-    cameraSearchJob?.cancel()
+    resetCameraSession()
     _isLiveCameraSearchActive.value = false
-    _isCameraSearching.value = false
-    // Results are left in place so the screen keeps its content while it animates out; the next
-    // open clears them.
   }
 
   fun toggleCameraSearchPause() {
     _isCameraSearchPaused.value = !_isCameraSearchPaused.value
   }
 
-  fun canAcceptCameraFrame(): Boolean {
-    if (_isCameraSearchPaused.value || !_isLiveCameraSearchActive.value) return false
-    if (MediaIndexingCoordinator.isForegroundQueryActive || _isCameraSearching.value) return false
-    return SystemClock.elapsedRealtime() - lastCameraFrameAtMs >= CAMERA_FRAME_MIN_INTERVAL_MS
+  fun canAcceptCameraFrame(): Boolean =
+    !_isCameraSearchPaused.value &&
+      _isLiveCameraSearchActive.value &&
+      !MediaIndexingCoordinator.isForegroundQueryActive &&
+      !isCameraSearching.get() &&
+      SystemClock.elapsedRealtime() - lastCameraFrameAtMs >= CAMERA_FRAME_MIN_INTERVAL_MS
+
+  private fun rescoreLiveCameraResults() {
+    val embedding = lastCameraEmbedding ?: return
+    if (!_isLiveCameraSearchActive.value || ModelStore.modelPathOrNull() == null) return
+    val sessionGen = cameraSessionGeneration
+    cameraRescoreJob?.cancel()
+    cameraRescoreJob =
+      viewModelScope.launch {
+        try {
+          val results =
+            MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
+              service.retrieveByEmbedding(
+                embedding,
+                limit = CAMERA_SEARCH_RESULT_LIMIT,
+                kinds = activeRetrievalKinds(),
+              )
+            }
+          if (!isCameraSessionActive(sessionGen)) return@launch
+          _cameraSearchResults.value = mapRetrievalResults(results)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "Camera filter rescore failed", e)
+        }
+      }
   }
 
   fun processCameraFrame(bitmap: Bitmap) {
-    if (_isCameraSearchPaused.value || !_isLiveCameraSearchActive.value) {
-      bitmap.recycle()
-      return
-    }
-    // A typed query owns the shared engine; never make it wait behind a camera frame.
-    if (MediaIndexingCoordinator.isForegroundQueryActive) {
-      bitmap.recycle()
-      return
-    }
-    // Backpressure: at most one inference per interval, with no queue of stale frames.
+    if (bitmap.isRecycled) return
     val now = SystemClock.elapsedRealtime()
-    if (now - lastCameraFrameAtMs < CAMERA_FRAME_MIN_INTERVAL_MS) {
-      bitmap.recycle()
+    if (
+      _isCameraSearchPaused.value ||
+        !_isLiveCameraSearchActive.value ||
+        MediaIndexingCoordinator.isForegroundQueryActive ||
+        ModelStore.modelPathOrNull() == null ||
+        now - lastCameraFrameAtMs < CAMERA_FRAME_MIN_INTERVAL_MS ||
+        !isCameraSearching.compareAndSet(false, true)
+    ) {
+      if (!bitmap.isRecycled) bitmap.recycle()
       return
     }
-    // Only one in-flight frame at a time; frames that arrive meanwhile are dropped.
-    if (!_isCameraSearching.compareAndSet(expect = false, update = true)) {
-      bitmap.recycle()
-      return
-    }
+    val sessionGen = cameraSessionGeneration
     lastCameraFrameAtMs = now
     cameraSearchJob =
       viewModelScope.launch {
         try {
-          if (ModelStore.modelPathOrNull() == null) return@launch
           val imageData =
             try {
               withContext(Dispatchers.Default) { ImageUtils.encodeTga(bitmap) }
             } finally {
-              bitmap.recycle()
+              if (!bitmap.isRecycled) bitmap.recycle()
             }
+          if (!isCameraSessionActive(sessionGen)) return@launch
           val results =
             MediaIndexingCoordinator.withVectorStore(getApplication()) { service ->
-              service.retrieveEntities(imageData, limit = 100)
-            }
-          val assetMap = currentAssetMap()
-          val matched =
-            withContext(Dispatchers.Default) {
-              results
-                .mapNotNull { result ->
-                  val asset =
-                    assetMap[result.id]
-                      ?: if (assetMap.isEmpty()) photoLibraryService.fetchAsset(result.id) else null
-                  asset?.let {
-                    MatchedAssetResult(asset = it, similarity = result.similarityScore ?: 0f)
-                  }
-                }
-                .distinctBy { it.asset.id }
-                .sortedByDescending { it.similarity ?: 0f }
-            }
-          _cameraSearchResults.value = matched
+              val queryVec = service.embedImage(imageData)
+              if (!isCameraSessionActive(sessionGen)) return@withVectorStore null
+              lastCameraEmbedding = queryVec
+              service.retrieveByEmbedding(
+                queryVec,
+                limit = CAMERA_SEARCH_RESULT_LIMIT,
+                kinds = activeRetrievalKinds(),
+              )
+            } ?: return@launch
+          if (!isCameraSessionActive(sessionGen)) return@launch
+          _cameraSearchResults.value = mapRetrievalResults(results)
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
           Log.e(TAG, "Camera search inference failed", e)
         } finally {
-          _isCameraSearching.value = false
+          if (sessionGen == cameraSessionGeneration) {
+            lastCameraFrameAtMs = SystemClock.elapsedRealtime()
+            isCameraSearching.set(false)
+          }
         }
       }
   }

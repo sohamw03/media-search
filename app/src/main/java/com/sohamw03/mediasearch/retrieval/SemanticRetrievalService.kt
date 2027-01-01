@@ -1296,14 +1296,17 @@ open class SemanticRetrievalService(
     }
   }
 
+  open suspend fun embedImage(imageData: ByteArray): FloatArray =
+    withContext(ioDispatcher) { generateEmbeddingForImage(imageData) }
+
   open suspend fun retrieveEntities(
     imageData: ByteArray,
     seedId: String? = null,
     limit: Int = 1000,
+    kinds: Set<RetrievalKind>? = null,
   ): List<SemanticRetrievalResult> {
-    val queryVec = withContext(ioDispatcher) { generateEmbeddingForImage(imageData) }
-    // Ask for one extra hit so excluding the seed still leaves a full page.
-    val results = searchMemory(queryVec, if (seedId != null) limit + 1 else limit)
+    val queryVec = embedImage(imageData)
+    val results = searchMemory(queryVec, if (seedId != null) limit + 1 else limit, kinds)
     return if (seedId != null) results.filter { it.id != seedId }.take(limit) else results
   }
 

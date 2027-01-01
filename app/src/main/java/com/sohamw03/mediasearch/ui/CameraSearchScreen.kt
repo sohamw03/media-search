@@ -1,75 +1,64 @@
 package com.sohamw03.mediasearch.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -81,30 +70,125 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sohamw03.mediasearch.common.findActivity
 import com.sohamw03.mediasearch.common.openAppDetailsSettings
-import com.sohamw03.mediasearch.photolibrary.PhotoAsset
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 
-/** How long the strip stays still after the user lets go before live results resume. */
-private const val BROWSE_HOLD_MS = 3_000L
+internal const val CAMERA_BROWSE_HOLD_MS = 3_000L
+internal const val CAMERA_DISMISS_DRAG_DP = 110f
+internal const val CAMERA_DISMISS_VELOCITY_PX = 1_400f
+internal val CAMERA_SHEET_BG = Color(0xFF0E1015)
 
-/**
- * Fullscreen live camera search: frames are embedded on the fly and matched against the index,
- * with the top hits shown in a carousel at the bottom.
- */
+private val GLASS_FILL = Color(0xA6111318)
+private val GRAB_HANDLE_COLOR = Color.White.copy(alpha = 0.50f)
+private val CAPTURE_RING_READY = Color.White.copy(alpha = 0.94f)
+private val CAPTURE_RING_DISABLED = Color.White.copy(alpha = 0.4f)
+private val CAPTURE_TRACK_BG = Color.Black.copy(alpha = 0.24f)
+private val CAPTURE_INNER_DISABLED = Color.White.copy(alpha = 0.45f)
+private val CAPTURE_SPINNER_COLOR = Color.Black.copy(alpha = 0.7f)
+private val STATUS_COLOR_SPEC = tween<Color>(180)
+private val LIVE_BADGE_PULSE_SPEC =
+  infiniteRepeatable<Float>(
+    animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+    repeatMode = RepeatMode.Reverse,
+  )
+private val SHEET_SCRIM =
+  Brush.verticalGradient(
+    0f to Color(0x470A0C12),
+    0.26f to Color.Transparent,
+    0.58f to Color.Transparent,
+    1f to Color(0xA80A0C12),
+  )
+
+internal fun Context.hasCameraPermission(): Boolean =
+  ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+    PackageManager.PERMISSION_GRANTED
+
+private fun Modifier.glassCircle(background: Color = GLASS_FILL): Modifier =
+  clip(CircleShape).background(background)
+
 @Composable
-fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
-  val context = LocalContext.current
-  val focusManager = LocalFocusManager.current
-  var useFrontCamera by rememberSaveable { mutableStateOf(false) }
-  val cameraSelector =
-    if (useFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-  var hasCameraPermission by remember {
-    mutableStateOf(
-      ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-        PackageManager.PERMISSION_GRANTED
+internal fun LiveStatusBadge(
+  isPaused: Boolean,
+  isPulsing: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val scheme = MaterialTheme.colorScheme
+  val containerColor by
+    animateColorAsState(
+      targetValue =
+        if (isPaused) scheme.surfaceContainerHigh else scheme.primaryContainer.copy(alpha = 0.78f),
+      animationSpec = STATUS_COLOR_SPEC,
+      label = "liveBadgeBg",
+    )
+  val textColor by
+    animateColorAsState(
+      targetValue = if (isPaused) scheme.onSurfaceVariant else scheme.onPrimaryContainer,
+      animationSpec = STATUS_COLOR_SPEC,
+      label = "liveBadgeFg",
+    )
+  val dotColor = if (isPaused) scheme.onSurfaceVariant.copy(alpha = 0.7f) else scheme.primary
+  val haloAlphaState =
+    if (!isPaused && isPulsing) {
+      rememberInfiniteTransition(label = "liveBadgePulse")
+        .animateFloat(
+          initialValue = 0.15f,
+          targetValue = 0.45f,
+          animationSpec = LIVE_BADGE_PULSE_SPEC,
+          label = "liveBadgeHaloAlpha",
+        )
+    } else {
+      null
+    }
+
+  Row(
+    modifier =
+      modifier
+        .pressScale(0.95f)
+        .clip(CircleShape)
+        .background(containerColor)
+        .clickable(role = Role.Button, onClick = onClick)
+        .padding(horizontal = 10.dp, vertical = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(5.dp),
+  ) {
+    Box(modifier = Modifier.size(10.dp), contentAlignment = Alignment.Center) {
+      if (!isPaused) {
+        Box(
+          modifier =
+            Modifier.size(10.dp)
+              .graphicsLayer { alpha = haloAlphaState?.value ?: 0f }
+              .background(dotColor, CircleShape),
+        )
+      }
+      Box(modifier = Modifier.size(5.dp).background(dotColor, CircleShape))
+    }
+    Text(
+      text = if (isPaused) "Paused" else "Live",
+      style = MaterialTheme.typography.labelSmall,
+      fontWeight = FontWeight.SemiBold,
+      color = textColor,
     )
   }
+}
+
+@Composable
+internal fun LiveCameraSheetContent(
+  viewModel: MediaSearchViewModel,
+  bindCamera: Boolean,
+  isUserPaused: Boolean,
+  isFeedPaused: Boolean,
+  isAnalysisPaused: Boolean,
+  useFrontCamera: Boolean,
+  onToggleCamera: () -> Unit,
+  onClose: () -> Unit,
+  showGrabHandle: Boolean = true,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val cameraSelector =
+    if (useFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+
+  var hasCameraPermission by remember { mutableStateOf(context.hasCameraPermission()) }
   var cameraPermanentlyDenied by remember { mutableStateOf(false) }
   val permissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -121,14 +205,12 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
             )
       }
     }
-  val lifecycleOwner = LocalLifecycleOwner.current
+
   DisposableEffect(lifecycleOwner) {
     val observer =
       LifecycleEventObserver { _, event ->
         if (event == Lifecycle.Event.ON_RESUME) {
-          val granted =
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-              PackageManager.PERMISSION_GRANTED
+          val granted = context.hasCameraPermission()
           hasCameraPermission = granted
           if (granted) cameraPermanentlyDenied = false
         }
@@ -137,454 +219,204 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
-  val isPaused by viewModel.isCameraSearchPaused.collectAsState()
-  val isSearching by viewModel.isCameraSearching.collectAsState()
-  val indexedIds by viewModel.indexedIds.collectAsState()
-  val cameraOverlaySettled = LocalOverlaySettled.current
-  var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
-  val tileBounds = remember { TileBoundsRegistry() }
-  var previewOrigin by remember { mutableStateOf<TileOrigin?>(null) }
-
-  // Latched so the viewer keeps its photo and stable pager list while open and while animating out.
-  var viewerContentId by rememberSaveable { mutableStateOf<String?>(null) }
-  var viewerSnapshotAssets by remember { mutableStateOf<List<PhotoAsset>>(emptyList()) }
-
-  val carouselListState = rememberLazyListState()
   val captureController = remember { LiveCameraCaptureController() }
-
-  // Freeze live updates once a drag actually starts, and for a short while after it settles.
-  // Nothing here touches the list before touch slop, so a slow drag is never cancelled.
-  var isScrollingStrip by remember { mutableStateOf(false) }
-  LaunchedEffect(carouselListState) {
-    snapshotFlow { carouselListState.isScrollInProgress }.collectLatest { scrolling ->
-      if (scrolling) {
-        isScrollingStrip = true
-      } else {
-        delay(BROWSE_HOLD_MS)
-        isScrollingStrip = false
-      }
-    }
-  }
-  // An open viewer holds the strip too, so closing it returns to the same results.
-  val stripHeld = isScrollingStrip || viewerAssetId != null
-
-  // Collect results outside composition so inference updates do not recompose the whole camera
-  // screen while the strip is held. `pendingResults` is only read by effects, so writing it does
-  // not invalidate composition.
-  var stripResults by remember { mutableStateOf<List<MatchedAssetResult>>(emptyList()) }
-  var pendingResults by remember { mutableStateOf<List<MatchedAssetResult>>(emptyList()) }
-  val latestStripHeld by rememberUpdatedState(stripHeld)
-  LaunchedEffect(viewModel) {
-    viewModel.cameraSearchResults.collect { latest ->
-      pendingResults = latest
-      if (!latestStripHeld) stripResults = latest.distinctBy { it.asset.id }
-    }
-  }
-  LaunchedEffect(stripHeld) {
-    if (!stripHeld) stripResults = pendingResults.distinctBy { it.asset.id }
-  }
-
-  val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-  val requestCameraAccess = {
-    if (cameraPermanentlyDenied) {
-      openAppDetailsSettings(context)
-    } else {
-      permissionLauncher.launch(Manifest.permission.CAMERA)
-    }
-  }
-  val capturePhoto = {
-    captureController.capture(
-      onCaptured = viewModel::searchWithCapturedPhoto,
-      onFailure = {
-        Toast.makeText(context, "Could not capture a photo", Toast.LENGTH_SHORT).show()
-      },
-    )
-  }
-  val openResultAsset: (PhotoAsset) -> Unit = { asset ->
-    focusManager.clearFocus()
-    previewOrigin = tileBounds.originFor(asset.id)
-    viewerSnapshotAssets = stripResults.map { it.asset }
-    viewerContentId = asset.id
-    viewerAssetId = asset.id
-  }
-
-  CompositionLocalProvider(LocalTileBoundsRegistry provides tileBounds) {
-    Box(modifier = Modifier.fillMaxSize()) {
-    if (isLandscape) {
-      Row(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-          if (!hasCameraPermission) {
-            IconButton(
-              onClick = viewModel::closeLiveCameraSearch,
-              modifier =
-                Modifier.align(Alignment.TopStart)
-                  .windowInsetsPadding(
-                    WindowInsets.statusBars
-                      .union(WindowInsets.displayCutout)
-                      .only(WindowInsetsSides.Top + WindowInsetsSides.Start)
-                  )
-                  .padding(8.dp),
-            ) {
-              Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-            }
-            CameraPermissionPrompt(
-              cameraPermanentlyDenied = cameraPermanentlyDenied,
-              onRequestAccess = requestCameraAccess,
-              modifier = Modifier.align(Alignment.Center),
-            )
-          } else {
-            val analysisPaused = isPaused || stripHeld
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black))
-            if (cameraOverlaySettled) {
-              LiveCameraView(
-                onBitmap = { bitmap, imageProxy ->
-                  if (!analysisPaused) {
-                    viewModel.processCameraFrame(bitmap)
-                  } else {
-                    bitmap.recycle()
-                  }
-                  imageProxy.close()
-                },
-                cameraSelector = cameraSelector,
-                preferredSize = 720,
-                isPaused = isPaused || viewerAssetId != null,
-                skipFramesWhilePaused = true,
-                shouldAnalyzeFrame = { !analysisPaused && viewModel.canAcceptCameraFrame() },
-                onError = viewModel::closeLiveCameraSearch,
-                fallBackToAvailableCamera = true,
-                captureController = captureController,
-                modifier = Modifier.fillMaxSize(),
-              )
-            }
-
-            Row(
-              modifier =
-                Modifier.align(Alignment.TopStart)
-                  .fillMaxWidth()
-                  .windowInsetsPadding(
-                    WindowInsets.statusBars
-                      .union(WindowInsets.displayCutout)
-                      .only(WindowInsetsSides.Top + WindowInsetsSides.Start)
-                  )
-                  .padding(horizontal = 12.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Surface(
-                shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.45f),
-                modifier =
-                  Modifier.size(44.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = viewModel::closeLiveCameraSearch),
-              ) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                  Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White,
-                  )
-                }
-              }
-              Text(
-                text =
-                  if (stripResults.isNotEmpty()) {
-                    "Finding similar photos…"
-                  } else {
-                    "Point the camera at something to find similar photos"
-                  },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
-              )
-              Spacer(modifier = Modifier.width(72.dp))
-            }
-
-            if (isSearching) {
-              LinearProgressIndicator(
-                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                color = MaterialTheme.colorScheme.primary,
-              )
-            }
-
-            Column(
-              modifier =
-                Modifier.align(Alignment.CenterEnd)
-                  .fillMaxHeight()
-                  .windowInsetsPadding(
-                    WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)
-                  )
-                  .padding(horizontal = 16.dp, vertical = 20.dp),
-              verticalArrangement = Arrangement.SpaceBetween,
-              horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-              CameraSwitchButton(onClick = { useFrontCamera = !useFrontCamera })
-              CaptureButton(
-                isReady = captureController.isReady,
-                isCapturing = captureController.isCapturing,
-                onCapture = { capturePhoto() },
-              )
-              CameraPauseButton(
-                isPaused = isPaused,
-                onClick = viewModel::toggleCameraSearchPause,
-              )
-            }
-          }
-        }
-
-        Box(
-          modifier =
-            Modifier.fillMaxHeight()
-              .background(MaterialTheme.colorScheme.surfaceContainerLow)
-              .windowInsetsPadding(
-                WindowInsets.systemBars
-                  .union(WindowInsets.displayCutout)
-                  .only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.End)
-              )
-        ) {
-          Box(
-            modifier = Modifier.width(140.dp).fillMaxHeight(),
-            contentAlignment = Alignment.Center,
-          ) {
-            if (stripResults.isEmpty()) {
-              Text(
-                text = "Similar photos will appear here",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 12.dp),
-              )
-            } else {
-              LazyColumn(
-                state = carouselListState,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxSize(),
-              ) {
-                items(stripResults, contentType = { "camera-result" }) { match ->
-                  CameraSearchResultTile(
-                    match = match,
-                    photoLibraryService = viewModel.photoLibraryService,
-                    onClick = { openResultAsset(match.asset) },
-                    modifier = Modifier.trackTileBounds(match.asset.id, 12.dp),
-                  )
-                }
-              }
-            }
-          }
-        }
-      }
-    } else {
-      Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-        // Header
-        Row(
-          modifier =
-            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          IconButton(onClick = viewModel::closeLiveCameraSearch) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-          }
-          Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              Icon(
-                imageVector = Icons.Filled.PhotoCamera,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(20.dp),
-              )
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                text = "Search with camera",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-            }
-          }
-          Spacer(modifier = Modifier.width(48.dp))
-        }
-
-        if (!hasCameraPermission) {
-          Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            CameraPermissionPrompt(
-              cameraPermanentlyDenied = cameraPermanentlyDenied,
-              onRequestAccess = requestCameraAccess,
-            )
-          }
-        } else {
-          Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
-            // The preview keeps moving while the strip is browsed; only analysis holds still.
-            val analysisPaused = isPaused || stripHeld
-            if (cameraOverlaySettled) {
-              LiveCameraView(
-                onBitmap = { bitmap, imageProxy ->
-                  if (!analysisPaused) {
-                    viewModel.processCameraFrame(bitmap)
-                  } else {
-                    bitmap.recycle()
-                  }
-                  imageProxy.close()
-                },
-                cameraSelector = cameraSelector,
-                // The embedder downsizes to 960 anyway; a 720 analysis stream cuts the per-frame
-                // bitmap/TGA cost roughly in half without hurting match quality.
-                preferredSize = 720,
-                isPaused = isPaused || viewerAssetId != null,
-                skipFramesWhilePaused = true,
-                shouldAnalyzeFrame = { !analysisPaused && viewModel.canAcceptCameraFrame() },
-                onError = viewModel::closeLiveCameraSearch,
-                fallBackToAvailableCamera = true,
-                captureController = captureController,
-                modifier = Modifier.fillMaxSize(),
-              )
-            }
-
-            Box(
-              modifier =
-                Modifier.align(Alignment.TopCenter)
-                  .fillMaxWidth()
-                  .padding(top = 20.dp, start = 24.dp, end = 24.dp),
-              contentAlignment = Alignment.Center,
-            ) {
-              Text(
-                text =
-                  if (stripResults.isNotEmpty()) {
-                    "Finding similar photos…"
-                  } else {
-                    "Point the camera at something to find similar photos"
-                  },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White,
-                textAlign = TextAlign.Center,
-              )
-            }
-
-            if (isSearching) {
-              LinearProgressIndicator(
-                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                color = MaterialTheme.colorScheme.primary,
-              )
-            }
-
-            // Pause, shutter, and switch-camera controls.
-            Row(
-              modifier =
-                Modifier.align(Alignment.BottomCenter)
-                  .fillMaxWidth()
-                  .padding(horizontal = 24.dp, vertical = 20.dp),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              CameraPauseButton(
-                isPaused = isPaused,
-                onClick = viewModel::toggleCameraSearchPause,
-              )
-
-              CaptureButton(
-                isReady = captureController.isReady,
-                isCapturing = captureController.isCapturing,
-                onCapture = { capturePhoto() },
-              )
-
-              CameraSwitchButton(onClick = { useFrontCamera = !useFrontCamera })
-            }
-          }
-        }
-
-        // Results strip. Its background also covers the gesture bar; the 140 dp strip sits above it,
-        // so the 116 dp tiles are never clipped by the inset.
-        Box(
-          modifier =
-            Modifier.fillMaxWidth()
-              .background(MaterialTheme.colorScheme.surfaceContainerLow)
-              .navigationBarsPadding()
-        ) {
-          Box(
-            modifier = Modifier.fillMaxWidth().height(140.dp),
-            contentAlignment = Alignment.Center,
-          ) {
-            if (stripResults.isEmpty()) {
-              Text(
-                text = "Similar photos will appear here",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-              )
-            } else {
-              LazyRow(
-                state = carouselListState,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxSize(),
-              ) {
-                // Positional items: when the strip is refreshed at the start, index 0 shows the new
-                // best match instead of anchoring an old tile and pushing better matches off-screen
-                // left. Each tile reloads its own bitmap when the asset at its slot changes.
-                items(stripResults, contentType = { "camera-result" }) { match ->
-                  CameraSearchResultTile(
-                    match = match,
-                    photoLibraryService = viewModel.photoLibraryService,
-                    onClick = { openResultAsset(match.asset) },
-                    modifier = Modifier.trackTileBounds(match.asset.id, 12.dp),
-                  )
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    val viewerId = viewerAssetId
-    val resultAssets =
-      if (viewerSnapshotAssets.isNotEmpty()) viewerSnapshotAssets
-      else stripResults.map { it.asset }
-    PredictiveBackOverlay(
-      visible = viewerId != null && resultAssets.any { it.id == viewerId },
-      motion = OverlayMotion.FadeThrough,
-      onDismiss = { viewerAssetId = null },
-      dismissImmediately = true,
-      blockBackgroundTouches = false,
-      originBounds = previewOrigin,
-    ) {
-      val contentId = viewerContentId
-      if (contentId != null && resultAssets.any { it.id == contentId }) {
-        MediaViewerScreen(
-          items = remember(resultAssets) { resultAssets.map(PreviewItem::Media) },
-          startItemId = contentId,
-          photoLibraryService = viewModel.photoLibraryService,
-          indexedIds = indexedIds,
-          onDismiss = { viewerAssetId = null },
-          onCurrentItemChanged = { id -> previewOrigin = tileBounds.originFor(id) },
-          onFindSimilarMedia = { asset ->
-            viewerAssetId = null
-            viewModel.closeLiveCameraSearch()
-            viewModel.searchSimilarImages(asset)
+  val capturePhoto =
+    remember(captureController, viewModel, context) {
+      {
+        captureController.capture(
+          onCaptured = viewModel::searchWithCapturedPhoto,
+          onFailure = {
+            Toast.makeText(context, "Could not capture a photo", Toast.LENGTH_SHORT).show()
           },
+        )
+        Unit
+      }
+    }
+
+  Box(modifier = modifier.fillMaxSize().background(CAMERA_SHEET_BG)) {
+    if (hasCameraPermission) {
+      if (bindCamera) {
+        LiveCameraView(
+          onBitmap = { bitmap, imageProxy ->
+            if (!isAnalysisPaused) {
+              viewModel.processCameraFrame(bitmap)
+            } else if (!bitmap.isRecycled) {
+              bitmap.recycle()
+            }
+            imageProxy.close()
+          },
+          cameraSelector = cameraSelector,
+          preferredSize = 720,
+          isPaused = isFeedPaused,
+          shouldAnalyzeFrame = { !isAnalysisPaused && viewModel.canAcceptCameraFrame() },
+          onError = onClose,
+          captureController = captureController,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+      Box(modifier = Modifier.fillMaxSize().background(SHEET_SCRIM))
+    } else {
+      CameraPermissionPrompt(
+        cameraPermanentlyDenied = cameraPermanentlyDenied,
+        onRequestAccess = {
+          if (cameraPermanentlyDenied) {
+            openAppDetailsSettings(context)
+          } else {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+          }
+        },
+        modifier = Modifier.align(Alignment.Center),
+      )
+    }
+
+    if (showGrabHandle) {
+      Box(
+        modifier =
+          Modifier.align(Alignment.TopCenter)
+            .padding(top = 8.dp)
+            .size(width = 32.dp, height = 4.dp)
+            .clip(CircleShape)
+            .background(GRAB_HANDLE_COLOR),
+      )
+    }
+
+    Box(
+      modifier =
+        Modifier.align(Alignment.TopEnd)
+          .padding(4.dp)
+          .size(44.dp)
+          .pressScale(0.92f)
+          .clip(CircleShape)
+          .clickable(role = Role.Button, onClick = onClose),
+      contentAlignment = Alignment.Center,
+    ) {
+      Box(
+        modifier = Modifier.size(34.dp).glassCircle(),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Default.Close,
+          contentDescription = "Close live camera",
+          tint = Color.White,
+          modifier = Modifier.size(16.dp),
         )
       }
     }
+
+    if (hasCameraPermission) {
+      Row(
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        PauseResumeButton(
+          isPaused = isUserPaused,
+          onClick = viewModel::toggleCameraSearchPause,
+        )
+        CaptureButton(
+          captureController = captureController,
+          onCapture = capturePhoto,
+        )
+        GlassCircleButton(
+          icon = Icons.Default.Cameraswitch,
+          contentDescription = "Switch camera",
+          onClick = onToggleCamera,
+        )
+      }
     }
   }
 }
 
-/** Shutter button between the pause and switch-camera controls. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun CaptureButton(isReady: Boolean, isCapturing: Boolean, onCapture: () -> Unit) {
+private fun PauseResumeButton(isPaused: Boolean, onClick: () -> Unit) {
+  val scheme = MaterialTheme.colorScheme
+  val bgColor by
+    animateColorAsState(
+      targetValue = if (isPaused) scheme.primary else GLASS_FILL,
+      animationSpec = STATUS_COLOR_SPEC,
+      label = "pauseBtnBg",
+    )
+  val iconTint by
+    animateColorAsState(
+      targetValue = if (isPaused) scheme.onPrimary else Color.White,
+      animationSpec = STATUS_COLOR_SPEC,
+      label = "pauseBtnFg",
+    )
+  val effectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+  val spatialSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+
+  Box(
+    modifier =
+      Modifier.size(52.dp)
+        .pressScale(0.92f)
+        .glassCircle(bgColor)
+        .clickable(role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center,
+  ) {
+    AnimatedContent(
+      targetState = isPaused,
+      transitionSpec = {
+        (fadeIn(effectsSpec) + scaleIn(initialScale = 0.8f, animationSpec = spatialSpec)) togetherWith
+          (fadeOut(effectsSpec) + scaleOut(targetScale = 0.8f, animationSpec = spatialSpec))
+      },
+      label = "pauseResumeIcon",
+    ) { paused ->
+      Icon(
+        imageVector = if (paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+        contentDescription = if (paused) "Resume live search" else "Pause live search",
+        tint = iconTint,
+        modifier = Modifier.size(if (paused) 24.dp else 22.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun GlassCircleButton(
+  icon: ImageVector,
+  contentDescription: String,
+  onClick: () -> Unit,
+) {
+  Box(
+    modifier =
+      Modifier.size(52.dp)
+        .pressScale(0.92f)
+        .glassCircle()
+        .clickable(role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center,
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = contentDescription,
+      tint = Color.White,
+      modifier = Modifier.size(22.dp),
+    )
+  }
+}
+
+@Composable
+private fun CaptureButton(
+  captureController: LiveCameraCaptureController,
+  onCapture: () -> Unit,
+) {
+  val isReady = captureController.isReady
+  val isCapturing = captureController.isCapturing
   val canCapture = isReady && !isCapturing
   Box(
     modifier =
       Modifier.size(76.dp)
+        .pressScale(0.92f)
         .border(
           width = 3.dp,
-          color = Color.White.copy(alpha = if (isReady) 0.95f else 0.4f),
+          color = if (isReady) CAPTURE_RING_READY else CAPTURE_RING_DISABLED,
           shape = CircleShape,
         )
         .clip(CircleShape)
-        .background(Color.Black.copy(alpha = 0.18f))
+        .background(CAPTURE_TRACK_BG)
         .clickable(
           enabled = canCapture,
           role = Role.Button,
@@ -597,12 +429,12 @@ private fun CaptureButton(isReady: Boolean, isCapturing: Boolean, onCapture: () 
       modifier =
         Modifier.size(58.dp)
           .clip(CircleShape)
-          .background(Color.White.copy(alpha = if (canCapture) 1f else 0.45f)),
+          .background(if (canCapture) Color.White else CAPTURE_INNER_DISABLED),
       contentAlignment = Alignment.Center,
     ) {
       if (isCapturing) {
         CircularProgressIndicator(
-          color = Color.Black.copy(alpha = 0.7f),
+          color = CAPTURE_SPINNER_COLOR,
           strokeWidth = 2.5.dp,
           modifier = Modifier.size(24.dp),
         )
@@ -619,70 +451,32 @@ private fun CameraPermissionPrompt(
 ) {
   Column(
     horizontalAlignment = Alignment.CenterHorizontally,
-    modifier = modifier.padding(horizontal = 32.dp),
+    modifier = modifier.padding(horizontal = 24.dp),
   ) {
     Text(
       text =
         if (cameraPermanentlyDenied) {
-          "Camera access was denied. Enable it in Settings to search with your camera"
+          "Camera access is off. Enable it in Settings to match live frames."
         } else {
-          "Grant camera access to search with your camera"
+          "Allow camera access to match live frames."
         },
-      style = MaterialTheme.typography.headlineSmall,
-      fontWeight = FontWeight.Bold,
+      style = MaterialTheme.typography.bodyMedium,
+      fontWeight = FontWeight.Medium,
       textAlign = TextAlign.Center,
-      color = MaterialTheme.colorScheme.onSurface,
+      color = Color.White,
     )
-    Spacer(modifier = Modifier.height(24.dp))
+    Spacer(modifier = Modifier.height(14.dp))
     Surface(
       shape = CircleShape,
       color = MaterialTheme.colorScheme.primary,
-      modifier = Modifier.clip(CircleShape).clickable(onClick = onRequestAccess),
+      modifier = Modifier.pressScale(0.96f).clip(CircleShape).clickable(onClick = onRequestAccess),
     ) {
       Text(
         text = if (cameraPermanentlyDenied) "Open settings" else "Grant access",
         style = MaterialTheme.typography.labelLarge,
         fontWeight = FontWeight.Bold,
         color = MaterialTheme.colorScheme.onPrimary,
-        modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp),
-      )
-    }
-  }
-}
-
-@Composable
-private fun CameraPauseButton(isPaused: Boolean, onClick: () -> Unit) {
-  Surface(
-    shape = CircleShape,
-    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-    shadowElevation = 4.dp,
-    modifier = Modifier.size(56.dp).clip(CircleShape).clickable(onClick = onClick),
-  ) {
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-      Icon(
-        imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-        contentDescription = if (isPaused) "Resume" else "Pause",
-        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-        modifier = Modifier.size(28.dp),
-      )
-    }
-  }
-}
-
-@Composable
-private fun CameraSwitchButton(onClick: () -> Unit) {
-  Surface(
-    shape = CircleShape,
-    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-    shadowElevation = 4.dp,
-    modifier = Modifier.size(56.dp).clip(CircleShape).clickable(onClick = onClick),
-  ) {
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-      Icon(
-        imageVector = Icons.Default.Cameraswitch,
-        contentDescription = "Switch camera",
-        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-        modifier = Modifier.size(28.dp),
+        modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
       )
     }
   }

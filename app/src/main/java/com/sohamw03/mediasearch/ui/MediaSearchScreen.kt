@@ -1,13 +1,14 @@
 package com.sohamw03.mediasearch.ui
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Build
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -17,6 +18,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -144,6 +146,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -162,6 +165,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
@@ -171,14 +175,18 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -198,6 +206,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
@@ -233,8 +242,11 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -263,6 +275,18 @@ private val SEARCH_BAR_ACTION_SIZE = 48.dp
 private val SEARCH_BAR_ICON_SIZE = 26.dp
 
 private val SEARCH_BAR_CORNER_RADIUS = 32.dp
+private val SEARCH_BAR_CORNER_SHAPE = RoundedCornerShape(SEARCH_BAR_CORNER_RADIUS)
+private val CAMERA_SHEET_CORNER_SHAPE = RoundedCornerShape(26.dp)
+private val LANDSCAPE_CAMERA_SHAPE = RoundedCornerShape(24.dp)
+private val CAMERA_OPEN_SPRING =
+  spring<Float>(dampingRatio = 0.86f, stiffness = 420f, visibilityThreshold = 0.005f)
+private val CAMERA_CLOSE_SPRING =
+  spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = 500f,
+    visibilityThreshold = 0.005f,
+  )
+private val NOOP_SELECT: (String) -> Unit = {}
 
 /**
  * Nominal portrait keyboard height used to ease the floating search bar's bottom gap from 32 dp
@@ -835,32 +859,15 @@ fun MediaSearchMainScreen(viewModel: MediaSearchViewModel) {
   }
 
   val tileBounds = remember { TileBoundsRegistry() }
-  var cameraOrigin by remember { mutableStateOf<TileOrigin?>(null) }
 
-  ReplacingPage(
-    visible = isCameraActive,
-    motion = OverlayMotion.FadeThrough,
-    onDismiss = viewModel::closeLiveCameraSearch,
-    originBounds = cameraOrigin,
-    background = {
-      MediaSearchHomeContent(
-        viewModel = viewModel,
-        gridState = gridState,
-        indexingState = indexingState,
-        isCameraActive = isCameraActive,
-        tileBounds = tileBounds,
-        onOpenCamera = {
-          cameraOrigin = tileBounds.originFor(CAMERA_TRIGGER_ID)
-          viewModel.openLiveCameraSearch()
-        },
-      )
-    },
-  ) {
-    CameraSearchScreen(viewModel)
-  }
+  MediaSearchHomeContent(
+    viewModel = viewModel,
+    gridState = gridState,
+    indexingState = indexingState,
+    isCameraActive = isCameraActive,
+    tileBounds = tileBounds,
+  )
 }
-
-private const val CAMERA_TRIGGER_ID = "ui:camera_trigger"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -870,7 +877,6 @@ private fun MediaSearchHomeContent(
   indexingState: IndexingDisplayState,
   isCameraActive: Boolean,
   tileBounds: TileBoundsRegistry,
-  onOpenCamera: () -> Unit,
 ) {
   val context = LocalContext.current
   val focusManager = LocalFocusManager.current
@@ -945,14 +951,19 @@ private fun MediaSearchHomeContent(
   val isMemoryIndexCapped by viewModel.isMemoryIndexCapped.collectAsState()
   val isIndexReady by viewModel.isIndexReady.collectAsState()
   val backgroundIndexingEnabled by viewModel.backgroundIndexingEnabled.collectAsState()
+  val isCameraPaused by viewModel.isCameraSearchPaused.collectAsState()
 
-  // Measured height of the floating search stack (bar + attachment strip + bottom gap). The grid
-  // pads its bottom by this amount so the last row stays reachable when attachments grow the bar.
+  var useFrontCamera by rememberSaveable { mutableStateOf(false) }
   var searchOverlayHeightPx by remember { mutableStateOf(0) }
-  val gridBottomPadding =
-    with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
+  val configuration = LocalConfiguration.current
+  val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+  val screenWidthDp = configuration.screenWidthDp
+  val screenHeightDp = configuration.screenHeightDp
+  val portraitSheetHeightDp = (screenHeightDp * 0.56f).dp.coerceIn(360.dp, 500.dp)
+  val landscapeSheetWidthDp = (screenWidthDp * 0.44f).dp.coerceIn(260.dp, 380.dp)
 
   var viewerOrigin by remember { mutableStateOf<TileOrigin?>(null) }
+  var viewerActiveId by remember { mutableStateOf<String?>(null) }
   var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
   var viewerContentId by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -961,12 +972,14 @@ private fun MediaSearchHomeContent(
     when (item) {
       is MediaGridItem -> {
         viewerOrigin = tileBounds.originFor(item.asset.id)
+        viewerActiveId = item.asset.id
         viewerContentId = item.asset.id
         viewerAssetId = item.asset.id
       }
       is DocumentGridItem -> {
         if (item.document.isTextPreviewable()) {
           viewerOrigin = tileBounds.originFor(item.document.id)
+          viewerActiveId = item.document.id
           viewerContentId = item.document.id
           viewerAssetId = item.document.id
         } else {
@@ -999,10 +1012,10 @@ private fun MediaSearchHomeContent(
     showAbout = false
   }
 
-  // "Media Search" in the drawer header: back to the plain home grid.
   fun goHome() {
     closeAllPages()
     viewerAssetId = null
+    if (isCameraActive) viewModel.closeLiveCameraSearch()
     if (isSelectionMode) viewModel.exitSelectionMode()
     viewModel.clearSearch()
   }
@@ -1019,11 +1032,8 @@ private fun MediaSearchHomeContent(
     "media-search-index-" + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) + ".db"
   }
 
-  // A page or the camera owns back while it is open; the home handler must not clear the search
-  // underneath it. Composition order alone is too fragile for this, so gate it explicitly.
-  val anyOverlayOpen =
-    isCameraActive ||
-      drawerState.isOpen ||
+  val cameraOverlayCovering =
+    drawerState.isOpen ||
       viewerAssetId != null ||
       showIndexes ||
       showMediaSources ||
@@ -1031,8 +1041,78 @@ private fun MediaSearchHomeContent(
       showAbout ||
       showUnavailableDetails
 
+  val anyOverlayOpen = isCameraActive || cameraOverlayCovering
+
+  var isScrollingLiveGrid by remember { mutableStateOf(false) }
+  LaunchedEffect(gridState, isCameraActive) {
+    if (!isCameraActive) {
+      isScrollingLiveGrid = false
+      return@LaunchedEffect
+    }
+    snapshotFlow { gridState.isScrollInProgress }.collectLatest { scrolling ->
+      if (scrolling) {
+        isScrollingLiveGrid = true
+      } else {
+        delay(CAMERA_BROWSE_HOLD_MS)
+        isScrollingLiveGrid = false
+      }
+    }
+  }
+  val liveHeld = isScrollingLiveGrid || cameraOverlayCovering
+
+  var displayedCameraResults by remember { mutableStateOf<List<LibraryGridItem>>(emptyList()) }
+  var pendingCameraResults by remember { mutableStateOf<List<LibraryGridItem>>(emptyList()) }
+  val latestLiveHeld by rememberUpdatedState(liveHeld)
+  LaunchedEffect(viewModel, isCameraActive) {
+    if (!isCameraActive) {
+      displayedCameraResults = emptyList()
+      pendingCameraResults = emptyList()
+      return@LaunchedEffect
+    }
+    viewModel.cameraSearchResults.collect { latest ->
+      pendingCameraResults = latest
+      if (!latestLiveHeld) displayedCameraResults = latest
+    }
+  }
+  LaunchedEffect(liveHeld, isCameraActive) {
+    if (isCameraActive && !liveHeld) {
+      displayedCameraResults = pendingCameraResults
+    }
+  }
+
+  val cameraMorphProgress = remember { Animatable(if (isCameraActive) 1f else 0f) }
+  var cameraReadyToBind by remember { mutableStateOf(false) }
+
+  LaunchedEffect(isCameraActive) {
+    if (isCameraActive) {
+      if (gridState.firstVisibleItemIndex != 0 || gridState.firstVisibleItemScrollOffset != 0) {
+        gridState.scrollToItem(0)
+      }
+      cameraMorphProgress.animateTo(1f, animationSpec = CAMERA_OPEN_SPRING)
+      cameraReadyToBind = true
+    } else {
+      cameraReadyToBind = false
+      cameraMorphProgress.animateTo(0f, animationSpec = CAMERA_CLOSE_SPRING)
+    }
+  }
+
   BackHandler(enabled = drawerState.isOpen) {
     drawerScope.launch { drawerState.close() }
+  }
+
+  val cameraBackScope = rememberCoroutineScope()
+  PredictiveBackHandler(enabled = isCameraActive && !cameraOverlayCovering) { events ->
+    try {
+      events.collect { event ->
+        cameraMorphProgress.snapTo((1f - event.progress.coerceIn(0f, 1f)))
+      }
+      viewModel.closeLiveCameraSearch()
+    } catch (cancelled: CancellationException) {
+      cameraBackScope.launch {
+        cameraMorphProgress.animateTo(1f, animationSpec = CAMERA_OPEN_SPRING)
+      }
+      throw cancelled
+    }
   }
 
   // Back steps back through the home UI before it closes the app: first drop search focus (which
@@ -1208,12 +1288,12 @@ private fun MediaSearchHomeContent(
   val currentResults = (searchState as? SearchUiState.Results)?.matches
   val searchError = searchState as? SearchUiState.Error
 
-  // File-type filters (persisted) shared by the grids below and the viewer carousel they open
-  // into.
   val selectedFilters by viewModel.mediaTypeFilters.collectAsState()
-  // A filter swap shows a different slice of the library. Start that slice at the top instead of
-  // keeping a scroll position that belonged to the previous, unrelated set of tiles.
   LaunchedEffect(selectedFilters) {
+    if (isCameraActive) {
+      isScrollingLiveGrid = false
+      displayedCameraResults = pendingCameraResults
+    }
     runCatching { gridState.scrollToItem(0) }
   }
   val filterEmptyMessage = remember(selectedFilters) { selectedFilters.emptyMessage() }
@@ -1222,11 +1302,19 @@ private fun MediaSearchHomeContent(
       (allAssets.map { MediaGridItem(it) } + allDocuments.map { DocumentGridItem(it) })
         .sortedByDescending { it.dateMillis }
     }
+  val activeResults = if (isCameraActive) displayedCameraResults else currentResults
   val visibleResults =
-    remember(currentResults, selectedFilters) {
-      currentResults?.filter { selectedFilters.matches(it) }
+    remember(activeResults, selectedFilters) {
+      activeResults?.filter { selectedFilters.matches(it) }
     }
-  val baseCols = (LocalConfiguration.current.screenWidthDp / 114).coerceAtLeast(3)
+  val effectiveGridWidthDp =
+    if (isLandscape && isCameraActive) {
+      (screenWidthDp - landscapeSheetWidthDp.value.toInt()).coerceAtLeast(220)
+    } else {
+      screenWidthDp
+    }
+  val baseCols =
+    (effectiveGridWidthDp / 114).coerceAtLeast(if (isLandscape && isCameraActive) 2 else 3)
   val totalSpans = baseCols * 2
   val visibleItems =
     remember(libraryItems, selectedFilters) {
@@ -1237,8 +1325,8 @@ private fun MediaSearchHomeContent(
   val showBrowseEntryCard =
     selectedFilters.isEmpty() && browseVisuals.isNotEmpty() && browseFiles.isNotEmpty()
   val searchLayout =
-    remember(currentResults, visibleResults, baseCols) {
-      if (currentResults != null) buildSearchDisplayLayout(visibleResults.orEmpty(), baseCols)
+    remember(activeResults, visibleResults, baseCols) {
+      if (activeResults != null) buildSearchDisplayLayout(visibleResults.orEmpty(), baseCols)
       else null
     }
   val orderedDisplayItems =
@@ -1405,43 +1493,78 @@ private fun MediaSearchHomeContent(
             }
           },
           title = {
-            Row(modifier = Modifier.fillMaxWidth()) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
               Text(
                 "Media Search",
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.alignByBaseline(),
               )
               Spacer(modifier = Modifier.weight(1f))
-              Text(
-                text = headerStatusSummary,
-                modifier =
-                  Modifier.alignByBaseline()
-                    .padding(start = 12.dp, end = HEADER_STATUS_END_GAP)
-                    .graphicsLayer { alpha = headerStatusAlpha }
-                    .then(
-                      if (showHeaderStatus && showIndexingCard) {
-                        Modifier.clickable(
-                          interactionSource = remember { MutableInteractionSource() },
-                          indication = null,
-                        ) {
-                          if (canExpandIndexingCard) indexingCardExpanded = true
-                          drawerScope.launch { drawerState.open() }
-                        }
-                      } else {
-                        Modifier
-                      }
-                    ),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.End,
-              )
+              AnimatedContent(
+                targetState = isCameraActive,
+                transitionSpec = {
+                  (fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = tween(180))) togetherWith
+                    (fadeOut(tween(140)) + scaleOut(targetScale = 0.92f, animationSpec = tween(140)))
+                },
+                label = "topBarStatusSwap",
+                modifier = Modifier.padding(start = 12.dp, end = HEADER_STATUS_END_GAP),
+              ) { cameraOpen ->
+                if (cameraOpen) {
+                  LiveStatusBadge(
+                    isPaused = isCameraPaused,
+                    isPulsing = !isCameraPaused && !liveHeld,
+                    onClick = viewModel::toggleCameraSearchPause,
+                  )
+                } else {
+                  Text(
+                    text = headerStatusSummary,
+                    modifier =
+                      Modifier.graphicsLayer { alpha = headerStatusAlpha }
+                        .then(
+                          if (showHeaderStatus && showIndexingCard) {
+                            Modifier.clickable(
+                              interactionSource = remember { MutableInteractionSource() },
+                              indication = null,
+                            ) {
+                              if (canExpandIndexingCard) indexingCardExpanded = true
+                              drawerScope.launch { drawerState.open() }
+                            }
+                          } else {
+                            Modifier
+                          }
+                        ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End,
+                  )
+                }
+              }
             }
           },
         )
       },
     ) { padding ->
-      Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize()) {
+      BoxWithConstraints(modifier = Modifier.padding(padding).fillMaxSize()) {
+        val clampedPortraitSheetHeight =
+          portraitSheetHeightDp.coerceAtMost((maxHeight * 0.64f).coerceAtLeast(240.dp))
+        val restingBottomPadding =
+          with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
+        val gridBottomPadding =
+          when {
+            isCameraActive && isLandscape -> 16.dp
+            isCameraActive -> clampedPortraitSheetHeight + 20.dp
+            else -> restingBottomPadding
+          }
+
+        val isCameraFeedPaused = isCameraPaused || cameraOverlayCovering
+        val isCameraAnalysisPaused = isCameraPaused || liveHeld
+        val toggleCamera = remember { { useFrontCamera = !useFrontCamera } }
+
+        Row(modifier = Modifier.fillMaxSize()) {
+          Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
           if (indexStoreFallback) {
             IndexStoreFallbackBanner()
           }
@@ -1478,7 +1601,7 @@ private fun MediaSearchHomeContent(
           when {
           !canReadMedia -> PermissionRequestContent(onOpenSettings = requestAccess)
 
-          searchState is SearchUiState.Loading -> {
+          !isCameraActive && searchState is SearchUiState.Loading -> {
             Box(
               modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
               contentAlignment = Alignment.Center,
@@ -1487,7 +1610,7 @@ private fun MediaSearchHomeContent(
             }
           }
 
-          searchError != null -> {
+          !isCameraActive && searchError != null -> {
             Box(
               modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
               contentAlignment = Alignment.Center,
@@ -1511,74 +1634,101 @@ private fun MediaSearchHomeContent(
             }
           }
 
-          currentResults != null -> {
+          activeResults != null -> {
             val shownResults = visibleResults.orEmpty()
-            val seedAttachments =
-              remember(searchAttachments) {
-                searchAttachments.filter { it.seedAssetId != null }
-              }
-            val seedLabel =
-              remember(seedAttachments, searchText) {
-                val first = seedAttachments.firstOrNull()?.shortLabel
-                if (first == null) {
-                  null
-                } else {
-                  val others = (seedAttachments.size - 1).coerceAtLeast(0)
-                  val othersText = if (others == 1) "1 other" else "$others others"
-                  val query = searchText.trim()
-                  when {
-                    query.isBlank() && others > 0 -> "Similar to $first and $othersText"
-                    query.isBlank() -> "Similar to $first"
-                    others > 0 ->
-                      "Similar to \"${shortQueryLabel(query)}\", $first and $othersText"
-                    else -> "Similar to \"${shortQueryLabel(query)}\", $first"
+            val effectiveSelectionMode = isSelectionMode && !isCameraActive
+            val activeEnterSelection = if (isCameraActive) NOOP_SELECT else enterSelection
+            if (!isCameraActive) {
+              val seedAttachments =
+                remember(searchAttachments) {
+                  searchAttachments.filter { it.seedAssetId != null }
+                }
+              val seedLabel =
+                remember(seedAttachments, searchText) {
+                  val first = seedAttachments.firstOrNull()?.shortLabel
+                  if (first == null) {
+                    null
+                  } else {
+                    val others = (seedAttachments.size - 1).coerceAtLeast(0)
+                    val othersText = if (others == 1) "1 other" else "$others others"
+                    val query = searchText.trim()
+                    when {
+                      query.isBlank() && others > 0 -> "Similar to $first and $othersText"
+                      query.isBlank() -> "Similar to $first"
+                      others > 0 ->
+                        "Similar to \"${shortQueryLabel(query)}\", $first and $othersText"
+                      else -> "Similar to \"${shortQueryLabel(query)}\", $first"
+                    }
                   }
                 }
-              }
-            Row(
-              modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text(
-                text =
-                  seedLabel
-                    ?: if (searchText.isBlank()) {
-                      if (shownResults.size == 1) "1 result" else "${shownResults.size} results"
-                    } else {
-                      "${shownResults.size} results for \"${searchText.trim()}\""
-                    },
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-              )
-              if (isSearching) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                Spacer(modifier = Modifier.width(6.dp))
-              }
-              // Compact text action: the standard TextButton's 48 dp minimum would add a whole
-              // extra row of chrome between the results line and the grid.
-              Text(
-                text = "Clear",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier =
-                  Modifier.clip(RoundedCornerShape(50))
-                    .clickable(onClick = viewModel::clearSearch)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-              )
-            }
-
-            if (shownResults.isEmpty() && !isSearching) {
-              Box(
-                modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
-                contentAlignment = Alignment.Center,
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
               ) {
                 Text(
-                  text = "No matches. Try different words.",
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  textAlign = TextAlign.Center,
+                  text =
+                    seedLabel
+                      ?: if (searchText.isBlank()) {
+                        if (shownResults.size == 1) "1 result" else "${shownResults.size} results"
+                      } else {
+                        "${shownResults.size} results for \"${searchText.trim()}\""
+                      },
+                  style = MaterialTheme.typography.labelLarge,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f),
                 )
+                if (isSearching) {
+                  CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                  Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(
+                  text = "Clear",
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.primary,
+                  modifier =
+                    Modifier.clip(RoundedCornerShape(50))
+                      .clickable(onClick = viewModel::clearSearch)
+                      .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+              }
+            }
+
+            if (shownResults.isEmpty() && (isCameraActive || !isSearching)) {
+              Box(
+                modifier =
+                  Modifier.fillMaxSize()
+                    .padding(
+                      start = 24.dp,
+                      end = 24.dp,
+                      bottom = if (isCameraActive && !isLandscape) gridBottomPadding else 80.dp,
+                    ),
+                contentAlignment = Alignment.Center,
+              ) {
+                if (isCameraActive && displayedCameraResults.isEmpty()) {
+                  Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                  ) {
+                    if (!isCameraPaused) {
+                      CircularProgressIndicator(
+                        modifier = Modifier.size(24.dp),
+                        strokeWidth = 2.5.dp,
+                      )
+                    }
+                    Text(
+                      text = if (isCameraPaused) "Paused" else "Point the camera at something",
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      textAlign = TextAlign.Center,
+                    )
+                  }
+                } else {
+                  Text(
+                    text = if (isCameraActive) filterEmptyMessage else "No matches. Try different words.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                  )
+                }
               }
             } else if (searchLayout != null) {
               val isSplit = searchLayout.isSplit
@@ -1603,7 +1753,7 @@ private fun MediaSearchHomeContent(
                   modifier =
                     Modifier.fillMaxSize().minusculeScrollbar(gridState).gridSlideSelect(
                       gridState = gridState,
-                      selectionMode = isSelectionMode,
+                      selectionMode = effectiveSelectionMode,
                       selectedIds = selectedIds,
                       itemKeys = orderedDisplayKeys,
                       onSetSelected = viewModel::setItemsSelected,
@@ -1611,7 +1761,7 @@ private fun MediaSearchHomeContent(
                 ) {
                   fun emitSearchFiles() =
                     groupedFileItems(
-                      shownFiles, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                      shownFiles, viewModel, selectedIds, effectiveSelectionMode, openItem, activeEnterSelection,
                       showSimilarity = true,
                       footerLabel = fileFooterLabel,
                       onFooterClick = openAllFiles,
@@ -1622,7 +1772,7 @@ private fun MediaSearchHomeContent(
                       sectionHeader("header:search_visuals", "Photos & Video")
                     }
                     mediaGridItems(
-                      topVisuals, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                      topVisuals, viewModel, selectedIds, effectiveSelectionMode, openItem, activeEnterSelection,
                       heroCount = heroCount, totalSpans = totalSpans, showSimilarity = true,
                     )
                   }
@@ -1635,7 +1785,7 @@ private fun MediaSearchHomeContent(
                   if (moreVisuals.isNotEmpty()) {
                     sectionHeader("header:search_more_visuals", "More visual matches")
                     mediaGridItems(
-                      moreVisuals, viewModel, selectedIds, isSelectionMode, openItem, enterSelection,
+                      moreVisuals, viewModel, selectedIds, effectiveSelectionMode, openItem, activeEnterSelection,
                       showSimilarity = true,
                     )
                   }
@@ -1752,72 +1902,106 @@ private fun MediaSearchHomeContent(
           }
         }
         }
-      }
-      // Bottom-hovered control: the search pill floats over the grid (Edge Gallery style). It
-      // slides away while selecting and rides above the keyboard. The gap is derived from the IME
-      // inset itself, not from an is-keyboard-visible flag: the flag only flips after the keyboard
-      // has finished closing, so the bar used to drop to the bottom and then hop back up 24 dp.
-      // Mapping the inset through a nominal keyboard height keeps 32 dp at rest and 8 dp once the
-      // keyboard is fully up, with a single monotonic motion in between.
-      val imeInsets = WindowInsets.ime
-      val restingGapPx = with(LocalDensity.current) { 32.dp.roundToPx() }
+        }
+
+          if (isLandscape) {
+            val showLandscapeCamera by remember {
+              derivedStateOf { cameraMorphProgress.value > 0.001f }
+            }
+            if (isCameraActive || showLandscapeCamera) {
+              Box(
+                modifier =
+                  Modifier.width(landscapeSheetWidthDp)
+                    .fillMaxHeight()
+                    .padding(top = 4.dp, end = 8.dp, bottom = 8.dp)
+                    .graphicsLayer {
+                      val p = cameraMorphProgress.value.coerceIn(0f, 1f)
+                      alpha = p
+                      translationX = (1f - p) * size.width * 0.25f
+                      shape = LANDSCAPE_CAMERA_SHAPE
+                      clip = true
+                    },
+              ) {
+                LiveCameraSheetContent(
+                  viewModel = viewModel,
+                  bindCamera = isCameraActive && cameraReadyToBind,
+                  isUserPaused = isCameraPaused,
+                  isFeedPaused = isCameraFeedPaused,
+                  isAnalysisPaused = isCameraAnalysisPaused,
+                  useFrontCamera = useFrontCamera,
+                  onToggleCamera = toggleCamera,
+                  onClose = viewModel::closeLiveCameraSearch,
+                  showGrabHandle = false,
+                )
+              }
+            }
+          }
+        }
+
       AnimatedVisibility(
-        visible = !isSelectionMode,
+        visible = !isSelectionMode && !(isLandscape && isCameraActive),
         enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
         exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
         modifier = Modifier.align(Alignment.BottomCenter),
       ) {
-        Column(
-          modifier =
-            Modifier.fillMaxWidth()
-              .layout { measurable, constraints ->
-                val placeable = measurable.measure(constraints)
-                val imeFraction =
-                  (imeInsets.getBottom(this) / NOMINAL_KEYBOARD_HEIGHT.toPx()).coerceIn(0f, 1f)
-                val bottomGapPx = lerp(32.dp.roundToPx(), 8.dp.roundToPx(), imeFraction)
-                layout(placeable.width, placeable.height + bottomGapPx) {
-                  placeable.placeRelative(0, 0)
-                }
-              }
-              .onSizeChanged { searchOverlayHeightPx = it.height + restingGapPx }
-              .padding(top = 8.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          FloatingSearchBar(
-            searchText = searchText,
-            searchAttachments = searchAttachments,
-            isRecording = isRecording,
-            recordingElapsedMsFlow = viewModel.recordingElapsedMs,
-            canReadMedia = canReadMedia,
-            canSearchMedia = canReadMedia,
-            onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
-            onSearchFocusChanged = { searchBarFocused = it },
-            onRemoveSearchAttachment = viewModel::removeSearchAttachment,
-            onCameraSearch = {
-              focusManager.clearFocus()
-              onOpenCamera()
-            },
-            onPickFiles = {
-              focusManager.clearFocus()
-              pickSearchFilesLauncher.launch(arrayOf("*/*"))
-            },
-            onStartVoiceSearch = {
-              if (!hasRecordAudioPermission) {
-                if (micPermanentlyDenied) {
-                  showMicSettingsDialog = true
+        MorphingSearchCameraDock(
+          isCameraActive = isCameraActive && !isLandscape,
+          morphProgress = cameraMorphProgress,
+          targetSheetHeight = clampedPortraitSheetHeight,
+          searchBarFocused = searchBarFocused,
+          onDismissCamera = viewModel::closeLiveCameraSearch,
+          onMeasuredRestingHeight = { searchOverlayHeightPx = it },
+          searchBarContent = {
+            FloatingSearchBar(
+              searchText = searchText,
+              searchAttachments = searchAttachments,
+              isRecording = isRecording,
+              recordingElapsedMsFlow = viewModel.recordingElapsedMs,
+              canReadMedia = canReadMedia,
+              canSearchMedia = canReadMedia,
+              interactive = !isCameraActive,
+              onSearchTextChanged = { viewModel.onSearchTextChanged(it) },
+              onSearchFocusChanged = { searchBarFocused = it },
+              onRemoveSearchAttachment = viewModel::removeSearchAttachment,
+              onCameraSearch = {
+                focusManager.clearFocus()
+                viewModel.openLiveCameraSearch()
+              },
+              onPickFiles = {
+                focusManager.clearFocus()
+                pickSearchFilesLauncher.launch(arrayOf("*/*"))
+              },
+              onStartVoiceSearch = {
+                if (!hasRecordAudioPermission) {
+                  if (micPermanentlyDenied) {
+                    showMicSettingsDialog = true
+                  } else {
+                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                  }
+                  false
                 } else {
-                  recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                  viewModel.startVoiceSearch()
                 }
-                false
-              } else {
-                viewModel.startVoiceSearch()
-              }
-            },
-            onStopVoiceSearch = viewModel::stopVoiceSearchAndSearch,
-            onCancelVoiceSearch = viewModel::cancelVoiceSearch,
-            onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
-          )
-        }
+              },
+              onStopVoiceSearch = viewModel::stopVoiceSearchAndSearch,
+              onCancelVoiceSearch = viewModel::cancelVoiceSearch,
+              onSearchNow = { viewModel.onSearchTextChanged(searchText, immediate = true) },
+            )
+          },
+          cameraSheetContent = {
+            LiveCameraSheetContent(
+              viewModel = viewModel,
+              bindCamera = isCameraActive && !isLandscape && cameraReadyToBind,
+              isUserPaused = isCameraPaused,
+              isFeedPaused = isCameraFeedPaused,
+              isAnalysisPaused = isCameraAnalysisPaused,
+              useFrontCamera = useFrontCamera,
+              onToggleCamera = toggleCamera,
+              onClose = viewModel::closeLiveCameraSearch,
+              showGrabHandle = true,
+            )
+          },
+        )
       }
 
       // The selection bar swaps in where the search stack lives. Both are overlays inside this
@@ -1852,6 +2036,12 @@ private fun MediaSearchHomeContent(
   // -----------------------------------------------------------------------------------------
 
   val openViewerId = viewerAssetId
+  val activeViewerId = viewerActiveId ?: viewerContentId
+  val flyingAsset =
+    remember(viewerItems, activeViewerId) {
+      val item = activeViewerId?.let { id -> viewerItems.firstOrNull { it.id == id } }
+      (item as? PreviewItem.Media)?.asset?.takeIf { !it.isAudio }
+    }
   PredictiveBackOverlay(
     visible = openViewerId != null && viewerItems.any { it.id == openViewerId },
     motion = OverlayMotion.FadeThrough,
@@ -1859,30 +2049,46 @@ private fun MediaSearchHomeContent(
     dismissImmediately = true,
     blockBackgroundTouches = false,
     originBounds = viewerOrigin,
+    flyingImageKey = flyingAsset?.id,
+    resolveFlyingBitmap =
+      flyingAsset?.let { asset ->
+        { viewModel.photoLibraryService.bestCachedViewerBitmap(asset) }
+      },
+    loadFlyingBitmap =
+      flyingAsset?.let { asset ->
+        suspend { viewModel.photoLibraryService.loadBitmap(asset, targetDimension = 1024) }
+      },
   ) {
     val contentId = viewerContentId
     if (contentId != null && viewerItems.any { it.id == contentId }) {
-      MediaViewerScreen(
-        items = viewerItems,
-        startItemId = contentId,
-        photoLibraryService = viewModel.photoLibraryService,
-        indexedIds = indexedIds,
-        onDismiss = { viewerAssetId = null },
-        onCurrentItemChanged = { id -> viewerOrigin = tileBounds.originFor(id) },
-        onFindSimilarMedia = { asset ->
-          viewerAssetId = null
-          viewModel.searchSimilarImages(asset)
-        },
-        onFindSimilarDocument = { document ->
-          if (viewModel.searchSimilarDocument(document)) {
+      key(contentId) {
+        MediaViewerScreen(
+          items = viewerItems,
+          startItemId = contentId,
+          photoLibraryService = viewModel.photoLibraryService,
+          indexedIds = indexedIds,
+          onDismiss = { viewerAssetId = null },
+          onCurrentItemChanged = { id ->
+            viewerActiveId = id
+            viewerOrigin = tileBounds.originFor(id)
+          },
+          onFindSimilarMedia = { asset ->
             viewerAssetId = null
-          }
-        },
-        onOpenWithDocument = { document ->
-          viewModel.openDocumentExternally(document, useChooser = true)
-        },
-        loadTextPreview = viewModel::loadTextPreview,
-      )
+            if (isCameraActive) viewModel.closeLiveCameraSearch()
+            viewModel.searchSimilarImages(asset)
+          },
+          onFindSimilarDocument = { document ->
+            if (viewModel.searchSimilarDocument(document)) {
+              viewerAssetId = null
+              if (isCameraActive) viewModel.closeLiveCameraSearch()
+            }
+          },
+          onOpenWithDocument = { document ->
+            viewModel.openDocumentExternally(document, useChooser = true)
+          },
+          loadTextPreview = viewModel::loadTextPreview,
+        )
+      }
     }
   }
 
@@ -2797,15 +3003,237 @@ private fun SelectionBottomBar(
   }
 }
 
-/**
- * Floating search pill that hovers over the library grid.
- *
- * Spacing follows the Material 3 search bar anatomy: a 26 dp leading/search icon, a 16 dp gap to
- * the input, 26 dp trailing icons on 48 dp touch targets, and 20 dp container padding. A 64 dp
- * row and even icon gaps keep the bar readable while it floats over the grid. As in M3
- * Expressive, the side margins widen from 12 dp to 24 dp while the field is unfocused and snap in
- * when it gains focus.
- */
+@Composable
+private fun MorphingSearchCameraDock(
+  isCameraActive: Boolean,
+  morphProgress: Animatable<Float, *>,
+  targetSheetHeight: Dp,
+  searchBarFocused: Boolean,
+  onDismissCamera: () -> Unit,
+  onMeasuredRestingHeight: (Int) -> Unit,
+  searchBarContent: @Composable () -> Unit,
+  cameraSheetContent: @Composable () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val darkSurface = isDarkSurface()
+  val scheme = MaterialTheme.colorScheme
+  val barBgColor = scheme.surfaceContainerLow
+  val barBorderColor = scheme.outlineVariant
+  val imeInsets = WindowInsets.ime
+  val density = LocalDensity.current
+  val restingSideMarginState =
+    animateDpAsState(
+      targetValue = if (searchBarFocused) 12.dp else 24.dp,
+      label = "searchBarSideMargin",
+    )
+  val targetSheetHeightPx = with(density) { targetSheetHeight.roundToPx() }
+  val restingExtraPx = with(density) { (32.dp + 8.dp).roundToPx() }
+  val barCornerRadiusPx = with(density) { SEARCH_BAR_CORNER_RADIUS.toPx() }
+  val sheetCornerRadiusPx = with(density) { 26.dp.toPx() }
+  val borderStrokePx = with(density) { 1.dp.toPx() }
+  val borderStroke = remember(borderStrokePx) { Stroke(width = borderStrokePx) }
+
+  val mountCameraLayer by remember { derivedStateOf { morphProgress.value > 0.04f } }
+  val mountSearchLayer by remember { derivedStateOf { morphProgress.value < 0.85f } }
+  val lastBarHeightPx = remember { IntArray(1) }
+
+  val snapBackScope = rememberCoroutineScope()
+  val snapBackJobRef = remember { arrayOfNulls<Job>(1) }
+  val latestOnDismiss by rememberUpdatedState(onDismissCamera)
+  val latestIsCameraActive by rememberUpdatedState(isCameraActive)
+
+  val swipeModifier =
+    if (isCameraActive) {
+      Modifier.pointerInput(Unit) {
+        val touchSlop = viewConfiguration.touchSlop
+        val dismissDragPx = CAMERA_DISMISS_DRAG_DP.dp.toPx()
+        val velocityTracker = VelocityTracker()
+        fun snapSheetTo(targetProgress: Float) {
+          snapBackJobRef[0]?.cancel()
+          snapBackJobRef[0] = snapBackScope.launch { morphProgress.snapTo(targetProgress) }
+        }
+        fun snapBackSheet() {
+          snapBackJobRef[0]?.cancel()
+          snapBackJobRef[0] =
+            snapBackScope.launch { morphProgress.animateTo(1f, CAMERA_OPEN_SPRING) }
+        }
+        awaitEachGesture {
+          val down = awaitFirstDown(requireUnconsumed = false)
+          snapBackJobRef[0]?.cancel()
+          var dragged = false
+          var dismissed = false
+          var snapBackLaunched = false
+          val barH = lastBarHeightPx[0].coerceAtLeast(64.dp.roundToPx())
+          val dragRangePx = (targetSheetHeightPx - barH).coerceAtLeast(1).toFloat()
+          var draggedDistancePx = (1f - morphProgress.value.coerceIn(0f, 1f)) * dragRangePx
+          var totalY = 0f
+          velocityTracker.resetTracking()
+          velocityTracker.addPosition(down.uptimeMillis, down.position)
+          try {
+            while (true) {
+              val event = awaitPointerEvent()
+              val change = event.changes.firstOrNull { it.id == down.id } ?: break
+              if (!change.pressed) {
+                if (dragged) {
+                  val velocityY = velocityTracker.calculateVelocity().y
+                  if (draggedDistancePx > dismissDragPx || velocityY > CAMERA_DISMISS_VELOCITY_PX) {
+                    dismissed = true
+                    latestOnDismiss()
+                  } else {
+                    snapBackLaunched = true
+                    snapBackSheet()
+                  }
+                }
+                break
+              }
+              val dy = change.position.y - change.previousPosition.y
+              val dx = change.position.x - change.previousPosition.x
+              if (!dragged) {
+                totalY += dy
+                if (totalY > touchSlop && totalY > abs(dx) * 1.2f) {
+                  dragged = true
+                }
+              }
+              if (dragged) {
+                change.consume()
+                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                draggedDistancePx = (draggedDistancePx + dy).coerceIn(0f, dragRangePx)
+                snapSheetTo((1f - draggedDistancePx / dragRangePx).coerceIn(0f, 1f))
+              }
+            }
+          } finally {
+            if (dragged && !dismissed && !snapBackLaunched && latestIsCameraActive) {
+              snapBackSheet()
+            }
+          }
+        }
+      }
+    } else {
+      Modifier
+    }
+
+  Box(modifier = modifier.fillMaxWidth()) {
+    Layout(
+      content = {
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .then(swipeModifier)
+              .graphicsLayer {
+                val p = morphProgress.value.coerceIn(0f, 1f)
+                shape =
+                  when {
+                    p <= 0.001f -> SEARCH_BAR_CORNER_SHAPE
+                    p >= 0.999f -> CAMERA_SHEET_CORNER_SHAPE
+                    else -> RoundedCornerShape(lerp(SEARCH_BAR_CORNER_RADIUS.value, 26f, p).dp)
+                  }
+                clip = true
+                shadowElevation = if (darkSurface) 0f else lerp(4.dp.toPx(), 6.dp.toPx(), p)
+              }
+              .drawWithContent {
+                val p = morphProgress.value.coerceIn(0f, 1f)
+                drawRect(lerpColor(barBgColor, CAMERA_SHEET_BG, p))
+                drawContent()
+                if (p < 0.999f) {
+                  val radiusPx = lerp(barCornerRadiusPx, sheetCornerRadiusPx, p)
+                  val half = borderStrokePx / 2f
+                  drawRoundRect(
+                    color = lerpColor(barBorderColor, Color.Transparent, p),
+                    topLeft = Offset(half, half),
+                    size = Size(size.width - borderStrokePx, size.height - borderStrokePx),
+                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    style = borderStroke,
+                  )
+                }
+              },
+        ) {
+          Layout(
+            content = {
+              if (mountSearchLayer) {
+                Box(
+                  modifier =
+                    Modifier.layoutId("search")
+                      .fillMaxWidth()
+                      .onSizeChanged { size ->
+                        if (size.height > 0) onMeasuredRestingHeight(size.height + restingExtraPx)
+                      }
+                      .graphicsLayer {
+                        val p = morphProgress.value.coerceIn(0f, 1f)
+                        alpha = (1f - p / 0.35f).coerceIn(0f, 1f)
+                      },
+                ) {
+                  searchBarContent()
+                }
+              }
+              if (mountCameraLayer) {
+                Box(
+                  modifier =
+                    Modifier.layoutId("camera")
+                      .pointerInput(Unit) { detectTapGestures {} }
+                      .graphicsLayer {
+                        val p = morphProgress.value.coerceIn(0f, 1f)
+                        alpha = ((p - 0.18f) / 0.42f).coerceIn(0f, 1f)
+                      },
+                ) {
+                  cameraSheetContent()
+                }
+              }
+            },
+          ) { measurables, constraints ->
+            val p = morphProgress.value.coerceIn(0f, 1f)
+            val width = constraints.maxWidth
+            val searchMeasurable = measurables.firstOrNull { it.layoutId == "search" }
+            val cameraMeasurable = measurables.firstOrNull { it.layoutId == "camera" }
+            val searchPlaceable =
+              searchMeasurable?.measure(
+                Constraints(
+                  minWidth = width,
+                  maxWidth = width,
+                  minHeight = 0,
+                  maxHeight = constraints.maxHeight,
+                )
+              )
+            if (searchPlaceable != null && searchPlaceable.height > 0) {
+              lastBarHeightPx[0] = searchPlaceable.height
+            }
+            val barH = lastBarHeightPx[0].coerceAtLeast(64.dp.roundToPx())
+            val sheetH = targetSheetHeightPx.coerceAtMost(constraints.maxHeight.coerceAtLeast(barH))
+            val cardHeight = if (p <= 0.001f) barH else lerp(barH, sheetH, p)
+            val cameraPlaceable = cameraMeasurable?.measure(Constraints.fixed(width, sheetH))
+            layout(width, cardHeight) {
+              searchPlaceable?.placeRelative(0, cardHeight - searchPlaceable.height)
+              cameraPlaceable?.placeRelative(0, 0)
+            }
+          }
+        }
+      },
+      modifier = Modifier.fillMaxWidth(),
+    ) { measurables, constraints ->
+      val p = morphProgress.value.coerceIn(0f, 1f)
+      val sideMarginPx = lerp(restingSideMarginState.value.roundToPx(), 8.dp.roundToPx(), p)
+      val imeFraction =
+        (imeInsets.getBottom(this) / NOMINAL_KEYBOARD_HEIGHT.toPx()).coerceIn(0f, 1f)
+      val restingBottomPx = lerp(32.dp.roundToPx(), 8.dp.roundToPx(), imeFraction)
+      val bottomGapPx = lerp(restingBottomPx, 8.dp.roundToPx(), p)
+      val topPadPx = lerp(8.dp.roundToPx(), 0, p)
+
+      val cardWidth = (constraints.maxWidth - sideMarginPx * 2).coerceAtLeast(0)
+      val cardPlaceable =
+        measurables.first().measure(
+          Constraints(
+            minWidth = cardWidth,
+            maxWidth = cardWidth,
+            minHeight = 0,
+            maxHeight = (constraints.maxHeight - topPadPx - bottomGapPx).coerceAtLeast(0),
+          )
+        )
+      layout(constraints.maxWidth, topPadPx + cardPlaceable.height + bottomGapPx) {
+        cardPlaceable.placeRelative(sideMarginPx, topPadPx)
+      }
+    }
+  }
+}
+
 @Composable
 private fun FloatingSearchBar(
   searchText: String,
@@ -2814,6 +3242,7 @@ private fun FloatingSearchBar(
   recordingElapsedMsFlow: StateFlow<Long>,
   canReadMedia: Boolean,
   canSearchMedia: Boolean = canReadMedia,
+  interactive: Boolean = true,
   onSearchTextChanged: (String) -> Unit,
   onSearchFocusChanged: (Boolean) -> Unit,
   onRemoveSearchAttachment: (Long) -> Unit,
@@ -2825,35 +3254,18 @@ private fun FloatingSearchBar(
   onSearchNow: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  // The 10 Hz recording timer is collected here so it recomposes only the bar, not the whole home.
   val recordingElapsedMs by recordingElapsedMsFlow.collectAsState()
   var focused by remember { mutableStateOf(false) }
-  // BasicTextField edits selection through TextFieldValue; the query itself still lives in the
-  // ViewModel as a plain String.
   var fieldValue by remember { mutableStateOf(TextFieldValue(searchText)) }
   val focusRequester = remember { FocusRequester() }
   val interactionSource = remember { MutableInteractionSource() }
-  // Adopt text written from outside the field (a cleared query, a voice result, a suggestion)
-  // without rewriting the value the user is editing.
   LaunchedEffect(searchText) {
     if (fieldValue.text != searchText) {
       fieldValue = TextFieldValue(searchText, selection = TextRange(searchText.length))
     }
   }
-  // A touch larger than bodyLarge so the 64 dp bar does not dwarf the query text.
   val inputStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp)
 
-  // M3 Expressive: the contained search bar sits at 24 dp margins unfocused and grows to 12 dp
-  // when focused. The 64 dp row stays at the standard size in both states.
-  val sideMargin by
-    animateDpAsState(
-      targetValue = if (focused) 12.dp else 24.dp,
-      label = "searchBarSideMargin",
-    )
-
-  // The rounded surface grows instead of jumping when a recording label or the attachment strip
-  // joins the row. Both the extra content and the container padding animate together, so the bar
-  // opens up as one piece.
   val stackTopPadding by
     animateDpAsState(
       targetValue = if (searchAttachments.isNotEmpty() || isRecording) 10.dp else 0.dp,
@@ -2867,32 +3279,17 @@ private fun FloatingSearchBar(
       label = "searchStackBottomPadding",
     )
 
-  Surface(
-    shape = RoundedCornerShape(SEARCH_BAR_CORNER_RADIUS),
-    color = MaterialTheme.colorScheme.surfaceContainerLow,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    shadowElevation = if (isDarkSurface()) 0.dp else 4.dp,
+  Column(
     modifier =
       modifier
-        .padding(horizontal = sideMargin)
         .fillMaxWidth()
         .clickable(
           interactionSource = interactionSource,
           indication = null,
-          enabled = canReadMedia,
-        ) { focusRequester.requestFocus() },
+          enabled = canReadMedia && interactive,
+        ) { focusRequester.requestFocus() }
+        .padding(top = stackTopPadding, bottom = stackBottomPadding)
   ) {
-    Column(
-      modifier =
-        Modifier.fillMaxWidth()
-          .padding(
-            // The bar's 32 dp corner centre sits 32 dp in from each edge. 10 dp top + 4 dp strip
-            // inset + 18 dp chip radius lands the chip cap on that same centre, so the first and
-            // last chips stay concentric with the bar's rounding at both scroll extremes.
-            top = stackTopPadding,
-            bottom = stackBottomPadding,
-          )
-    ) {
       AnimatedVisibility(
         visible = isRecording,
         enter =
@@ -2982,7 +3379,7 @@ private fun FloatingSearchBar(
                   focused = state.isFocused
                   onSearchFocusChanged(state.isFocused)
                 },
-            enabled = canReadMedia && !isRecording,
+            enabled = canReadMedia && !isRecording && interactive,
             singleLine = true,
             textStyle = inputStyle.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -3012,7 +3409,7 @@ private fun FloatingSearchBar(
           // Capture the first tap while the field is unfocused. Without this the field would place
           // its cursor where the finger landed, collapsing the select-all the focus handler just
           // applied. Once focused, taps reach the field again for normal cursor placement.
-          if (!focused && canReadMedia && !isRecording) {
+          if (!focused && canReadMedia && !isRecording && interactive) {
             Box(
               modifier =
                 Modifier.matchParentSize().pointerInput(Unit) {
@@ -3054,19 +3451,18 @@ private fun FloatingSearchBar(
                 icon = Icons.Default.CenterFocusStrong,
                 contentDescription = "Search with camera",
                 onClick = onCameraSearch,
-                enabled = canSearchMedia && !isRecording,
-                modifier = Modifier.trackTileBounds(CAMERA_TRIGGER_ID, SEARCH_BAR_ACTION_SIZE / 2),
+                enabled = canSearchMedia && !isRecording && interactive,
               )
               SearchBarIconButton(
                 icon = Icons.Default.Add,
                 contentDescription = "Attach files to search",
                 onClick = onPickFiles,
                 enabled =
-                  canReadMedia && !isRecording && searchAttachments.size < MAX_SEARCH_ATTACHMENTS,
+                  canReadMedia && !isRecording && interactive && searchAttachments.size < MAX_SEARCH_ATTACHMENTS,
               )
               HoldToRecordButton(
                 isRecording = isRecording,
-                enabled = canReadMedia,
+                enabled = canReadMedia && interactive,
                 onStart = onStartVoiceSearch,
                 onStop = onStopVoiceSearch,
                 onCancel = onCancelVoiceSearch,
@@ -3077,7 +3473,6 @@ private fun FloatingSearchBar(
         Spacer(modifier = Modifier.width(4.dp))
       }
     }
-  }
 }
 
 /** An M3 search-bar action: a 26 dp glyph in a full 48 dp target. */
