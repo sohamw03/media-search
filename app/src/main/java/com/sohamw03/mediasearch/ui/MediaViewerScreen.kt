@@ -78,7 +78,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -126,6 +125,12 @@ private const val VIEWER_MAX_SCALE = 6f
 private const val VIEWER_ZOOMED_THRESHOLD = 1.01f
 private const val VIEWER_FULL_IMAGE_DIMENSION = 2048
 private const val VIEWER_PRELOAD_DIMENSION = 1024
+
+internal fun PhotoLibraryService.bestCachedViewerBitmap(asset: PhotoAsset): Bitmap? =
+  getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
+    ?: getCachedBitmap(asset, VIEWER_PRELOAD_DIMENSION)
+    ?: getCachedBitmap(asset, 512)
+    ?: getCachedBitmap(asset, 256)
 
 private val VIEWER_ZOOM_SPEC =
   spring<Float>(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
@@ -184,11 +189,9 @@ fun MediaViewerScreen(
     chromeVisible = true
   }
 
-  if (LocalOverlayDismissing.current) {
-    DismissPreview(
-      item = currentItem ?: items.first(),
-      photoLibraryService = photoLibraryService,
-    )
+  val isDismissing = LocalOverlayDismissing.current
+  val revealState = LocalOverlayRevealState.current
+  if (isDismissing && revealState?.hasFlyingImage?.value == true) {
     return
   }
 
@@ -232,9 +235,9 @@ fun MediaViewerScreen(
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
-  LaunchedEffect(currentItem?.id) {
+  LaunchedEffect(currentItem?.id, isDismissing) {
     val asset = (currentItem as? PreviewItem.Media)?.asset
-    if (asset != null && (asset.isVideo || asset.isAudio)) {
+    if (!isDismissing && asset != null && (asset.isVideo || asset.isAudio)) {
       player.setMediaItem(MediaItem.fromUri(asset.contentUri))
       player.prepare()
       player.playWhenReady = true
@@ -244,11 +247,19 @@ fun MediaViewerScreen(
     }
   }
 
-  Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+  val hasExternalBackdrop = revealState != null
+  Box(
+    modifier =
+      Modifier.fillMaxSize().background(if (hasExternalBackdrop) Color.Transparent else Color.Black)
+  ) {
     HorizontalPager(
       state = pagerState,
+      userScrollEnabled = !isDismissing,
       modifier =
         Modifier.fillMaxSize()
+          .graphicsLayer {
+            alpha = if (revealState?.isFlyingActive?.value == true) 0f else 1f
+          }
           .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
     ) { page ->
       when (val item = items[page]) {
@@ -277,6 +288,8 @@ fun MediaViewerScreen(
                 asset = asset,
                 player = player,
                 isCurrentPage = page == pagerState.currentPage,
+                showPlayerSurface =
+                  page == pagerState.currentPage && (revealState?.settledOpen?.value ?: true),
                 photoLibraryService = photoLibraryService,
                 onControllerVisibilityChanged = { visible -> chromeVisible = visible },
               )
@@ -295,7 +308,16 @@ fun MediaViewerScreen(
       visible = chromeVisible,
       enter = fadeIn(),
       exit = fadeOut(),
-      modifier = Modifier.align(Alignment.TopCenter),
+      modifier =
+        Modifier.align(Alignment.TopCenter).graphicsLayer {
+          if (revealState == null) return@graphicsLayer
+          if (revealState.hideChrome.value) {
+            alpha = 0f
+            return@graphicsLayer
+          }
+          val p = revealState.progress.value.coerceIn(0f, 1f)
+          alpha = ((0.25f - p) / 0.25f).coerceIn(0f, 1f)
+        },
     ) {
       PreviewTopChrome(
         item = currentItem,
@@ -586,58 +608,19 @@ private fun DetailRow(label: String, value: String) {
 }
 
 @Composable
-private fun DismissPreview(item: PreviewItem, photoLibraryService: PhotoLibraryService) {
-  if (item !is PreviewItem.Media) {
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black))
-    return
-  }
-  val asset = item.asset
-  val initialBitmap =
-    remember(asset.id) {
-      photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
-        ?: photoLibraryService.getCachedBitmap(asset, 1024)
-        ?: photoLibraryService.getCachedBitmap(asset, 512)
-        ?: photoLibraryService.getCachedBitmap(asset, 256)
-    }
-  val bitmap by
-    produceState<Bitmap?>(initialValue = initialBitmap, key1 = asset.id) {
-      if (value == null) {
-        value = photoLibraryService.loadBitmap(asset, targetDimension = 1024)
-      }
-    }
-  Box(
-    modifier = Modifier.fillMaxSize().background(Color.Black),
-    contentAlignment = Alignment.Center,
-  ) {
-    bitmap?.let { loaded ->
-      val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
-      Image(
-        bitmap = imageBitmap,
-        contentDescription = asset.displayName,
-        contentScale = ContentScale.Fit,
-        modifier = Modifier.fillMaxSize(),
-      )
-    }
-  }
-}
-
-@Composable
 private fun ImagePage(
   asset: PhotoAsset,
   photoLibraryService: PhotoLibraryService,
   onTap: () -> Unit,
 ) {
   val initialBitmap =
-    remember(asset.id) {
-      photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
-        ?: photoLibraryService.getCachedBitmap(asset, VIEWER_PRELOAD_DIMENSION)
-    }
+    remember(asset.id) { photoLibraryService.bestCachedViewerBitmap(asset) }
   var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(initialBitmap) }
   LaunchedEffect(asset.id) {
-    bitmap =
+    val full =
       photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
         ?: photoLibraryService.loadBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
-        ?: bitmap
+    if (full != null) bitmap = full
   }
   val loaded = bitmap
   if (loaded == null) {
@@ -654,6 +637,7 @@ private fun VideoPage(
   asset: PhotoAsset,
   player: ExoPlayer,
   isCurrentPage: Boolean,
+  showPlayerSurface: Boolean,
   photoLibraryService: PhotoLibraryService,
   onControllerVisibilityChanged: (Boolean) -> Unit,
 ) {
@@ -682,7 +666,7 @@ private fun VideoPage(
   }
 
   Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-    if (isCurrentPage) {
+    if (showPlayerSurface) {
       AndroidView(
         factory = { ctx ->
           PlayerView(ctx).apply {
@@ -718,9 +702,12 @@ private fun VideoPage(
 
 @Composable
 private fun VideoPoster(asset: PhotoAsset, photoLibraryService: PhotoLibraryService) {
-  var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(null) }
+  val initialBitmap =
+    remember(asset.id) { photoLibraryService.bestCachedViewerBitmap(asset) }
+  var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(initialBitmap) }
   LaunchedEffect(asset.id) {
-    bitmap = photoLibraryService.loadBitmap(asset, targetDimension = 1024)
+    val loaded = photoLibraryService.loadBitmap(asset, targetDimension = VIEWER_PRELOAD_DIMENSION)
+    if (loaded != null) bitmap = loaded
   }
   Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
     val loaded = bitmap

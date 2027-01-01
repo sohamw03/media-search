@@ -1,43 +1,52 @@
 package com.sohamw03.mediasearch.ui
 
+import android.graphics.Bitmap
+import android.graphics.Path as AndroidPath
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Outline
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.util.lerp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -71,11 +80,22 @@ class TileBoundsRegistry {
   }
 }
 
+@Stable
+class OverlayRevealState(
+  val progress: State<Float>,
+  val hasFlyingImage: State<Boolean>,
+  val isFlyingActive: State<Boolean>,
+  val hideChrome: State<Boolean>,
+  val settledOpen: State<Boolean>,
+)
+
 val LocalTileBoundsRegistry = staticCompositionLocalOf<TileBoundsRegistry?> { null }
 
 val LocalOverlayDismissing = staticCompositionLocalOf { false }
 
-val LocalOverlaySettled = staticCompositionLocalOf { true }
+val LocalOverlayRevealProgress = staticCompositionLocalOf<State<Float>?> { null }
+
+val LocalOverlayRevealState = staticCompositionLocalOf<OverlayRevealState?> { null }
 
 @Composable
 fun Modifier.trackTileBounds(id: String, cornerRadius: Dp): Modifier {
@@ -85,38 +105,22 @@ fun Modifier.trackTileBounds(id: String, cornerRadius: Dp): Modifier {
   return onGloballyPositioned { registry.update(id, it, cornerPx) }
 }
 
-private data class LerpRoundRectShape(
-  val left: Float,
-  val top: Float,
-  val right: Float,
-  val bottom: Float,
-  val radius: Float,
-) : Shape {
-  override fun createOutline(
-    size: Size,
-    layoutDirection: LayoutDirection,
-    density: Density,
-  ): Outline = Outline.Rounded(RoundRect(left, top, right, bottom, CornerRadius(radius, radius)))
-}
-
 private fun Modifier.overlayMotionLayer(
   motion: OverlayMotion,
   progress: Animatable<Float, *>,
-  exitAlpha: () -> Float = { 1f },
 ): Modifier = graphicsLayer {
-  val p = progress.value
-  val fade = exitAlpha()
+  val p = progress.value.coerceIn(0f, 1f)
   when (motion) {
     OverlayMotion.FromEnd -> {
       translationX = p * size.width
-      alpha = (1f - 0.25f * p) * fade
+      alpha = 1f - 0.25f * p
     }
     OverlayMotion.FromBottom -> {
       translationY = p * size.height
-      alpha = (1f - 0.35f * p) * fade
+      alpha = 1f - 0.35f * p
     }
     OverlayMotion.FadeThrough -> {
-      alpha = (1f - p) * fade
+      alpha = 1f - p
       scaleX = 1f - 0.06f * p
       scaleY = 1f - 0.06f * p
     }
@@ -127,135 +131,116 @@ private fun Modifier.overlayMotionLayer(
 private fun OverlayPredictiveBackHandler(
   enabled: Boolean,
   progress: Animatable<Float, *>,
+  useSpringCommit: () -> Boolean,
+  onBackStart: () -> Unit,
+  onBackCancel: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val scope = rememberCoroutineScope()
+  val isEnabled by rememberUpdatedState(enabled)
   PredictiveBackHandler(enabled = enabled) { events ->
+    var started = false
     try {
-      events.collect { event -> progress.snapTo(event.progress.coerceIn(0f, 1f)) }
-      progress.animateTo(1f, tween(durationMillis = CommitMillis, easing = FastOutSlowInEasing))
+      events.collect { event ->
+        if (!started) {
+          started = true
+          onBackStart()
+        }
+        progress.snapTo(event.progress.coerceIn(0f, 1f))
+      }
+      if (useSpringCommit()) {
+        progress.animateTo(1f, RevealCloseSpring)
+      } else {
+        progress.animateTo(1f, tween(durationMillis = CommitMillis, easing = FastOutSlowInEasing))
+      }
       onDismiss()
     } catch (cancelled: CancellationException) {
-      scope.launch {
-        progress.animateTo(0f, tween(durationMillis = SettleMillis, easing = FastOutSlowInEasing))
+      if (started) {
+        onBackCancel()
+        if (isEnabled) {
+          scope.launch { progress.animateTo(0f, RevealOpenSpring) }
+        }
       }
       throw cancelled
     }
   }
 }
 
-private fun Modifier.revealClipLayer(
-  progress: Animatable<Float, *>,
-  origin: TileOrigin,
-  exiting: Boolean,
-  exitAlpha: () -> Float = { 1f },
-): Modifier =
-  fillMaxSize()
-    .graphicsLayer {
-      val p = progress.value.coerceIn(0f, 1f)
-      val t = 1f - p
-      val revealAlpha = if (exiting) 1f - p * p * (3f - 2f * p) else 1f - p * p * p
-      alpha = revealAlpha.coerceIn(0f, 1f) * exitAlpha()
-      if (p > 0.001f && size.width > 0f && size.height > 0f) {
-        val r = origin.rect
-        shape =
-          LerpRoundRectShape(
-            left = lerp(r.left, 0f, t),
-            top = lerp(r.top, 0f, t),
-            right = lerp(r.right, size.width, t),
-            bottom = lerp(r.bottom, size.height, t),
-            radius = lerp(origin.cornerRadiusPx, 0f, t),
-          )
-        clip = true
-      } else {
-        clip = false
-      }
-    }
-    .graphicsLayer {
-      val p = progress.value.coerceIn(0f, 1f)
-      if (p > 0.001f && size.width > 0f && size.height > 0f) {
-        val r = origin.rect
-        val startScale = maxOf(r.width / size.width, r.height / size.height).coerceIn(0.28f, 1f)
-        val s = lerp(startScale, 1f, 1f - p * 0.45f)
-        transformOrigin = TransformOrigin.Center
-        scaleX = s
-        scaleY = s
-        translationX = (r.center.x - size.width * 0.5f) * p * 0.35f
-        translationY = (r.center.y - size.height * 0.5f) * p * 0.35f
-      }
-    }
-
 @Composable
-fun ReplacingPage(
-  visible: Boolean,
-  motion: OverlayMotion,
-  onDismiss: () -> Unit,
-  originBounds: TileOrigin? = null,
-  background: @Composable () -> Unit,
-  content: @Composable () -> Unit,
+private fun FlyingImageOverlay(
+  imageBitmap: ImageBitmap,
+  origin: TileOrigin,
+  progress: Animatable<Float, *>,
+  isFlyingActive: State<Boolean>,
+  topInsetPx: Float,
+  bottomInsetPx: Float,
 ) {
-  var pageRendered by remember { mutableStateOf(false) }
-  var backgroundVisible by remember { mutableStateOf(true) }
-  var exiting by remember { mutableStateOf(false) }
-  val progress = remember { Animatable(1f) }
-  val revealOrigin = if (motion == OverlayMotion.FadeThrough) originBounds else null
+  val clipPath = remember { Path() }
+  Spacer(
+    modifier =
+      Modifier.fillMaxSize().drawBehind {
+        if (!isFlyingActive.value) return@drawBehind
+        val screenW = size.width
+        val screenH = size.height
+        val bmpW = imageBitmap.width.toFloat()
+        val bmpH = imageBitmap.height.toFloat()
+        if (screenW <= 0f || screenH <= 0f || bmpW <= 0f || bmpH <= 0f) return@drawBehind
 
-  LaunchedEffect(visible) {
-    if (visible) {
-      if (!pageRendered) {
-        progress.snapTo(1f)
-        pageRendered = true
-        withFrameNanos { }
-      }
-      exiting = false
-      progress.animateTo(0f, tween(durationMillis = EnterMillis, easing = FastOutSlowInEasing))
-      backgroundVisible = false
-    } else if (pageRendered) {
-      backgroundVisible = true
-      exiting = true
-      withFrameNanos { }
-      progress.animateTo(1f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
-      pageRendered = false
-      exiting = false
-    } else {
-      backgroundVisible = true
-    }
-  }
+        val p = progress.value.coerceIn(0f, 1f)
+        val t = 1f - p
 
-  Box(modifier = Modifier.fillMaxSize()) {
-    if (backgroundVisible) {
-      background()
-    }
-    if (pageRendered) {
-      OverlayPredictiveBackHandler(visible, progress, onDismiss)
+        val vpTop = topInsetPx
+        val vpBottom = (screenH - bottomInsetPx).coerceAtLeast(vpTop + 1f)
+        val vpW = screenW
+        val vpH = vpBottom - vpTop
+        val vpCenterX = vpW * 0.5f
+        val vpCenterY = vpTop + vpH * 0.5f
 
-      val barrier =
-        if (backgroundVisible) {
-          Modifier.pointerInput(Unit) {
-            awaitEachGesture {
-              while (true) {
-                awaitPointerEvent(PointerEventPass.Final).changes.forEach { it.consume() }
-              }
-            }
+        val fitScale = minOf(vpW / bmpW, vpH / bmpH)
+        val fitW = bmpW * fitScale
+        val fitH = bmpH * fitScale
+        val targetLeft = vpCenterX - fitW * 0.5f
+        val targetTop = vpCenterY - fitH * 0.5f
+        val targetRight = vpCenterX + fitW * 0.5f
+        val targetBottom = vpCenterY + fitH * 0.5f
+
+        val originRect = origin.rect
+        val cropScale = maxOf(originRect.width / bmpW, originRect.height / bmpH)
+
+        val boxLeft = lerp(originRect.left, targetLeft, t)
+        val boxTop = lerp(originRect.top, targetTop, t)
+        val boxRight = lerp(originRect.right, targetRight, t)
+        val boxBottom = lerp(originRect.bottom, targetBottom, t)
+        val boxCorner = lerp(origin.cornerRadiusPx, 0f, t)
+
+        val scale = lerp(cropScale, fitScale, t)
+        val imgLeft = (boxLeft + boxRight) * 0.5f - bmpW * scale * 0.5f
+        val imgTop = (boxTop + boxBottom) * 0.5f - bmpH * scale * 0.5f
+
+        withTransform({
+          if (boxCorner > 0.5f) {
+            val androidPath = clipPath.asAndroidPath()
+            androidPath.rewind()
+            androidPath.addRoundRect(
+              boxLeft,
+              boxTop,
+              boxRight,
+              boxBottom,
+              boxCorner,
+              boxCorner,
+              AndroidPath.Direction.CW,
+            )
+            clipPath(clipPath)
+          } else {
+            clipRect(boxLeft, boxTop, boxRight, boxBottom)
           }
-        } else {
-          Modifier
+          translate(left = imgLeft, top = imgTop)
+          scale(scaleX = scale, scaleY = scale, pivot = Offset.Zero)
+        }) {
+          drawImage(image = imageBitmap)
         }
-      val layerModifier =
-        if (revealOrigin != null) {
-          Modifier.revealClipLayer(progress, revealOrigin, exiting)
-        } else {
-          Modifier.fillMaxSize().overlayMotionLayer(motion, progress)
-        }
-      Box(modifier = Modifier.fillMaxSize().then(barrier)) {
-        CompositionLocalProvider(
-          LocalOverlaySettled provides (visible && !backgroundVisible && !exiting)
-        ) {
-          Box(modifier = layerModifier) { content() }
-        }
-      }
-    }
-  }
+      },
+  )
 }
 
 @Composable
@@ -266,49 +251,137 @@ fun PredictiveBackOverlay(
   dismissImmediately: Boolean = false,
   blockBackgroundTouches: Boolean = true,
   originBounds: TileOrigin? = null,
+  flyingImageKey: String? = null,
+  resolveFlyingBitmap: (() -> Bitmap?)? = null,
+  loadFlyingBitmap: (suspend () -> Bitmap?)? = null,
   content: @Composable () -> Unit,
 ) {
   var rendered by remember { mutableStateOf(false) }
   var dismissing by remember { mutableStateOf(false) }
   var exiting by remember { mutableStateOf(false) }
+  var backGestureActive by remember { mutableStateOf(false) }
+  var lastExitedKey by remember { mutableStateOf<String?>(null) }
   val progress = remember { Animatable(1f) }
-  val dismissAlpha = remember { Animatable(1f) }
+
   val revealOrigin = if (motion == OverlayMotion.FadeThrough) originBounds else null
+  val useBackdrop = motion == OverlayMotion.FadeThrough && (revealOrigin != null || dismissImmediately)
+  val latestRevealOrigin = rememberUpdatedState(revealOrigin)
+  val latestResolveBitmap = rememberUpdatedState(resolveFlyingBitmap)
+  val latestLoadBitmap = rememberUpdatedState(loadFlyingBitmap)
+
+  var activeBitmap by remember(flyingImageKey) {
+    mutableStateOf(if (visible || rendered) resolveFlyingBitmap?.invoke() else null)
+  }
+
+  LaunchedEffect(flyingImageKey, rendered) {
+    if (!rendered || flyingImageKey == null) return@LaunchedEffect
+    val cached = latestResolveBitmap.value?.invoke()
+    if (cached != null) {
+      activeBitmap = cached
+    } else {
+      latestLoadBitmap.value?.invoke()?.let { activeBitmap = it }
+    }
+  }
 
   LaunchedEffect(visible) {
     if (visible) {
+      activeBitmap = latestResolveBitmap.value?.invoke() ?: activeBitmap
       if (!rendered) {
         progress.snapTo(1f)
         rendered = true
         withFrameNanos { }
+      } else if (exiting && flyingImageKey != lastExitedKey) {
+        progress.snapTo(1f)
+        withFrameNanos { }
       }
       dismissing = false
       exiting = false
-      dismissAlpha.snapTo(1f)
-      progress.animateTo(0f, tween(durationMillis = EnterMillis, easing = FastOutSlowInEasing))
+      backGestureActive = false
+      val canFly = latestRevealOrigin.value != null && activeBitmap?.takeUnless { it.isRecycled } != null
+      if (canFly) {
+        progress.animateTo(0f, RevealOpenSpring)
+      } else {
+        progress.animateTo(0f, tween(durationMillis = EnterMillis, easing = FastOutSlowInEasing))
+      }
     } else if (rendered) {
+      if (progress.value >= 0.999f) {
+        rendered = false
+        dismissing = false
+        exiting = false
+        backGestureActive = false
+        activeBitmap = null
+        return@LaunchedEffect
+      }
+      latestResolveBitmap.value?.invoke()?.let { activeBitmap = it }
+      lastExitedKey = flyingImageKey
       exiting = true
       if (dismissImmediately) {
         dismissing = true
         withFrameNanos { }
-        if (revealOrigin != null) {
-          progress.animateTo(1f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
-        } else {
-          dismissAlpha.animateTo(0f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
-        }
-        rendered = false
-        dismissing = false
-        exiting = false
+      }
+      val canFly = latestRevealOrigin.value != null && activeBitmap?.takeUnless { it.isRecycled } != null
+      if (canFly) {
+        progress.animateTo(1f, RevealCloseSpring)
       } else {
         progress.animateTo(1f, tween(durationMillis = ExitMillis, easing = FastOutSlowInEasing))
-        rendered = false
-        exiting = false
       }
+      rendered = false
+      dismissing = false
+      exiting = false
+      backGestureActive = false
+      activeBitmap = null
     }
   }
 
   if (rendered) {
-    OverlayPredictiveBackHandler(visible, progress, onDismiss)
+    val usableBitmap = activeBitmap?.takeUnless { it.isRecycled }
+    val imageBitmap = remember(usableBitmap) { usableBitmap?.asImageBitmap() }
+    val hasFlyingImage = revealOrigin != null && imageBitmap != null
+    val hasFlyingImageState = rememberUpdatedState(hasFlyingImage)
+
+    val isFlyingActive =
+      remember {
+        derivedStateOf {
+          hasFlyingImageState.value &&
+            (progress.value > 0.001f || exiting || dismissing || backGestureActive)
+        }
+      }
+    val hideChrome =
+      remember {
+        derivedStateOf { exiting || dismissing || backGestureActive }
+      }
+    val settledOpen =
+      remember {
+        derivedStateOf { !exiting && !dismissing && !backGestureActive && progress.value <= 0.001f }
+      }
+    val revealState =
+      remember(useBackdrop) {
+        if (useBackdrop) {
+          OverlayRevealState(
+            progress = progress.asState(),
+            hasFlyingImage = hasFlyingImageState,
+            isFlyingActive = isFlyingActive,
+            hideChrome = hideChrome,
+            settledOpen = settledOpen,
+          )
+        } else {
+          null
+        }
+      }
+
+    OverlayPredictiveBackHandler(
+      enabled = visible,
+      progress = progress,
+      useSpringCommit = {
+        latestRevealOrigin.value != null && activeBitmap?.takeUnless { it.isRecycled } != null
+      },
+      onBackStart = {
+        latestResolveBitmap.value?.invoke()?.let { activeBitmap = it }
+        backGestureActive = true
+      },
+      onBackCancel = { backGestureActive = false },
+      onDismiss = onDismiss,
+    )
 
     val barrier =
       if (visible && blockBackgroundTouches) {
@@ -317,26 +390,64 @@ fun PredictiveBackOverlay(
         Modifier
       }
 
-    val layerModifier =
-      if (revealOrigin != null) {
-        Modifier.revealClipLayer(progress, revealOrigin, exiting) {
-          if (dismissImmediately) dismissAlpha.value else 1f
-        }
+    val contentModifier =
+      if (hasFlyingImage) {
+        Modifier.fillMaxSize()
       } else {
-        Modifier.fillMaxSize().overlayMotionLayer(motion, progress) {
-          if (dismissImmediately) dismissAlpha.value else 1f
-        }
+        Modifier.fillMaxSize().overlayMotionLayer(motion, progress)
       }
 
+    val density = LocalDensity.current
+    val safeDrawing = WindowInsets.safeDrawing
+    val topInsetPx = if (hasFlyingImage) safeDrawing.getTop(density).toFloat() else 0f
+    val bottomInsetPx = if (hasFlyingImage) safeDrawing.getBottom(density).toFloat() else 0f
+
     Box(modifier = Modifier.fillMaxSize().then(barrier)) {
-      CompositionLocalProvider(LocalOverlayDismissing provides dismissing) {
-        Box(modifier = layerModifier) { content() }
+      if (useBackdrop) {
+        Box(
+          modifier =
+            Modifier.fillMaxSize()
+              .graphicsLayer {
+                val t = 1f - progress.value.coerceIn(0f, 1f)
+                alpha = (t * t).coerceIn(0f, 1f)
+              }
+              .background(Color.Black),
+        )
+      }
+      if (hasFlyingImage && revealOrigin != null && imageBitmap != null) {
+        FlyingImageOverlay(
+          imageBitmap = imageBitmap,
+          origin = revealOrigin,
+          progress = progress,
+          isFlyingActive = isFlyingActive,
+          topInsetPx = topInsetPx,
+          bottomInsetPx = bottomInsetPx,
+        )
+      }
+      val revealProgress = if (useBackdrop) progress.asState() else null
+      CompositionLocalProvider(
+        LocalOverlayDismissing provides dismissing,
+        LocalOverlayRevealProgress provides revealProgress,
+        LocalOverlayRevealState provides revealState,
+      ) {
+        Box(modifier = contentModifier) { content() }
       }
     }
   }
 }
 
+private val RevealOpenSpring =
+  spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = 420f,
+    visibilityThreshold = 0.0005f,
+  )
+private val RevealCloseSpring =
+  spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = 850f,
+    visibilityThreshold = 0.002f,
+  )
 private const val EnterMillis = 340
-private const val ExitMillis = 300
-private const val CommitMillis = 200
-private const val SettleMillis = 280
+private const val ExitMillis = 220
+private const val CommitMillis = 160
