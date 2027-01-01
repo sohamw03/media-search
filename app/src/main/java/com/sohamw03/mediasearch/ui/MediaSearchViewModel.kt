@@ -26,7 +26,6 @@ import com.sohamw03.mediasearch.documents.DOCUMENT_ID_PREFIX
 import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.documents.DocumentFormats
 import com.sohamw03.mediasearch.documents.DocumentIndexMetaStore
-import com.sohamw03.mediasearch.documents.DocumentKind
 import com.sohamw03.mediasearch.documents.DocumentLibraryService
 import com.sohamw03.mediasearch.documents.documentFileFromMetadata
 import com.sohamw03.mediasearch.embedding.AUDIO_SAMPLE_RATE_HZ
@@ -326,12 +325,7 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
    * viewer.
    */
   fun openDocument(document: DocumentAsset) {
-    when (document.kind) {
-      DocumentKind.TEXT,
-      DocumentKind.MARKDOWN,
-      DocumentKind.JSON -> openTextPreview(document)
-      else -> openDocumentExternally(document, useChooser = false)
-    }
+    if (!document.isTextPreviewable()) openDocumentExternally(document, useChooser = false)
   }
 
   /**
@@ -365,45 +359,23 @@ class MediaSearchViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  /** The in-app text preview, or null when it is closed. */
-  private val _textPreview = MutableStateFlow<TextPreviewState?>(null)
-  val textPreview: StateFlow<TextPreviewState?> = _textPreview.asStateFlow()
-  private var textPreviewJob: Job? = null
-
-  /** Closes the text preview and drops its loaded text. */
-  fun dismissTextPreview() {
-    textPreviewJob?.cancel()
-    textPreviewJob = null
-    _textPreview.value = null
-  }
-
-  private fun openTextPreview(document: DocumentAsset) {
-    textPreviewJob?.cancel()
-    _textPreview.value = TextPreviewState(document = document)
-    textPreviewJob =
-      viewModelScope.launch {
-        val startedAt = SystemClock.elapsedRealtime()
-        val content =
-          try {
-            withContext(Dispatchers.IO) { readPreviewText(document) }
-          } catch (e: CancellationException) {
-            throw e
-          } catch (e: Exception) {
-            Log.w(TAG, "Could not preview ${document.displayName}", e)
-            null
-          }
-        val remaining = 340L - (SystemClock.elapsedRealtime() - startedAt)
-        if (remaining > 0) delay(remaining)
-        if (_textPreview.value?.document?.id != document.id) return@launch
-        _textPreview.value =
-          TextPreviewState(
-            document = document,
-            text = content?.text.orEmpty(),
-            isLoading = false,
-            failed = content == null || content.text.isBlank(),
-            truncated = content?.truncated == true,
-          )
+  suspend fun loadTextPreview(document: DocumentAsset): TextPreviewState {
+    val content =
+      try {
+        withContext(Dispatchers.IO) { readPreviewText(document) }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Could not preview ${document.displayName}", e)
+        null
       }
+    return TextPreviewState(
+      document = document,
+      text = content?.text.orEmpty(),
+      isLoading = false,
+      failed = content == null || content.text.isBlank(),
+      truncated = content?.truncated == true,
+    )
   }
 
   /**

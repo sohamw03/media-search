@@ -139,6 +139,7 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
 
   val isPaused by viewModel.isCameraSearchPaused.collectAsState()
   val isSearching by viewModel.isCameraSearching.collectAsState()
+  val indexedIds by viewModel.indexedIds.collectAsState()
   val cameraOverlaySettled = LocalOverlaySettled.current
   var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
   val tileBounds = remember { TileBoundsRegistry() }
@@ -552,17 +553,17 @@ fun CameraSearchScreen(viewModel: MediaSearchViewModel) {
       val contentId = viewerContentId
       if (contentId != null && resultAssets.any { it.id == contentId }) {
         MediaViewerScreen(
-          assets = resultAssets,
-          startAssetId = contentId,
+          items = remember(resultAssets) { resultAssets.map(PreviewItem::Media) },
+          startItemId = contentId,
           photoLibraryService = viewModel.photoLibraryService,
+          indexedIds = indexedIds,
           onDismiss = { viewerAssetId = null },
-          onCurrentAssetChanged = { id -> previewOrigin = tileBounds.originFor(id) },
-          onFindSimilar = { asset ->
+          onCurrentItemChanged = { id -> previewOrigin = tileBounds.originFor(id) },
+          onFindSimilarMedia = { asset ->
             viewerAssetId = null
             viewModel.closeLiveCameraSearch()
             viewModel.searchSimilarImages(asset)
           },
-          loadEmbedding = viewModel::fetchRecordEmbedding,
         )
       }
     }

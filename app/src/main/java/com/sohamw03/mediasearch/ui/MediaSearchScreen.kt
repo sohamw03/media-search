@@ -180,6 +180,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -624,6 +625,48 @@ private fun Modifier.filterSwipeSwitch(
   }
 }
 
+private class SearchDisplayLayout(
+  val fileResults: List<LibraryGridItem>,
+  val isSplit: Boolean,
+  val fileFirst: Boolean,
+  val heroCount: Int,
+  val shownFiles: List<LibraryGridItem>,
+  val topVisuals: List<LibraryGridItem>,
+  val moreVisuals: List<LibraryGridItem>,
+  val orderedItems: List<LibraryGridItem>,
+)
+
+private fun buildSearchDisplayLayout(
+  shownResults: List<LibraryGridItem>,
+  baseCols: Int,
+): SearchDisplayLayout {
+  val (fileResults, visualResults) = shownResults.partition { it.isFileItem() }
+  val isSplit = visualResults.isNotEmpty() && fileResults.isNotEmpty()
+  val fileFirst = isSplit && shownResults.first().isFileItem()
+  val heroCount = if (visualResults.size >= 2) 2 else 0
+  val topVisualLimit = if (isSplit && !fileFirst) heroCount + baseCols else visualResults.size
+  val topVisuals = visualResults.take(topVisualLimit)
+  val moreVisuals = visualResults.drop(topVisualLimit)
+  val shownFiles = if (isSplit) fileResults.take(3) else fileResults
+  val orderedItems =
+    buildList(shownFiles.size + topVisuals.size + moreVisuals.size) {
+      if (isSplit && fileFirst) addAll(shownFiles)
+      addAll(topVisuals)
+      if (!(isSplit && fileFirst)) addAll(shownFiles)
+      addAll(moreVisuals)
+    }
+  return SearchDisplayLayout(
+    fileResults = fileResults,
+    isSplit = isSplit,
+    fileFirst = fileFirst,
+    heroCount = heroCount,
+    shownFiles = shownFiles,
+    topVisuals = topVisuals,
+    moreVisuals = moreVisuals,
+    orderedItems = orderedItems,
+  )
+}
+
 private fun LazyGridScope.groupedFileItems(
   items: List<LibraryGridItem>,
   viewModel: MediaSearchViewModel,
@@ -910,12 +953,7 @@ private fun MediaSearchHomeContent(
     with(LocalDensity.current) { searchOverlayHeightPx.toDp() }.coerceAtLeast(88.dp) + 8.dp
 
   var viewerOrigin by remember { mutableStateOf<TileOrigin?>(null) }
-  var previewOrigin by remember { mutableStateOf<TileOrigin?>(null) }
-
   var viewerAssetId by rememberSaveable { mutableStateOf<String?>(null) }
-
-  // Latched separately from viewerAssetId so the viewer keeps rendering its photo while it
-  // animates out, and predictive-back peeks stay stable.
   var viewerContentId by rememberSaveable { mutableStateOf<String?>(null) }
 
   val openItem: (LibraryGridItem) -> Unit = { item ->
@@ -927,8 +965,13 @@ private fun MediaSearchHomeContent(
         viewerAssetId = item.asset.id
       }
       is DocumentGridItem -> {
-        previewOrigin = tileBounds.originFor(item.document.id)
-        viewModel.openDocument(item.document)
+        if (item.document.isTextPreviewable()) {
+          viewerOrigin = tileBounds.originFor(item.document.id)
+          viewerContentId = item.document.id
+          viewerAssetId = item.document.id
+        } else {
+          viewModel.openDocument(item.document)
+        }
       }
     }
   }
@@ -936,14 +979,6 @@ private fun MediaSearchHomeContent(
     focusManager.clearFocus()
     viewModel.enterSelectionMode(id)
   }
-  // Text previews keep their last content latched so the overlay can fade out after the
-  // ViewModel drops the state.
-  var latchedPreview by remember { mutableStateOf<TextPreviewState?>(null) }
-  val textPreview by viewModel.textPreview.collectAsState()
-  if (textPreview != null) {
-    latchedPreview = textPreview
-  }
-  val previewVisible = textPreview != null
 
   var showIndexes by rememberSaveable { mutableStateOf(false) }
   var showMediaSources by rememberSaveable { mutableStateOf(false) }
@@ -968,7 +1003,6 @@ private fun MediaSearchHomeContent(
   fun goHome() {
     closeAllPages()
     viewerAssetId = null
-    viewModel.dismissTextPreview()
     if (isSelectionMode) viewModel.exitSelectionMode()
     viewModel.clearSearch()
   }
@@ -991,7 +1025,6 @@ private fun MediaSearchHomeContent(
     isCameraActive ||
       drawerState.isOpen ||
       viewerAssetId != null ||
-      previewVisible ||
       showIndexes ||
       showMediaSources ||
       showAiModel ||
@@ -1193,14 +1226,37 @@ private fun MediaSearchHomeContent(
     remember(currentResults, selectedFilters) {
       currentResults?.filter { selectedFilters.matches(it) }
     }
+  val baseCols = (LocalConfiguration.current.screenWidthDp / 114).coerceAtLeast(3)
+  val totalSpans = baseCols * 2
   val visibleItems =
     remember(libraryItems, selectedFilters) {
       libraryItems.filter { selectedFilters.matches(it) }
     }
-  val viewerAssets =
-    remember(currentResults, visibleResults, visibleItems) {
-      val source = if (currentResults != null) visibleResults.orEmpty() else visibleItems
-      source.mapNotNull { (it as? MediaGridItem)?.asset }
+  val (browseFiles, browseVisuals) =
+    remember(visibleItems) { visibleItems.partition { it.isFileItem() } }
+  val showBrowseEntryCard =
+    selectedFilters.isEmpty() && browseVisuals.isNotEmpty() && browseFiles.isNotEmpty()
+  val searchLayout =
+    remember(currentResults, visibleResults, baseCols) {
+      if (currentResults != null) buildSearchDisplayLayout(visibleResults.orEmpty(), baseCols)
+      else null
+    }
+  val orderedDisplayItems =
+    remember(searchLayout, showBrowseEntryCard, browseFiles, browseVisuals) {
+      searchLayout?.orderedItems
+        ?: if (showBrowseEntryCard) browseVisuals else browseFiles + browseVisuals
+    }
+  val orderedDisplayKeys =
+    remember(orderedDisplayItems) { orderedDisplayItems.map { it.id } }
+  val viewerItems =
+    remember(orderedDisplayItems) {
+      orderedDisplayItems.mapNotNull { item ->
+        when (item) {
+          is MediaGridItem -> PreviewItem.Media(item.asset)
+          is DocumentGridItem ->
+            if (item.document.isTextPreviewable()) PreviewItem.TextDoc(item.document) else null
+        }
+      }
     }
   val selectedMediaForShare =
     remember(selectedIds, allAssets, currentResults) {
@@ -1222,7 +1278,6 @@ private fun MediaSearchHomeContent(
     // instead of scrolling its list, so pages also turn the gesture off entirely.
     gesturesEnabled =
       viewerAssetId == null &&
-        !previewVisible &&
         !isSelectionMode &&
         !showIndexes &&
         !showMediaSources &&
@@ -1525,38 +1580,19 @@ private fun MediaSearchHomeContent(
                   textAlign = TextAlign.Center,
                 )
               }
-            } else {
-              val (fileResults, visualResults) =
-                remember(shownResults) { shownResults.partition { it.isFileItem() } }
-              BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val baseCols = (maxWidth / 114.dp).toInt().coerceAtLeast(3)
-                val totalSpans = baseCols * 2
-                val isSplit = visualResults.isNotEmpty() && fileResults.isNotEmpty()
-                val fileFirst = isSplit && shownResults.first().isFileItem()
-                val heroCount = if (visualResults.size >= 2) 2 else 0
-                val topVisualLimit =
-                  if (isSplit && !fileFirst) heroCount + baseCols else visualResults.size
-                val topVisuals =
-                  remember(visualResults, topVisualLimit) { visualResults.take(topVisualLimit) }
-                val moreVisuals =
-                  remember(visualResults, topVisualLimit) { visualResults.drop(topVisualLimit) }
-                val shownFiles =
-                  remember(fileResults, isSplit) {
-                    if (isSplit) fileResults.take(3) else fileResults
-                  }
-                val orderedSearchKeys =
-                  remember(isSplit, fileFirst, topVisuals, shownFiles, moreVisuals) {
-                    buildList {
-                      if (isSplit && fileFirst) shownFiles.forEach { add(it.id) }
-                      topVisuals.forEach { add(it.id) }
-                      if (!(isSplit && fileFirst)) shownFiles.forEach { add(it.id) }
-                      moreVisuals.forEach { add(it.id) }
-                    }
-                  }
-                val fileFooterLabel =
-                  if (isSplit && fileResults.size > shownFiles.size) "See all ${fileResults.size}"
-                  else null
-                val openAllFiles = { viewModel.setMediaTypeFilters(fileResults.fileFilters()) }
+            } else if (searchLayout != null) {
+              val isSplit = searchLayout.isSplit
+              val fileFirst = searchLayout.fileFirst
+              val fileResults = searchLayout.fileResults
+              val shownFiles = searchLayout.shownFiles
+              val topVisuals = searchLayout.topVisuals
+              val moreVisuals = searchLayout.moreVisuals
+              val heroCount = searchLayout.heroCount
+              val fileFooterLabel =
+                if (isSplit && fileResults.size > shownFiles.size) "See all ${fileResults.size}"
+                else null
+              val openAllFiles = { viewModel.setMediaTypeFilters(fileResults.fileFilters()) }
+              Box(modifier = Modifier.fillMaxSize()) {
                 LazyVerticalGrid(
                   state = gridState,
                   columns = GridCells.Fixed(totalSpans),
@@ -1569,7 +1605,7 @@ private fun MediaSearchHomeContent(
                       gridState = gridState,
                       selectionMode = isSelectionMode,
                       selectedIds = selectedIds,
-                      itemKeys = orderedSearchKeys,
+                      itemKeys = orderedDisplayKeys,
                       onSetSelected = viewModel::setItemsSelected,
                     ),
                 ) {
@@ -1641,21 +1677,10 @@ private fun MediaSearchHomeContent(
           }
 
           else -> {
-            val (browseFiles, browseVisuals) =
-              remember(visibleItems) { visibleItems.partition { it.isFileItem() } }
-            val showBrowseEntryCard =
-              selectedFilters.isEmpty() && browseVisuals.isNotEmpty() && browseFiles.isNotEmpty()
-            val orderedBrowseKeys =
-              remember(showBrowseEntryCard, browseFiles, browseVisuals) {
-                if (showBrowseEntryCard) browseVisuals.map { it.id }
-                else browseFiles.map { it.id } + browseVisuals.map { it.id }
-              }
             val dimCheck: (String) -> Boolean = { id ->
               pendingCount > 0 && id !in indexedIds && id !in unavailableIds
             }
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-              val baseCols = (maxWidth / 114.dp).toInt().coerceAtLeast(3)
-              val totalSpans = baseCols * 2
+            Box(modifier = Modifier.fillMaxSize()) {
               LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(totalSpans),
@@ -1668,7 +1693,7 @@ private fun MediaSearchHomeContent(
                     gridState = gridState,
                     selectionMode = isSelectionMode,
                     selectedIds = selectedIds,
-                    itemKeys = orderedBrowseKeys,
+                    itemKeys = orderedDisplayKeys,
                     onSetSelected = viewModel::setItemsSelected,
                   ),
               ) {
@@ -1828,63 +1853,41 @@ private fun MediaSearchHomeContent(
 
   val openViewerId = viewerAssetId
   PredictiveBackOverlay(
-    visible = openViewerId != null && viewerAssets.any { it.id == openViewerId },
+    visible = openViewerId != null && viewerItems.any { it.id == openViewerId },
     motion = OverlayMotion.FadeThrough,
     onDismiss = { viewerAssetId = null },
-    // The viewer fills the screen and takes every touch, so it does not need the overlay barrier.
-    // Dropping the barrier is what lets a slow horizontal drag reach the pager reliably.
     dismissImmediately = true,
     blockBackgroundTouches = false,
     originBounds = viewerOrigin,
   ) {
     val contentId = viewerContentId
-    if (contentId != null && viewerAssets.any { it.id == contentId }) {
+    if (contentId != null && viewerItems.any { it.id == contentId }) {
       MediaViewerScreen(
-        assets = viewerAssets,
-        startAssetId = contentId,
+        items = viewerItems,
+        startItemId = contentId,
         photoLibraryService = viewModel.photoLibraryService,
+        indexedIds = indexedIds,
         onDismiss = { viewerAssetId = null },
-        onCurrentAssetChanged = { id -> viewerOrigin = tileBounds.originFor(id) },
-        onFindSimilar = { asset ->
+        onCurrentItemChanged = { id -> viewerOrigin = tileBounds.originFor(id) },
+        onFindSimilarMedia = { asset ->
           viewerAssetId = null
           viewModel.searchSimilarImages(asset)
         },
-        loadEmbedding = viewModel::fetchRecordEmbedding,
-      )
-    }
-  }
-
-  // If the open viewer's photo disappears from the list, let go of it (the overlay animated out).
-  if (openViewerId != null && viewerAssets.none { it.id == openViewerId }) {
-    LaunchedEffect(openViewerId) { viewerAssetId = null }
-  }
-
-  // Text documents open here instead of the system viewer; the latched state keeps the page
-  // rendered while the overlay fades out.
-  PredictiveBackOverlay(
-    visible = previewVisible,
-    motion = OverlayMotion.FadeThrough,
-    blockBackgroundTouches = false,
-    originBounds = previewOrigin,
-    onDismiss = viewModel::dismissTextPreview,
-  ) {
-    val preview = latchedPreview
-    if (preview != null) {
-      TextPreviewScreen(
-        state = preview,
-        isIndexed = preview.document.id in indexedIds,
-        onDismiss = viewModel::dismissTextPreview,
-        onFindSimilar = {
-          if (viewModel.searchSimilarDocument(preview.document)) {
-            viewModel.dismissTextPreview()
+        onFindSimilarDocument = { document ->
+          if (viewModel.searchSimilarDocument(document)) {
+            viewerAssetId = null
           }
         },
-        onOpenWith = {
-          viewModel.openDocumentExternally(preview.document, useChooser = true)
-          viewModel.dismissTextPreview()
+        onOpenWithDocument = { document ->
+          viewModel.openDocumentExternally(document, useChooser = true)
         },
+        loadTextPreview = viewModel::loadTextPreview,
       )
     }
+  }
+
+  if (openViewerId != null && viewerItems.none { it.id == openViewerId }) {
+    LaunchedEffect(openViewerId) { viewerAssetId = null }
   }
 
     val status = importStatus
@@ -2866,8 +2869,9 @@ private fun FloatingSearchBar(
 
   Surface(
     shape = RoundedCornerShape(SEARCH_BAR_CORNER_RADIUS),
-    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    shadowElevation = 6.dp,
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    shadowElevation = if (isDarkSurface()) 0.dp else 4.dp,
     modifier =
       modifier
         .padding(horizontal = sideMargin)

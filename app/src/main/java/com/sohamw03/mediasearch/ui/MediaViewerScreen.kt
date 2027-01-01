@@ -1,10 +1,18 @@
 package com.sohamw03.mediasearch.ui
 
 import android.graphics.Bitmap
+import android.text.format.Formatter
+import android.view.View
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -22,35 +30,47 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Forward10
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledIconToggleButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconButtonShapes
+import androidx.compose.material3.IconToggleButtonShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -73,14 +93,15 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -91,9 +112,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.sohamw03.mediasearch.documents.DocumentAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoAsset
 import com.sohamw03.mediasearch.photolibrary.PhotoLibraryService
-import com.sohamw03.mediasearch.retrieval.SemanticRetrievalResult
+import com.sohamw03.mediasearch.sources.PRIMARY_VOLUME_ID
+import com.sohamw03.mediasearch.sources.splitFolderKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -102,65 +125,78 @@ import kotlinx.coroutines.launch
 private const val VIEWER_MAX_SCALE = 6f
 private const val VIEWER_ZOOMED_THRESHOLD = 1.01f
 private const val VIEWER_FULL_IMAGE_DIMENSION = 2048
-
-/** Neighbour preload size; full size stays reserved for the page being viewed. */
 private const val VIEWER_PRELOAD_DIMENSION = 1024
 
 private val VIEWER_ZOOM_SPEC =
   spring<Float>(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
 private val VIEWER_PAN_SPEC =
   spring<Offset>(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
+private val DETAILS_DIALOG_SHAPE = RoundedCornerShape(22.dp)
+private val PLAY_PAUSE_SHAPES_PAUSED = CircleShape
+private val PLAY_PAUSE_SHAPES_PLAYING = RoundedCornerShape(24.dp)
+private val PLAY_PAUSE_SHAPES_PRESSED = RoundedCornerShape(18.dp)
+private val SKIP_PRESSED_SHAPE = RoundedCornerShape(18.dp)
+private val SKIP_CONTAINER_COLOR = Color(0xFF2A2F3D)
+private val SKIP_CONTENT_COLOR = Color(0xFFE8EDF7)
 
-/**
- * Fullscreen media viewer: swipes horizontally through [assets] like a carousel, pinch-zooms or
- * double-tap-zooms photos, and plays videos in place. The list it is given is usually the current
- * grid contents (search results or the whole library), starting at [startAssetId].
- */
+sealed interface PreviewItem {
+  val id: String
+
+  data class Media(val asset: PhotoAsset) : PreviewItem {
+    override val id: String get() = asset.id
+  }
+
+  data class TextDoc(val document: DocumentAsset) : PreviewItem {
+    override val id: String get() = document.id
+  }
+}
+
 @Composable
 fun MediaViewerScreen(
-  assets: List<PhotoAsset>,
-  startAssetId: String,
+  items: List<PreviewItem>,
+  startItemId: String,
   photoLibraryService: PhotoLibraryService,
+  indexedIds: Set<String> = emptySet(),
   onDismiss: () -> Unit,
-  onFindSimilar: ((PhotoAsset) -> Unit)? = null,
-  onCurrentAssetChanged: ((String) -> Unit)? = null,
-  loadEmbedding: (suspend (String) -> SemanticRetrievalResult?)? = null,
+  onFindSimilarMedia: ((PhotoAsset) -> Unit)? = null,
+  onFindSimilarDocument: ((DocumentAsset) -> Unit)? = null,
+  onOpenWithDocument: ((DocumentAsset) -> Unit)? = null,
+  loadTextPreview: (suspend (DocumentAsset) -> TextPreviewState)? = null,
+  onCurrentItemChanged: ((String) -> Unit)? = null,
 ) {
-  if (assets.isEmpty()) return
+  if (items.isEmpty()) return
   val context = LocalContext.current
 
   val pagerState =
     rememberPagerState(
-      initialPage = remember(assets, startAssetId) {
-        assets.indexOfFirst { it.id == startAssetId }.coerceAtLeast(0)
+      initialPage = remember(items, startItemId) {
+        items.indexOfFirst { it.id == startItemId }.coerceAtLeast(0)
       }
     ) {
-      assets.size
+      items.size
     }
 
   var chromeVisible by remember { mutableStateOf(true) }
-  var infoRecordId by remember { mutableStateOf<String?>(null) }
-  val currentAsset = assets.getOrNull(pagerState.currentPage)
-  LaunchedEffect(currentAsset?.id) {
-    currentAsset?.id?.let { onCurrentAssetChanged?.invoke(it) }
+  var detailsItem by remember { mutableStateOf<PreviewItem?>(null) }
+  val currentItem = items.getOrNull(pagerState.currentPage)
+  LaunchedEffect(currentItem?.id) {
+    currentItem?.id?.let { onCurrentItemChanged?.invoke(it) }
+    chromeVisible = true
   }
 
-  // While the overlay fades out, replace the pager/player with a plain image. It has no pointer
-  // input, so the grid underneath becomes usable immediately instead of waiting for the fade.
   if (LocalOverlayDismissing.current) {
     DismissPreview(
-      asset = currentAsset ?: assets.first(),
+      item = currentItem ?: items.first(),
       photoLibraryService = photoLibraryService,
     )
     return
   }
 
-  // Warm neighbouring photos only; videos and audio load their poster/artwork on arrival.
-  LaunchedEffect(pagerState.settledPage, assets) {
+  LaunchedEffect(pagerState.settledPage, items) {
     val current = pagerState.settledPage
     for (index in (current - 1)..(current + 1)) {
       if (index == current) continue
-      val asset = assets.getOrNull(index) ?: continue
+      val asset = (items.getOrNull(index) as? PreviewItem.Media)?.asset ?: continue
       if (asset.isVideo || asset.isAudio) continue
       launch {
         try {
@@ -168,13 +204,11 @@ fun MediaViewerScreen(
         } catch (e: CancellationException) {
           throw e
         } catch (_: Throwable) {
-          // A failed neighbour preload must not close the viewer.
         }
       }
     }
   }
 
-  // A single player is reused for every video and audio file in the carousel.
   val player = remember { ExoPlayer.Builder(context).build() }
   DisposableEffect(Unit) {
     player.setAudioAttributes(
@@ -182,28 +216,25 @@ fun MediaViewerScreen(
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
         .build(),
-      /* handleAudioFocus = */ true,
+      true,
     )
     player.setHandleAudioBecomingNoisy(true)
     onDispose { player.release() }
   }
 
-  // Pause when the app leaves the foreground so nothing keeps sounding in the background.
   val lifecycleOwner = LocalLifecycleOwner.current
   DisposableEffect(lifecycleOwner) {
     val observer =
       LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_STOP) {
-          player.pause()
-        }
+        if (event == Lifecycle.Event.ON_STOP) player.pause()
       }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
-  LaunchedEffect(pagerState.currentPage) {
-    val asset = assets.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
-    if (asset.isVideo || asset.isAudio) {
+  LaunchedEffect(currentItem?.id) {
+    val asset = (currentItem as? PreviewItem.Media)?.asset
+    if (asset != null && (asset.isVideo || asset.isAudio)) {
       player.setMediaItem(MediaItem.fromUri(asset.contentUri))
       player.prepare()
       player.playWhenReady = true
@@ -214,76 +245,98 @@ fun MediaViewerScreen(
   }
 
   Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-    // Keep photos inside the safe area (below the status bar, above the gesture area): a
-    // screen-ratio screenshot would otherwise fill the display edge to edge and sit right under
-    // the system bars. The bars stay visible, so back remains a single swipe.
     HorizontalPager(
       state = pagerState,
-      // Keep the stock 0.5 slow-release threshold.
       modifier =
         Modifier.fillMaxSize()
           .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)),
     ) { page ->
-      val asset = assets[page]
-      when {
-        asset.isAudio ->
-          AudioPage(
-            asset = asset,
-            player = player,
-            isCurrentPage = page == pagerState.currentPage,
-            photoLibraryService = photoLibraryService,
-            bottomInsetPx = 0,
-          )
-        asset.isVideo ->
-          VideoPage(
-            asset = asset,
-            player = player,
-            isCurrentPage = page == pagerState.currentPage,
-            photoLibraryService = photoLibraryService,
-            bottomInsetPx = 0,
-          )
-        else ->
-          ImagePage(
-            asset = asset,
-            photoLibraryService = photoLibraryService,
-            onTap = { chromeVisible = !chromeVisible },
-          )
+      when (val item = items[page]) {
+        is PreviewItem.TextDoc -> {
+          if (loadTextPreview != null) {
+            TextPreviewPage(
+              document = item.document,
+              loadTextPreview = loadTextPreview,
+              onTap = { chromeVisible = !chromeVisible },
+            )
+          }
+        }
+        is PreviewItem.Media -> {
+          val asset = item.asset
+          when {
+            asset.isAudio ->
+              AudioPage(
+                asset = asset,
+                player = player,
+                isCurrentPage = page == pagerState.currentPage,
+                photoLibraryService = photoLibraryService,
+                onTap = { chromeVisible = !chromeVisible },
+              )
+            asset.isVideo ->
+              VideoPage(
+                asset = asset,
+                player = player,
+                isCurrentPage = page == pagerState.currentPage,
+                photoLibraryService = photoLibraryService,
+                onControllerVisibilityChanged = { visible -> chromeVisible = visible },
+              )
+            else ->
+              ImagePage(
+                asset = asset,
+                photoLibraryService = photoLibraryService,
+                onTap = { chromeVisible = !chromeVisible },
+              )
+          }
+        }
       }
     }
 
-    if (chromeVisible) {
-      ViewerTopChrome(
-        asset = currentAsset,
-        position = pagerState.currentPage + 1,
-        count = assets.size,
-        onClose = onDismiss,
-        onFindSimilar = onFindSimilar,
-        onShowInfo =
-          if (currentAsset != null && loadEmbedding != null) {
-            { infoRecordId = currentAsset.id }
-          } else null,
-        modifier = Modifier.align(Alignment.TopCenter),
+    AnimatedVisibility(
+      visible = chromeVisible,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.align(Alignment.TopCenter),
+    ) {
+      PreviewTopChrome(
+        item = currentItem,
+        onDismiss = onDismiss,
+        onFindSimilar =
+          when (currentItem) {
+            is PreviewItem.Media ->
+              onFindSimilarMedia?.let { callback -> { callback(currentItem.asset) } }
+            is PreviewItem.TextDoc ->
+              onFindSimilarDocument?.let { callback -> { callback(currentItem.document) } }
+            null -> null
+          },
+        onShare = {
+          when (currentItem) {
+            is PreviewItem.Media -> ShareUtils.shareAsset(context, currentItem.asset)
+            is PreviewItem.TextDoc -> ShareUtils.shareDocument(context, currentItem.document)
+            null -> Unit
+          }
+        },
+        onOpenWith =
+          when (currentItem) {
+            is PreviewItem.Media -> { { ShareUtils.openWith(context, currentItem.asset) } }
+            is PreviewItem.TextDoc ->
+              onOpenWithDocument?.let { callback -> { callback(currentItem.document) } }
+            null -> null
+          },
+        onShowInfo = currentItem?.let { { detailsItem = it } },
       )
     }
   }
 
-  val recordId = infoRecordId
-  if (recordId != null && loadEmbedding != null) {
-    EmbeddingInfoDialog(
-      recordId = recordId,
-      similarity = null,
-      mediaPath = assets.firstOrNull { it.id == recordId }?.filePath,
-      loadRecord = loadEmbedding,
-      onDismiss = { infoRecordId = null },
+  val openDetails = detailsItem
+  if (openDetails != null) {
+    PreviewDetailsDialog(
+      item = openDetails,
+      isIndexed = openDetails.id in indexedIds,
+      onDismiss = { detailsItem = null },
     )
   }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Chrome
-// -----------------------------------------------------------------------------------------------
-
-/** One-line text that ellipsizes from the start, so the deepest folder stays visible. */
 @Composable
 private fun StartEllipsisText(
   text: String,
@@ -321,18 +374,15 @@ private fun StartEllipsisText(
 }
 
 @Composable
-private fun ViewerTopChrome(
-  asset: PhotoAsset?,
-  position: Int,
-  count: Int,
-  onClose: () -> Unit,
-  onFindSimilar: ((PhotoAsset) -> Unit)?,
+private fun PreviewTopChrome(
+  item: PreviewItem?,
+  onDismiss: () -> Unit,
+  onFindSimilar: (() -> Unit)?,
+  onShare: () -> Unit,
+  onOpenWith: (() -> Unit)?,
   onShowInfo: (() -> Unit)?,
   modifier: Modifier = Modifier,
 ) {
-  val context = LocalContext.current
-  // The scrim is dark, but the light theme's content color is near-black: the default ripple would
-  // be black on black. Force a white interaction color for every chrome button.
   val buttonColors = IconButtonDefaults.iconButtonColors(contentColor = Color.White)
   Row(
     modifier =
@@ -343,67 +393,205 @@ private fun ViewerTopChrome(
         .padding(horizontal = 6.dp, vertical = 2.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    IconButton(onClick = onClose, colors = buttonColors) {
-      Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+    IconButton(onClick = onDismiss, colors = buttonColors) {
+      Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
     }
-    if (asset != null) {
-      val directory = remember(asset.filePath) { asset.filePath.substringBeforeLast('/', "") }
+    if (item != null) {
+      val (title, folderPath) =
+        remember(item) { previewTitleAndFolder(item) }
       Column(modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
         Text(
-          text = asset.displayName.ifBlank { if (asset.isVideo) "Video" else "Photo" },
+          text = title,
           color = Color.White,
           style = MaterialTheme.typography.bodyMedium,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        if (directory.isNotBlank()) {
+        if (folderPath.isNotBlank()) {
           StartEllipsisText(
-            text = directory,
+            text = folderPath,
             color = Color.White.copy(alpha = 0.6f),
             style = MaterialTheme.typography.labelSmall,
           )
         }
-        Text(
-          text = "$position of $count",
-          color = Color.White.copy(alpha = 0.7f),
-          style = MaterialTheme.typography.labelSmall,
-        )
       }
     } else {
       Spacer(modifier = Modifier.weight(1f))
     }
-    if (asset != null && onFindSimilar != null) {
-      IconButton(onClick = { onFindSimilar(asset) }, colors = buttonColors) {
+    if (onFindSimilar != null) {
+      IconButton(onClick = onFindSimilar, colors = buttonColors) {
         Icon(Icons.Default.Search, contentDescription = "Find similar", tint = Color.White)
       }
     }
-    if (asset != null) {
-      IconButton(onClick = { ShareUtils.shareAsset(context, asset) }, colors = buttonColors) {
+    if (item != null) {
+      IconButton(onClick = onShare, colors = buttonColors) {
         Icon(Icons.Default.Share, contentDescription = "Share", tint = Color.White)
       }
-      IconButton(onClick = { ShareUtils.openWith(context, asset) }, colors = buttonColors) {
-        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open with", tint = Color.White)
+    }
+    if (onOpenWith != null) {
+      IconButton(onClick = onOpenWith, colors = buttonColors) {
+        Icon(
+          Icons.AutoMirrored.Filled.OpenInNew,
+          contentDescription = "Open with",
+          tint = Color.White,
+        )
       }
     }
     if (onShowInfo != null) {
       IconButton(onClick = onShowInfo, colors = buttonColors) {
-        Icon(Icons.Default.Info, contentDescription = "Media details", tint = Color.White)
+        Icon(Icons.Default.Info, contentDescription = "Details", tint = Color.White)
       }
     }
   }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Pages
-// -----------------------------------------------------------------------------------------------
+private fun previewTitleAndFolder(item: PreviewItem): Pair<String, String> =
+  when (item) {
+    is PreviewItem.Media -> {
+      val asset = item.asset
+      val title =
+        asset.displayName.ifBlank {
+          when {
+            asset.isAudio -> "Audio"
+            asset.isVideo -> "Video"
+            else -> "Photo"
+          }
+        }
+      val folder =
+        formatFolderKey(asset.folderKey)
+          ?: asset.filePath
+            .substringBeforeLast('/', "")
+            .removePrefix("/storage/emulated/0/")
+            .ifBlank { "/" }
+      title to folder
+    }
+    is PreviewItem.TextDoc -> {
+      val document = item.document
+      val title = document.displayName.ifBlank { document.kind.label }
+      val folder =
+        formatFolderKey(document.sourceUri)
+          ?: document.uri.path?.substringBeforeLast('/', "")?.ifBlank { "/" }.orEmpty()
+      title to folder
+    }
+  }
 
-/**
- * Non-interactive stand-in shown during a fullscreen preview's dismissal fade. It uses the
- * already-loaded full-size bitmap when available, so the first frame of the fade is the photo the
- * user was just looking at rather than a black frame.
- */
+private fun formatFolderKey(key: String?): String? {
+  val split = key?.let(::splitFolderKey) ?: return null
+  val (volumeId, relative) = split
+  return when {
+    volumeId == PRIMARY_VOLUME_ID -> relative.ifBlank { "/" }
+    relative.isBlank() -> volumeId
+    else -> "$volumeId:$relative"
+  }
+}
+
 @Composable
-private fun DismissPreview(asset: PhotoAsset, photoLibraryService: PhotoLibraryService) {
+private fun PreviewDetailsDialog(
+  item: PreviewItem,
+  isIndexed: Boolean,
+  onDismiss: () -> Unit,
+) {
+  val context = LocalContext.current
+  val name: String
+  val type: String
+  val durationMs: Long?
+  val sizeBytes: Long
+  val modifiedMs: Long
+  val path: String
+  when (item) {
+    is PreviewItem.Media -> {
+      val asset = item.asset
+      type =
+        when {
+          asset.isAudio -> "Audio"
+          asset.isVideo -> "Video"
+          else -> "Photo"
+        }
+      name = asset.displayName.ifBlank { type }
+      durationMs = asset.durationMs?.takeIf { it > 0L && (asset.isVideo || asset.isAudio) }
+      sizeBytes = asset.sizeBytes
+      modifiedMs = if (asset.dateModified > 0L) asset.dateModified * 1000L else 0L
+      path = asset.filePath.ifBlank { asset.contentUri.toString() }
+    }
+    is PreviewItem.TextDoc -> {
+      val document = item.document
+      type = document.subtitle
+      name = document.displayName.ifBlank { document.kind.label }
+      durationMs = null
+      sizeBytes = document.sizeBytes
+      modifiedMs = document.lastModified
+      path = document.uri.path?.takeIf { it.isNotBlank() } ?: document.uri.toString()
+    }
+  }
+
+  Dialog(onDismissRequest = onDismiss) {
+    Surface(
+      shape = DETAILS_DIALOG_SHAPE,
+      color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      tonalElevation = 0.dp,
+    ) {
+      Column(modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(20.dp)) {
+        Text(
+          text = "Details",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+          SelectionContainer {
+            Column {
+              DetailRow("Name", name)
+              DetailRow("Type", type)
+              if (durationMs != null) {
+                DetailRow("Duration", formatDuration(durationMs))
+              }
+              DetailRow(
+                "Size",
+                if (sizeBytes > 0L) Formatter.formatFileSize(context, sizeBytes) else "Unknown",
+              )
+              DetailRow(
+                "Modified",
+                if (modifiedMs > 0L) formatDate(modifiedMs) else "Unknown",
+              )
+              DetailRow("Path", path)
+              DetailRow("Indexed", if (isIndexed) "Yes" else "Not yet")
+            }
+          }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+          TextButton(onClick = onDismiss) { Text("Close") }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+  Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.width(86.dp),
+    )
+    Text(
+      text = value,
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurface,
+    )
+  }
+}
+
+@Composable
+private fun DismissPreview(item: PreviewItem, photoLibraryService: PhotoLibraryService) {
+  if (item !is PreviewItem.Media) {
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+    return
+  }
+  val asset = item.asset
   val initialBitmap =
     remember(asset.id) {
       photoLibraryService.getCachedBitmap(asset, VIEWER_FULL_IMAGE_DIMENSION)
@@ -467,7 +655,7 @@ private fun VideoPage(
   player: ExoPlayer,
   isCurrentPage: Boolean,
   photoLibraryService: PhotoLibraryService,
-  bottomInsetPx: Int,
+  onControllerVisibilityChanged: (Boolean) -> Unit,
 ) {
   var failed by remember(asset.id) { mutableStateOf(false) }
 
@@ -485,7 +673,6 @@ private fun VideoPage(
           }
 
           override fun onPlaybackStateChanged(playbackState: Int) {
-            // A retry that starts playing again should clear the message.
             if (playbackState == Player.STATE_READY) failed = false
           }
         }
@@ -494,29 +681,27 @@ private fun VideoPage(
     }
   }
 
-  Box(
-    modifier =
-      Modifier.fillMaxSize().padding(bottom = with(LocalDensity.current) { bottomInsetPx.toDp() }),
-    contentAlignment = Alignment.Center,
-  ) {
+  Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
     if (isCurrentPage) {
       AndroidView(
         factory = { ctx ->
           PlayerView(ctx).apply {
             useController = true
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+            setControllerVisibilityListener(
+              PlayerView.ControllerVisibilityListener { visibility ->
+                onControllerVisibilityChanged(visibility == View.VISIBLE)
+              }
+            )
             setPlayer(player)
           }
         },
         modifier = Modifier.fillMaxSize(),
       )
     } else {
-      // Off-screen pages show the video's poster frame until they become current.
       VideoPoster(asset = asset, photoLibraryService = photoLibraryService)
     }
     if (failed) {
-      // PlayerView only shows its own error text when a provider is installed; match the audio
-      // controls instead and leave "Open with" in the top chrome as the escape hatch.
       Text(
         text = "This file can't be played.",
         color = MaterialTheme.colorScheme.error,
@@ -540,8 +725,9 @@ private fun VideoPoster(asset: PhotoAsset, photoLibraryService: PhotoLibraryServ
   Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
     val loaded = bitmap
     if (loaded != null) {
+      val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
       Image(
-        bitmap = loaded.asImageBitmap(),
+        bitmap = imageBitmap,
         contentDescription = asset.displayName,
         contentScale = ContentScale.Fit,
         modifier = Modifier.fillMaxSize(),
@@ -556,42 +742,32 @@ private fun VideoPoster(asset: PhotoAsset, photoLibraryService: PhotoLibraryServ
   }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Audio
-// -----------------------------------------------------------------------------------------------
-
-/**
- * Page for an audio file: artwork plus transport controls, played by the carousel's shared player.
- * Controls only show on the current page, since the player only ever plays that item.
- */
 @Composable
 private fun AudioPage(
   asset: PhotoAsset,
   player: ExoPlayer,
   isCurrentPage: Boolean,
   photoLibraryService: PhotoLibraryService,
-  bottomInsetPx: Int,
+  onTap: () -> Unit,
 ) {
-  Box(
+  Column(
     modifier =
-      Modifier.fillMaxSize().padding(bottom = with(LocalDensity.current) { bottomInsetPx.toDp() }),
+      Modifier.fillMaxSize()
+        .pointerInput(asset.id) { detectTapGestures { onTap() } }
+        .padding(horizontal = 32.dp, vertical = 24.dp),
+    verticalArrangement = Arrangement.Center,
+    horizontalAlignment = Alignment.CenterHorizontally,
   ) {
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-      AudioArtwork(asset = asset, photoLibraryService = photoLibraryService)
-    }
-    if (isCurrentPage) {
-      AudioTransportControls(
-        player = player,
-        modifier =
-          Modifier.align(Alignment.BottomCenter)
-            .fillMaxWidth()
-            .padding(horizontal = 32.dp, vertical = 12.dp),
-      )
+    AudioArtwork(asset = asset, photoLibraryService = photoLibraryService)
+    Spacer(modifier = Modifier.height(40.dp))
+    Box(modifier = Modifier.fillMaxWidth().height(176.dp), contentAlignment = Alignment.TopCenter) {
+      if (isCurrentPage) {
+        AudioTransportControls(player = player, modifier = Modifier.fillMaxWidth())
+      }
     }
   }
 }
 
-/** Large artwork (or a music note stand-in) for the audio file being played. */
 @Composable
 private fun AudioArtwork(asset: PhotoAsset, photoLibraryService: PhotoLibraryService) {
   var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(null) }
@@ -606,8 +782,9 @@ private fun AudioArtwork(asset: PhotoAsset, photoLibraryService: PhotoLibrarySer
   ) {
     val loaded = bitmap
     if (loaded != null) {
+      val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
       Image(
-        bitmap = loaded.asImageBitmap(),
+        bitmap = imageBitmap,
         contentDescription = asset.displayName,
         contentScale = ContentScale.Crop,
         modifier = Modifier.fillMaxSize(),
@@ -625,7 +802,7 @@ private fun AudioArtwork(asset: PhotoAsset, photoLibraryService: PhotoLibrarySer
   }
 }
 
-/** Play/pause, 10 second seek buttons, and a seek bar driven by the shared player. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun AudioTransportControls(player: ExoPlayer, modifier: Modifier = Modifier) {
   var isPlaying by remember { mutableStateOf(false) }
@@ -661,15 +838,10 @@ private fun AudioTransportControls(player: ExoPlayer, modifier: Modifier = Modif
     onDispose { player.removeListener(listener) }
   }
 
-  // Keep the seek bar and clock moving while playback runs.
   LaunchedEffect(player) {
     while (true) {
-      if (!dragging) {
-        positionMs = player.currentPosition.coerceAtLeast(0L)
-      }
-      if (player.duration > 0) {
-        durationMs = player.duration
-      }
+      if (!dragging) positionMs = player.currentPosition.coerceAtLeast(0L)
+      if (player.duration > 0) durationMs = player.duration
       delay(200)
     }
   }
@@ -703,35 +875,74 @@ private fun AudioTransportControls(player: ExoPlayer, modifier: Modifier = Modif
         style = MaterialTheme.typography.labelMedium,
       )
     }
-    Spacer(modifier = Modifier.size(8.dp))
+    Spacer(modifier = Modifier.height(12.dp))
+    val scheme = MaterialTheme.colorScheme
+    val skipShapes = remember { IconButtonShapes(CircleShape, SKIP_PRESSED_SHAPE) }
+    val skipColors =
+      IconButtonDefaults.filledTonalIconButtonColors(
+        containerColor = SKIP_CONTAINER_COLOR,
+        contentColor = SKIP_CONTENT_COLOR,
+      )
+    val playPauseShapes =
+      remember {
+        IconToggleButtonShapes(
+          shape = PLAY_PAUSE_SHAPES_PAUSED,
+          pressedShape = PLAY_PAUSE_SHAPES_PRESSED,
+          checkedShape = PLAY_PAUSE_SHAPES_PLAYING,
+        )
+      }
+    val playPauseColors =
+      IconButtonDefaults.filledIconToggleButtonColors(
+        containerColor = scheme.primary,
+        contentColor = scheme.onPrimary,
+        checkedContainerColor = scheme.primary,
+        checkedContentColor = scheme.onPrimary,
+      )
     Row(
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(20.dp),
+      horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-      IconButton(onClick = { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) }) {
+      FilledTonalIconButton(
+        onClick = { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) },
+        shapes = skipShapes,
+        colors = skipColors,
+        modifier = Modifier.size(60.dp),
+      ) {
         Icon(
           imageVector = Icons.Default.Replay10,
           contentDescription = "Back 10 seconds",
-          tint = Color.White,
-          modifier = Modifier.size(36.dp),
+          modifier = Modifier.size(28.dp),
         )
       }
-      FilledIconButton(
-        onClick = { if (player.isPlaying) player.pause() else player.play() },
-        modifier = Modifier.size(72.dp),
+      FilledIconToggleButton(
+        checked = isPlaying,
+        onCheckedChange = { if (player.isPlaying) player.pause() else player.play() },
+        shapes = playPauseShapes,
+        colors = playPauseColors,
+        modifier = Modifier.size(width = 88.dp, height = 74.dp),
       ) {
-        Icon(
-          imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-          contentDescription = if (isPlaying) "Pause" else "Play",
-          modifier = Modifier.size(36.dp),
-        )
+        AnimatedContent(
+          targetState = isPlaying,
+          transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(90)) },
+          label = "playPauseIcon",
+        ) { playing ->
+          Icon(
+            imageVector = if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+            contentDescription = if (playing) "Pause" else "Play",
+            modifier = Modifier.size(38.dp),
+          )
+        }
       }
-      IconButton(onClick = { player.seekTo(player.currentPosition + 10_000L) }) {
+      FilledTonalIconButton(
+        onClick = { player.seekTo(player.currentPosition + 10_000L) },
+        shapes = skipShapes,
+        colors = skipColors,
+        modifier = Modifier.size(60.dp),
+      ) {
         Icon(
           imageVector = Icons.Default.Forward10,
           contentDescription = "Forward 10 seconds",
-          tint = Color.White,
-          modifier = Modifier.size(36.dp),
+          modifier = Modifier.size(28.dp),
         )
       }
     }
@@ -746,14 +957,6 @@ private fun AudioTransportControls(player: ExoPlayer, modifier: Modifier = Modif
   }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Zoomable photo
-// -----------------------------------------------------------------------------------------------
-
-/**
- * Photo with pinch-to-zoom, drag-to-pan while zoomed, and double-tap to toggle zoom. Single-finger
- * drags are only consumed while zoomed so the pager keeps its horizontal swipe at scale 1.
- */
 @Composable
 private fun ZoomableImage(bitmap: Bitmap, assetId: String, onTap: () -> Unit) {
   var scale by remember(assetId) { mutableFloatStateOf(1f) }
@@ -770,12 +973,8 @@ private fun ZoomableImage(bitmap: Bitmap, assetId: String, onTap: () -> Unit) {
         if (zoomed) {
           zoomed = false
           launch {
-            animate(
-              initialValue = scale,
-              targetValue = 1f,
-              animationSpec = VIEWER_ZOOM_SPEC,
-            ) { value, _ ->
-              scale = value
+            animate(initialValue = scale, targetValue = 1f, animationSpec = VIEWER_ZOOM_SPEC) { v, _ ->
+              scale = v
             }
           }
           animate(
@@ -783,17 +982,13 @@ private fun ZoomableImage(bitmap: Bitmap, assetId: String, onTap: () -> Unit) {
             initialValue = offset,
             targetValue = Offset.Zero,
             animationSpec = VIEWER_PAN_SPEC,
-          ) { value, _ ->
-            offset = value
+          ) { v, _ ->
+            offset = v
           }
         } else {
           zoomed = true
-          animate(
-            initialValue = scale,
-            targetValue = 2.5f,
-            animationSpec = VIEWER_ZOOM_SPEC,
-          ) { value, _ ->
-            scale = value
+          animate(initialValue = scale, targetValue = 2.5f, animationSpec = VIEWER_ZOOM_SPEC) { v, _ ->
+            scale = v
           }
         }
       }
@@ -836,8 +1031,9 @@ private fun ZoomableImage(bitmap: Bitmap, assetId: String, onTap: () -> Unit) {
           )
         }
   ) {
+    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     Image(
-      bitmap = bitmap.asImageBitmap(),
+      bitmap = imageBitmap,
       contentDescription = null,
       contentScale = ContentScale.Fit,
       modifier =
