@@ -8,13 +8,21 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.widget.Toast
 import androidx.core.net.toUri
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateDp
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -33,7 +41,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -66,6 +74,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -73,7 +82,9 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.util.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -103,18 +114,21 @@ private val DESATURATED_COLOR_FILTER =
 
 private val FROSTED_PILL_COLOR = Color(0xC2111318)
 
-private val TILE_SCRIM =
-  Brush.verticalGradient(0.68f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.42f))
-
-private val CAMERA_RESULT_SCRIM =
-  Brush.verticalGradient(0.45f to Color.Transparent, 1.0f to Color.Black.copy(alpha = 0.8f))
-
 private val PRESS_SCALE_SPEC =
   spring<Float>(
     dampingRatio = Spring.DampingRatioNoBouncy,
     stiffness = Spring.StiffnessMedium,
     visibilityThreshold = 0.001f,
   )
+
+private val SELECTION_SPRING =
+  spring<Float>(
+    dampingRatio = 0.72f,
+    stiffness = 520f,
+    visibilityThreshold = 0.002f,
+  )
+
+private val SELECTION_COLOR_SPEC = tween<Color>(durationMillis = 180)
 
 private const val PRESS_SCALE_DELAY_MS = 45L
 
@@ -407,6 +421,16 @@ fun MediaGridTile(
 ) {
   val tileShape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
   val bitmap = rememberAssetBitmap(asset, photoLibraryService)
+  val scheme = MaterialTheme.colorScheme
+  val unselectedBg = scheme.surfaceContainer
+  val selectedBg = scheme.primaryContainer
+  val selectProgress =
+    animateFloatAsState(
+      targetValue = if (isSelected) 1f else 0f,
+      animationSpec = SELECTION_SPRING,
+      label = "tileSelect",
+    )
+  val showCheckBadge by remember { derivedStateOf { selectProgress.value > 0.01f } }
 
   Box(
     modifier =
@@ -414,11 +438,9 @@ fun MediaGridTile(
         .aspectRatio(aspectRatio)
         .pressScale(0.96f)
         .clip(tileShape)
-        .then(
-          if (isSelected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, tileShape)
-          else Modifier
-        )
-        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .drawBehind {
+          drawRect(lerpColor(unselectedBg, selectedBg, selectProgress.value.coerceIn(0f, 1f)))
+        }
         .semantics { selected = isSelected }
         .combinedClickable(
           onClickLabel = if (isSelected) "Deselect" else "Open",
@@ -427,56 +449,69 @@ fun MediaGridTile(
           onLongClick = onLongClick,
         )
   ) {
-    bitmap?.let { loaded ->
-      val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
-      Image(
-        bitmap = imageBitmap,
-        contentDescription = asset.displayName,
-        contentScale = ContentScale.Crop,
-        colorFilter = if (isDimmed) DESATURATED_COLOR_FILTER else null,
-        modifier =
-          Modifier.fillMaxSize()
-            .then(
-              when {
-                isDimmed -> Modifier.alpha(0.75f)
-                isSelected -> Modifier.alpha(0.85f)
-                else -> Modifier
-              }
-            ),
-      )
-    }
-
-    if (bitmap == null && asset.isAudio) {
-      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Icon(
-          imageVector = Icons.Rounded.MusicNote,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-          modifier = Modifier.size(32.dp),
+    Box(
+      modifier =
+        Modifier.fillMaxSize().graphicsLayer {
+          val t = selectProgress.value
+          val s = lerp(1f, 0.84f, t)
+          scaleX = s
+          scaleY = s
+          shape = tileShape
+          clip = t > 0.001f
+        }
+    ) {
+      bitmap?.let { loaded ->
+        val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
+        Image(
+          bitmap = imageBitmap,
+          contentDescription = asset.displayName,
+          contentScale = ContentScale.Crop,
+          colorFilter = if (isDimmed) DESATURATED_COLOR_FILTER else null,
+          modifier =
+            Modifier.fillMaxSize()
+              .then(if (isDimmed) Modifier.alpha(0.75f) else Modifier),
         )
       }
-    }
 
-    Box(modifier = Modifier.fillMaxSize().background(TILE_SCRIM))
+      if (bitmap == null && asset.isAudio) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Rounded.MusicNote,
+            contentDescription = null,
+            tint = scheme.onSurfaceVariant.copy(alpha = 0.7f),
+            modifier = Modifier.size(32.dp),
+          )
+        }
+      }
+    }
 
     if (isDimmed) {
       PendingIndexBadge(modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
     }
 
-    if (isSelected) {
+    if (showCheckBadge) {
       Box(
         modifier =
           Modifier.align(Alignment.TopStart)
-            .padding(6.dp)
-            .size(20.dp)
-            .background(MaterialTheme.colorScheme.primary, shape = CircleShape),
+            .padding(5.dp)
+            .graphicsLayer {
+              val t = selectProgress.value
+              val s = t.coerceAtLeast(0f)
+              scaleX = s
+              scaleY = s
+              alpha = t.coerceIn(0f, 1f)
+            }
+            .size(22.dp)
+            .background(selectedBg, shape = CircleShape)
+            .padding(2.dp)
+            .background(scheme.primary, shape = CircleShape),
         contentAlignment = Alignment.Center,
       ) {
         Icon(
           imageVector = Icons.Rounded.Check,
           contentDescription = null,
-          tint = MaterialTheme.colorScheme.onPrimary,
-          modifier = Modifier.size(14.dp),
+          tint = scheme.onPrimary,
+          modifier = Modifier.size(13.dp),
         )
       }
     }
@@ -555,35 +590,52 @@ private fun RowScope.FileRowBody(
     } else {
       null
     }
+  val scheme = MaterialTheme.colorScheme
+  val thumbBg by
+    animateColorAsState(
+      targetValue = if (isSelected) scheme.primary else scheme.primaryContainer,
+      animationSpec = SELECTION_COLOR_SPEC,
+      label = "rowThumbBg",
+    )
   Box(
     modifier =
       Modifier.size(36.dp)
         .clip(FILE_THUMB_SHAPE)
-        .background(
-          if (isSelected) MaterialTheme.colorScheme.primary
-          else MaterialTheme.colorScheme.primaryContainer
-        )
+        .background(thumbBg)
         .then(if (isDimmed && !isSelected) Modifier.alpha(0.65f) else Modifier),
     contentAlignment = Alignment.Center,
   ) {
-    if (!isSelected && artwork != null) {
-      val imageBitmap = remember(artwork) { artwork.asImageBitmap() }
-      Image(
-        bitmap = imageBitmap,
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        colorFilter = if (isDimmed) DESATURATED_COLOR_FILTER else null,
-        modifier = Modifier.fillMaxSize(),
-      )
-    } else {
-      Icon(
-        imageVector = if (isSelected) Icons.Rounded.Check else icon,
-        contentDescription = null,
-        tint =
-          if (isSelected) MaterialTheme.colorScheme.onPrimary
-          else MaterialTheme.colorScheme.onPrimaryContainer,
-        modifier = Modifier.size(18.dp),
-      )
+    AnimatedContent(
+      targetState = isSelected,
+      modifier = Modifier.fillMaxSize(),
+      contentAlignment = Alignment.Center,
+      transitionSpec = {
+        ((scaleIn(initialScale = 0.6f, animationSpec = SELECTION_SPRING) +
+          fadeIn(tween(120))) togetherWith
+          (scaleOut(targetScale = 0.6f, animationSpec = tween(100)) + fadeOut(tween(100)))) using
+          null
+      },
+      label = "rowCheck",
+    ) { selected ->
+      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        if (!selected && artwork != null) {
+          val imageBitmap = remember(artwork) { artwork.asImageBitmap() }
+          Image(
+            bitmap = imageBitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            colorFilter = if (isDimmed) DESATURATED_COLOR_FILTER else null,
+            modifier = Modifier.fillMaxSize(),
+          )
+        } else {
+          Icon(
+            imageVector = if (selected) Icons.Rounded.Check else icon,
+            contentDescription = null,
+            tint = if (selected) scheme.onPrimary else scheme.onPrimaryContainer,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
     }
   }
   Column(
@@ -628,6 +680,19 @@ fun GroupedFileRow(
   isDimmed: Boolean = false,
 ) {
   val rowShape = groupedRowShape(position)
+  val scheme = MaterialTheme.colorScheme
+  val rowBg by
+    animateColorAsState(
+      targetValue = if (isSelected) scheme.surfaceContainerHigh else scheme.surfaceContainer,
+      animationSpec = SELECTION_COLOR_SPEC,
+      label = "rowBg",
+    )
+  val rowBorder by
+    animateColorAsState(
+      targetValue = if (isSelected) scheme.primary.copy(alpha = 0.7f) else Color.Transparent,
+      animationSpec = SELECTION_COLOR_SPEC,
+      label = "rowBorder",
+    )
 
   Row(
     modifier =
@@ -635,14 +700,8 @@ fun GroupedFileRow(
         .fillMaxWidth()
         .pressScale(0.975f)
         .clip(rowShape)
-        .then(
-          if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, rowShape)
-          else Modifier
-        )
-        .background(
-          if (isSelected) MaterialTheme.colorScheme.surfaceContainerHigh
-          else MaterialTheme.colorScheme.surfaceContainer
-        )
+        .border(1.5.dp, rowBorder, rowShape)
+        .background(rowBg)
         .semantics { selected = isSelected }
         .combinedClickable(
           onClickLabel = if (isSelected) "Deselect" else "Open",
@@ -763,66 +822,6 @@ internal fun SplitSectionHeader(
         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
-    }
-  }
-}
-
-@Composable
-fun CameraSearchResultTile(
-  match: MatchedAssetResult,
-  photoLibraryService: PhotoLibraryService,
-  onClick: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val bitmap = rememberAssetBitmap(match.asset, photoLibraryService)
-
-  Surface(
-    shape = FILE_THUMB_SHAPE,
-    modifier =
-      modifier
-        .size(116.dp)
-        .pressScale(0.96f)
-        .clip(FILE_THUMB_SHAPE)
-        .clickable(onClick = onClick),
-  ) {
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant)) {
-      bitmap?.let { loaded ->
-        val imageBitmap = remember(loaded) { loaded.asImageBitmap() }
-        Image(
-          bitmap = imageBitmap,
-          contentDescription = match.asset.displayName,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize(),
-        )
-      }
-      Box(modifier = Modifier.fillMaxSize().background(CAMERA_RESULT_SCRIM))
-      if (match.asset.isVideo || match.asset.isAudio) {
-        Surface(
-          shape = CircleShape,
-          color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f),
-          modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).size(20.dp),
-        ) {
-          Box(contentAlignment = Alignment.Center) {
-            Icon(
-              imageVector =
-                if (match.asset.isVideo) Icons.Default.PlayArrow else Icons.Rounded.MusicNote,
-              contentDescription = if (match.asset.isVideo) "Video" else "Audio",
-              tint = Color.White,
-              modifier = Modifier.size(12.dp),
-            )
-          }
-        }
-      }
-      if (match.similarity != null) {
-        Text(
-          text = String.format(Locale.US, "%.2f", match.similarity),
-          style = MaterialTheme.typography.labelSmall,
-          fontWeight = FontWeight.Bold,
-          color = Color.White,
-          fontSize = 11.sp,
-          modifier = Modifier.align(Alignment.BottomStart).padding(start = 8.dp, bottom = 6.dp),
-        )
-      }
     }
   }
 }
